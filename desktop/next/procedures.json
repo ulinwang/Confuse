@@ -1099,6 +1099,38 @@
     "query",
     "project"
   ],
+  "users.all": [
+    "query",
+    "project"
+  ],
+  "users.allFromEvents": [
+    "query",
+    "project"
+  ],
+  "users.byId": [
+    "query",
+    "project"
+  ],
+  "users.byIdFromEvents": [
+    "query",
+    "project"
+  ],
+  "users.hasAny": [
+    "query",
+    "project"
+  ],
+  "users.hasAnyFromEvents": [
+    "query",
+    "project"
+  ],
+  "users.metrics": [
+    "query",
+    "project"
+  ],
+  "users.metricsFromEvents": [
+    "query",
+    "project"
+  ],
   "webCallouts.enabled": [
     "query",
     "project"

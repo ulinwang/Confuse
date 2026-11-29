@@ -21,6 +21,7 @@ mod session_views;
 pub(crate) mod topic_maps;
 pub(crate) mod topic_setup;
 mod tracing;
+mod users;
 mod versioned;
 mod views;
 
@@ -99,7 +100,7 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
             ) {
                 mark_dates(&data, "", &mut dates, name.starts_with("topics."));
             }
-            json!({ "data": data, "dates": dates })
+            json!({ "bigints":users::bigint_fields(name,&data), "data": data, "dates": dates })
         }
         Err(error) => {
             let code = error
@@ -222,6 +223,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "organizations.lastTraceByProject" => dashboard::last_trace_by_project(store)?,
         _ if name.starts_with("TableViewPresets.") => views::request(store, project, name, input)?,
         _ if name.starts_with("comments.") => comments::request(store, project, name, input)?,
+        _ if name.starts_with("users.") => users::request(store, project, name, input)?,
         _ if name.starts_with("sessionViews.") => {
             session_views::request(store, project, name, input)?
         }
@@ -442,6 +444,8 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     | "lastCompletedAt"
                     | "lastPublishedAt"
                     | "lastClaimedAt"
+                    | "firstTrace"
+                    | "lastTrace"
                     | "lockedAt"
                     | "completedAt"
                     | "finishedAt"

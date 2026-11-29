@@ -101,9 +101,10 @@ async function execute(backend, name, method, payload) {
     }
     const result = await backend.request("langfuse.request", { procedure: name, input });
     if (result.error) throw new ProcedureError(Object.hasOwn(trpcCodes, result.error.code) ? result.error.code : "INTERNAL_SERVER_ERROR", result.error.message);
-    const { data, dates } = result;
+    const { data, dates, bigints = [] } = result;
     const annotations = {
       ...Object.fromEntries(dates.map(key => [key, ["Date"]])),
+      ...Object.fromEntries(bigints.map(key => [key, ["bigint"]])),
       ...(typeof output === "object" ? output : {}),
     };
     const values = output === "map" ? ["map"] : Object.keys(annotations).length ? annotations : undefined;
