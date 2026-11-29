@@ -1,9 +1,8 @@
 // The BrowserWindow lifecycle, isolated preload and trusted-sender check follow
 // the MIT-licensed Confuse desktop shell (see LICENSE).
-const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, net, protocol, shell, utilityProcess } = require("electron");
-const { existsSync, mkdirSync } = require("node:fs");
+const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, protocol, shell, utilityProcess } = require("electron");
+const { mkdirSync } = require("node:fs");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
 const { Backend } = require("./backend.cjs");
 const { WorkspaceRenderer } = require("./next/window.cjs");
 const { appUrl } = require("./next/paths.cjs");
@@ -12,8 +11,6 @@ const { verifyBundle, removeInstallation } = require("./uninstall.cjs");
 const channels = require("./channels.cjs");
 
 const ui = "confuse-ui://workspace";
-const renderer = path.join(__dirname, "build");
-const assets = new Set(["index.html", "app.js", "app.css", "desktop.css", "langfuse.css"]);
 const data = path.resolve(process.env.CONFUSE_DATA_DIR || path.join(app.getPath("appData"), "Confuse-Zero"));
 const userData = path.join(data, "Desktop");
 mkdirSync(userData, { recursive: true, mode: 0o700 });
@@ -36,9 +33,8 @@ function isTrustedSender(event) {
 }
 
 function trustedPage(href) {
-  if (!workspaceRenderer) return href === ui + "/index.html";
   const route = appUrl(href);
-  return route !== null && workspaceRenderer.paths.page(route.pathname);
+  return route !== null && workspaceRenderer?.paths.page(route.pathname);
 }
 
 function createWindow() {
@@ -49,7 +45,6 @@ function createWindow() {
     minWidth: 960,
     minHeight: 640,
     show: false,
-    titleBarStyle: workspaceRenderer ? "default" : "hiddenInset",
     backgroundColor: "#f8f8f7",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -74,8 +69,7 @@ function createWindow() {
   mainWindow.webContents.on("will-attach-webview", event => event.preventDefault());
   mainWindow.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   mainWindow.webContents.session.setPermissionCheckHandler(() => false);
-  const route = workspaceRenderer ? "/project/" + encodeURIComponent(lastProjectId) : "/index.html";
-  void mainWindow.loadURL(ui + route);
+  void mainWindow.loadURL(ui + "/project/" + encodeURIComponent(lastProjectId));
 }
 
 function showMainWindow() {
@@ -160,31 +154,22 @@ async function setup() {
   const executable = app.isPackaged ? path.join(process.resourcesPath, "confuse-backend")
     : path.join(__dirname, "..", "target", "debug", "confuse");
   backend = new Backend(executable, data);
-  if (app.isPackaged || process.env.CONFUSE_NEXT_WORKSPACE === "1") {
-    const workspaceRoot = app.isPackaged ? path.join(process.resourcesPath, "standalone")
-      : path.join(__dirname, "next", ".workspace", "web", ".next", "standalone");
-    workspaceRenderer = new WorkspaceRenderer({
-      utilityProcess,
-      root: workspaceRoot,
-      web: path.join(workspaceRoot, ".workspace", "web"),
-    });
-    await Promise.all([backend.ready, workspaceRenderer.ready]);
-    const state = await backend.request("langfuse.session", {});
-    if (state.lastProjectId) lastProjectId = state.lastProjectId;
-    const api = workspaceApi(backend, workspaceRenderer.catalog.access);
-    protocol.handle("confuse-ui", request => {
-      const route = appUrl(request.url);
-      if (route?.pathname.startsWith("/api/")) return api(request, route);
-      return workspaceRenderer.respond(request);
-    });
-  } else {
-    protocol.handle("confuse-ui", request => {
-      const url = appUrl(request.url);
-      const requested = url?.pathname.slice(1);
-      if (!requested || !assets.has(requested) || !existsSync(path.join(renderer, requested))) return new Response("Not found", { status: 404 });
-      return net.fetch(pathToFileURL(path.join(renderer, requested)).href);
-    });
-  }
+  const workspaceRoot = app.isPackaged ? path.join(process.resourcesPath, "standalone")
+    : path.join(__dirname, "next", ".workspace", "web", ".next", "standalone");
+  workspaceRenderer = new WorkspaceRenderer({
+    utilityProcess,
+    root: workspaceRoot,
+    web: path.join(workspaceRoot, ".workspace", "web"),
+  });
+  await Promise.all([backend.ready, workspaceRenderer.ready]);
+  const state = await backend.request("langfuse.session", {});
+  if (state.lastProjectId) lastProjectId = state.lastProjectId;
+  const api = workspaceApi(backend, workspaceRenderer.catalog.access);
+  protocol.handle("confuse-ui", request => {
+    const route = appUrl(request.url);
+    if (route?.pathname.startsWith("/api/")) return api(request, route);
+    return workspaceRenderer.respond(request);
+  });
   ipcMain.handle("confuse:invoke", invoke);
   installMenu();
   showMainWindow();
