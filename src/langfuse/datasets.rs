@@ -1,5 +1,5 @@
 use super::{
-    fail,
+    dataset_history, dataset_media, fail,
     tracing::{aggregate_scores, includes, paginate},
 };
 use crate::{
@@ -16,6 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {
     let result = match name {
+        "datasets.getItemMediaUploadUrl"
+        | "datasets.markItemMediaUploadComplete"
+        | "datasets.itemMediaByItemId" => dataset_media::request(store, project, name, input)?,
         "datasets.hasAny" => json!(!store.resources(project, "datasets")?.is_empty()),
         "datasets.allDatasetMeta" | "datasets.allNamesAndIds" => {
             json!(store.resources(project, "datasets")?)
@@ -87,37 +90,102 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             }
             json!({ "success":true,"dataset":store.put_resource(project,"datasets",value)? })
         }
+        "datasets.deleteDataset" => {
+            let id = required(input, "datasetId")?;
+            let dataset = dataset(store, project, id)?;
+            store.transaction(|tx| Store::delete_dataset(tx, project, id))?;
+            dataset
+        }
+        "datasets.duplicateDataset" => duplicate(store, project, required(input, "datasetId")?)?,
+        "datasets.deleteMany" => delete_many(store, project, input)?,
+        "datasets.deleteDatasetRuns" => {
+            let ids = string_list(&input["datasetRunIds"]);
+            if ids.is_empty() || ids.len() > 500 {
+                bail!("Choose between 1 and 500 runs");
+            }
+            let mut rows = Vec::new();
+            for id in ids.iter().collect::<BTreeSet<_>>() {
+                let row = store
+                    .resource(project, "experiments", id)?
+                    .filter(|row| {
+                        row["id"] == id.as_str()
+                            && input["datasetId"]
+                                .as_str()
+                                .is_none_or(|id| row["datasetId"] == id)
+                    })
+                    .ok_or_else(|| fail("NOT_FOUND", "Experiment run not found"))?;
+                rows.push(row);
+            }
+            store.transaction(|tx| {
+                for row in &rows {
+                    Store::delete_experiment(tx, project, required(row, "id")?)?;
+                }
+                Ok(())
+            })?;
+            json!(rows)
+        }
+        "datasets.datasetItemsBasedOnTraceOrObservation" => {
+            let trace = required(input, "traceId")?;
+            json!(
+                store
+                    .resources(project, "dataset-items")?
+                    .into_iter()
+                    .filter(|item| item["sourceTraceId"] == trace
+                        && item["sourceObservationId"] == input["observationId"])
+                    .collect::<Vec<_>>()
+            )
+        }
         "datasets.countItemsByDatasetId" | "datasets.itemsByDatasetId" => {
             let id = required(input, "datasetId")?;
             dataset(store, project, id)?;
-            reject_snapshot(input, "version")?;
             let rows = items(store, project, id, input)?;
             let count = rows.len();
             if name == "datasets.countItemsByDatasetId" {
                 json!(count)
             } else {
-                json!({ "datasetItems": paginate(rows, input)?, "totalDatasetItems": count })
+                let mut page = paginate(rows, input)?;
+                for item in &mut page {
+                    item["mediaReferences"] = json!(dataset_media::resolve(store, project, item)?);
+                }
+                json!({ "datasetItems": page, "totalDatasetItems": count })
             }
         }
-        "datasets.listDatasetVersions" => {
-            dataset(store, project, required(input, "datasetId")?)?;
-            // The imported SQLite schema has no point-in-time dataset versions.
-            json!([])
+        "datasets.listDatasetVersions" | "datasets.itemVersionHistory" => {
+            let id = required(input, "datasetId")?;
+            dataset(store, project, id)?;
+            let item = (name == "datasets.itemVersionHistory")
+                .then(|| required(input, "itemId"))
+                .transpose()?;
+            dataset_history::list(store, project, id, item)?
+        }
+        "datasets.countChangesSinceVersion" => {
+            let id = required(input, "datasetId")?;
+            dataset(store, project, id)?;
+            let since = dataset_history::requested(input, "version")?
+                .context("A dataset version is required")?;
+            dataset_history::changes(store, project, id, since)?
         }
         "datasets.itemById" | "datasets.itemByIdAtVersion" => {
-            reject_snapshot(input, "version")?;
             let id = input["datasetItemId"]
                 .as_str()
                 .or(input["itemId"].as_str())
                 .context("Dataset item ID is required")?;
-            store
-                .resource(project, "dataset-items", id)?
-                .filter(|item| {
-                    input["datasetId"]
-                        .as_str()
-                        .is_none_or(|id| item["datasetId"] == id)
-                })
-                .unwrap_or(Value::Null)
+            if let Some(version) = dataset_history::requested(input, "version")? {
+                let dataset_id = required(input, "datasetId")?;
+                dataset(store, project, dataset_id)?;
+                dataset_history::item_at(store, project, dataset_id, id, version)?
+                    .unwrap_or_default()
+            } else {
+                store
+                    .resource(project, "dataset-items", id)?
+                    .filter(|item| {
+                        item["id"] == id
+                            && input["datasetId"]
+                                .as_str()
+                                .is_none_or(|id| item["datasetId"] == id)
+                    })
+                    .unwrap_or_default()
+            }
         }
         "datasets.createDatasetItem" | "datasets.updateDatasetItem" => {
             let id = required(input, "datasetId")?;
@@ -129,6 +197,11 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                     .filter(|row| row["datasetId"] == id)
                     .ok_or_else(|| fail("NOT_FOUND", "Dataset item not found"))?;
                 data["id"] = previous["id"].clone();
+            }
+            if name == "datasets.createDatasetItem"
+                && let Some(id) = input["id"].as_str()
+            {
+                data["id"] = json!(id);
             }
             store.put_resource(project, "dataset-items", data)?
         }
@@ -177,7 +250,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 })
                 .ok_or_else(|| fail("NOT_FOUND", "Dataset item not found"))?;
             store.delete_resource(project, "dataset-items", required(&existing, "id")?)?;
-            Value::Null
+            existing
         }
         "datasets.runsByDatasetId" | "datasets.baseRunDataByDatasetId" => {
             let id = required(input, "datasetId")?;
@@ -211,7 +284,6 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 .unwrap_or(Value::Null)
         }
         "experiments.createExperiment" => {
-            reject_snapshot(input, "datasetVersion")?;
             if !input["structuredOutputSchema"].is_null() {
                 bail!("Structured output is unavailable for local dataset runs");
             }
@@ -234,7 +306,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 project,
                 json!({
                     "name":run_name,"datasetId":dataset_id,"promptId":prompt_id,"provider":connection["id"],
-                    "model":required(model,"model")?,"description":input["description"],
+                    "model":required(model,"model")?,"description":input["description"],"datasetVersion":input["datasetVersion"],
                     "metadata":{"prompt_id":prompt_id,"provider":provider,"model":model["model"],
                         "experiment_name":required(input,"name")?,"experiment_run_name":run_name,
                         "dataset_name":dataset["name"], "model_params":model["modelParams"]},
@@ -342,9 +414,90 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
     Ok(result)
 }
 
+fn duplicate(store: &Store, project: &str, id: &str) -> Result<Value> {
+    let dataset = dataset(store, project, id)?;
+    let original = required(&dataset, "name")?;
+    store.transaction(|tx| {
+        let mut next = None;
+        for index in 1..10000 {
+            let name = if index == 1 { format!("{original} (copy)") } else { format!("{original} (copy {index})") };
+            let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND kind='datasets' AND name=?2)",
+                params![project,name],|row|row.get::<_,bool>(0))?;
+            if !exists {
+                next = Some(name);
+                break;
+            }
+        }
+        let name = next.context("No name is available for the copy")?;
+        let copy = Store::write_resource(tx,project,"datasets",json!({"name":name,
+            "description":dataset["description"],"metadata":dataset["metadata"],
+            "inputSchema":dataset["inputSchema"],"expectedOutputSchema":dataset["expectedOutputSchema"]}))?;
+        let mut query = tx.prepare("SELECT data FROM resources WHERE project=?1 AND kind='dataset-items'
+            AND json_extract(data,'$.datasetId')=?2 ORDER BY created_ns,id")?;
+        let items = query.query_map(params![project,id], |row|row.get::<_,String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for value in items {
+            let item: Value = crate::store::decode(&value)?;
+            Store::write_resource(tx,project,"dataset-items",json!({"datasetId":copy["id"],
+                "input":item["input"],"expectedOutput":item["expectedOutput"],"metadata":item["metadata"],
+                "status":item["status"],"sourceTraceId":item["sourceTraceId"],"sourceObservationId":item["sourceObservationId"],
+                "mediaReferences":item["mediaReferences"]}))?;
+        }
+        Ok(json!({"id":copy["id"]}))
+    })
+}
+
+fn delete_many(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    let ids = string_list(&input["datasetIds"]);
+    let paths = string_list(&input["folderPaths"]);
+    let all = input["isBatchAction"] == true;
+    let query = &input["query"];
+    if (!all && ids.is_empty() && paths.is_empty())
+        || (all && !query.is_object())
+        || ids.len() + paths.len() > 1000
+    {
+        bail!("Select datasets or folders to delete");
+    }
+    let targets = store
+        .resources(project, "datasets")?
+        .into_iter()
+        .filter(|row| {
+            let name = row["name"].as_str().unwrap_or_default();
+            if all {
+                let prefix = query["pathPrefix"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_matches('/');
+                let text = query["searchQuery"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                (prefix.is_empty() || name.starts_with(&format!("{prefix}/")))
+                    && name.to_lowercase().contains(&text)
+                    && includes(row, &query["filter"])
+            } else {
+                ids.iter().any(|id| row["id"] == *id)
+                    || paths.iter().any(|path| {
+                        !path.trim_matches('/').is_empty()
+                            && name.starts_with(&format!("{}/", path.trim_matches('/')))
+                    })
+            }
+        })
+        .collect::<Vec<_>>();
+    let count = store.transaction(|tx| {
+        let mut count = 0;
+        for row in targets {
+            count += usize::from(Store::delete_dataset(tx, project, required(&row, "id")?)?);
+        }
+        Ok(count)
+    })?;
+    Ok(json!({"deletedCount":count}))
+}
+
 fn dataset(store: &Store, project: &str, id: &str) -> Result<Value> {
     store
         .resource(project, "datasets", id)?
+        .filter(|row| row["id"] == id)
         .ok_or_else(|| fail("NOT_FOUND", "Dataset not found"))
 }
 
@@ -373,13 +526,6 @@ fn item_fields(input: &Value) -> Result<Value> {
         bail!("Invalid item status");
     }
     Ok(data)
-}
-
-fn reject_snapshot(input: &Value, field: &str) -> Result<()> {
-    if !input[field].is_null() {
-        bail!("Historical dataset versions are unavailable");
-    }
-    Ok(())
 }
 
 fn dataset_list(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
@@ -424,12 +570,11 @@ fn items(store: &Store, project: &str, id: &str, input: &Value) -> Result<Vec<Va
         .as_str()
         .unwrap_or_default()
         .to_lowercase();
-    Ok(store
-        .resources(project, "dataset-items")?
+    let version = dataset_history::requested(input, "version")?;
+    Ok(dataset_history::items_at(store, project, id, version)?
         .into_iter()
         .filter(|row| {
-            row["datasetId"] == id
-                && includes(row, &input["filter"])
+            includes(row, &input["filter"])
                 && (search.is_empty() || row.to_string().to_lowercase().contains(&search))
         })
         .collect())
@@ -649,13 +794,13 @@ fn runs(
 }
 
 fn validation(store: &Store, project: &str, input: &Value) -> Result<Value> {
-    reject_snapshot(input, "datasetVersion")?;
     let id = required(input, "datasetId")?;
     dataset(store, project, id)?;
     let prompt = store
         .resource(project, "prompts", required(input, "promptId")?)?
         .ok_or_else(|| fail("NOT_FOUND", "Prompt version not found"))?;
-    let rows = items(store, project, id, &Value::Null)?
+    let version = dataset_history::requested(input, "datasetVersion")?;
+    let rows = dataset_history::items_at(store, project, id, version)?
         .into_iter()
         .filter(|row| row["status"] != "ARCHIVED")
         .collect::<Vec<_>>();

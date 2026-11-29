@@ -160,10 +160,16 @@ async fn playground(store: &Store, project: &str, payload: &Value) -> Result<Val
 
 pub(crate) fn queue_experiment(store: &Store, project: &str, mut data: Value) -> Result<Value> {
     let _ = required(&data, "name")?;
-    let _ = store
+    let dataset = store
         .resource(project, "datasets", required(&data, "datasetId")?)?
         .context("Choose a dataset")?;
+    let dataset = required(&dataset, "id")?;
     let _ = store.provider(project, required(&data, "provider")?)?;
+    let latest = crate::langfuse::dataset_history::latest(store, project, dataset)?;
+    let requested = crate::langfuse::dataset_history::requested(&data, "datasetVersion")?;
+    let version = latest.map(|latest| requested.map_or(latest, |at| at.min(latest)));
+    data["datasetId"] = json!(dataset);
+    data["datasetVersion"] = json!(version.map(crate::langfuse::dataset_history::timestamp));
     data["status"] = json!("Queued");
     store.put_resource(project, "experiments", data)
 }
@@ -187,10 +193,10 @@ async fn experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
     store.put_resource(project, "experiments", json!({"id":id,"status":"Running"}))?;
     let mut complete = 0;
     let mut failures = 0;
-    for item in store
-        .resources(project, "dataset-items")?
+    let version = crate::langfuse::dataset_history::requested(job, "datasetVersion")?;
+    for item in crate::langfuse::dataset_history::items_at(store, project, dataset, version)?
         .into_iter()
-        .filter(|item| item["datasetId"] == dataset && item["status"] != "ARCHIVED")
+        .filter(|item| item["status"] != "ARCHIVED")
     {
         let item_id = required(&item, "id")?;
         let run_id = stable_id(&[id, item_id], 16);
@@ -255,7 +261,7 @@ async fn experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
                     project,
                     "experiment-items",
                     json!({"id":run_id,"experimentId":id,"datasetItemId":item_id,
-                    "traceId":trace,"output":output,"input":item["input"],"expectedOutput":item["expectedOutput"],
+                    "traceId":trace,"output":output,"input":item["input"],"expectedOutput":item["expectedOutput"],"datasetItemMetadata":item["metadata"],"datasetItemVersion":item["validFrom"],
                     "score":evaluation,"status":"Complete"}),
                 )?;
                 complete += 1;

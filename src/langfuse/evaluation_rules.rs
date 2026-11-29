@@ -667,7 +667,7 @@ pub(super) fn experiment_context(store: &Store, project: &str, trace: &str) -> R
         .unwrap_or_default();
     Ok(
         json!({"datasetId":experiment["datasetId"],"experimentId":experiment["id"],"experimentName":experiment["metadata"]["experiment_name"],
-        "expectedOutput":item["expectedOutput"],"metadata":dataset_item["metadata"]}),
+        "expectedOutput":item["expectedOutput"],"metadata":item.get("datasetItemMetadata").unwrap_or(&dataset_item["metadata"])}),
     )
 }
 

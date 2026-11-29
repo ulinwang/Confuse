@@ -539,20 +539,14 @@ pub(crate) async fn media_transfer(
         .access(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT size,digest,bytes IS NOT NULL FROM media WHERE grant=?1 AND expires_ns>?2",
+                    "SELECT size,digest FROM media WHERE grant=?1 AND expires_ns>?2",
                     params![grant, now_ns()],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, bool>(2)?,
-                        ))
-                    },
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?)
         })?
         .ok_or_else(Failure::missing)?;
-    if method != Method::PUT || row.2 {
+    if method != Method::PUT {
         return Err(Failure::missing());
     }
     let data = read_body(body, headers).await?;

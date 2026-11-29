@@ -141,6 +141,22 @@ function workspaceApi(backend, access) {
         return Response.json({ message: error.message }, { status: 400, headers });
       }
     }
+    const upload = /^\/api\/confuse\/media-upload\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(url.pathname);
+    if (upload && request.method === "PUT") {
+      try {
+        if (!request.body) return new Response(null, { status: 400, headers });
+        const port = await backend.request("langfuse.media-port", {});
+        if (!Number.isInteger(port) || port < 1 || port > 65_535) return new Response(null, { status: 503, headers });
+        const sent = await fetch("http://127.0.0.1:" + port + "/media-object/" + upload[1], {
+          method: "PUT", body: request.body, duplex: "half", signal: request.signal, redirect: "error",
+        });
+        await sent.body?.cancel();
+        return new Response(null, { status: sent.status, headers });
+      } catch (error) {
+        if (request.signal.aborted) throw error;
+        return new Response(null, { status: 503, headers });
+      }
+    }
     const media = /^\/api\/confuse\/media\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(url.pathname);
     if (media && request.method === "GET") {
       try {

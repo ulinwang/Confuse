@@ -11,6 +11,8 @@ use std::{fmt, sync::LazyLock};
 mod annotation;
 mod comments;
 mod dashboard;
+pub(crate) mod dataset_history;
+pub(crate) mod dataset_media;
 mod datasets;
 pub(crate) mod evaluation_rules;
 mod evaluators;
@@ -109,6 +111,13 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
                 && let Some(rows) = data.as_object()
             {
                 dates.extend(rows.keys().cloned());
+            }
+            if matches!(
+                name,
+                "datasets.listDatasetVersions" | "datasets.itemVersionHistory"
+            ) && let Some(rows) = data.as_array()
+            {
+                dates.extend((0..rows.len()).map(|index| index.to_string()));
             }
             json!({ "bigints":users::bigint_fields(name,&data), "data": data, "dates": dates })
         }
@@ -415,6 +424,10 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     }
                     "timestamp"
                     | "createdAt"
+                    | "validFrom"
+                    | "validTo"
+                    | "datasetVersion"
+                    | "urlExpiry"
                     | "updatedAt"
                     | "minTimestamp"
                     | "maxTimestamp"

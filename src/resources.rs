@@ -142,6 +142,7 @@ impl Store {
             ] {
                 object.entry(key).or_insert(Value::Null);
             }
+            crate::langfuse::dataset_media::check_references(tx, project, &value)?;
         }
         let name = value
             .get("name")
@@ -160,15 +161,63 @@ impl Store {
 
     pub fn delete_resource(&self, project: &str, kind: &str, id: &str) -> Result<bool> {
         validate_kind(kind)?;
-        self.transaction(|conn|{
-            let changed=conn.execute("DELETE FROM resources WHERE project=?1 AND kind=?2 AND (id=?3 OR name=?3)",
-                params![project,kind,id])?;
-            if kind=="datasets" {
-                conn.execute("DELETE FROM resources WHERE project=?1 AND kind IN ('dataset-items','experiments') AND (
-                    json_extract(data,'$.datasetId')=?2 OR json_extract(data,'$.datasetName')=?2)",params![project,id])?;
+        if kind == "datasets" {
+            if let Some(row) = self.resource(project, kind, id)? {
+                let id = row["id"].as_str().context("Dataset has no ID")?;
+                return self.transaction(|tx| Self::delete_dataset(tx, project, id));
             }
-            Ok(changed>0)
+            return Ok(false);
+        }
+        self.access(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM resources WHERE project=?1 AND kind=?2 AND (id=?3 OR name=?3)",
+                params![project, kind, id],
+            )? > 0)
         })
+    }
+
+    pub(crate) fn delete_dataset(
+        tx: &rusqlite::Transaction<'_>,
+        project: &str,
+        dataset: &str,
+    ) -> Result<bool> {
+        let mut query = tx.prepare(
+            "SELECT id FROM resources
+            WHERE project=?1 AND kind='experiments' AND json_extract(data,'$.datasetId')=?2",
+        )?;
+        let runs = query
+            .query_map(params![project, dataset], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for run in runs {
+            Self::delete_experiment(tx, project, &run)?;
+        }
+        let changed = tx.execute(
+            "DELETE FROM resources WHERE project=?1 AND kind='datasets' AND id=?2",
+            params![project, dataset],
+        )?;
+        tx.execute("DELETE FROM resources WHERE project=?1 AND kind='dataset-items' AND json_extract(data,'$.datasetId')=?2",
+            params![project,dataset])?;
+        Ok(changed > 0)
+    }
+
+    pub(crate) fn delete_experiment(
+        tx: &rusqlite::Transaction<'_>,
+        project: &str,
+        run: &str,
+    ) -> Result<()> {
+        let running = tx.query_row("SELECT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND
+            kind='experiments' AND id=?2 AND json_extract(data,'$.status') IN ('Queued','Running'))",
+            params![project,run],|row|row.get::<_,bool>(0))?;
+        if running {
+            bail!("The experiment is still running");
+        }
+        tx.execute(
+            "DELETE FROM resources WHERE project=?1 AND kind='experiments' AND id=?2",
+            params![project, run],
+        )?;
+        tx.execute("DELETE FROM resources WHERE project=?1 AND kind='experiment-items' AND json_extract(data,'$.experimentId')=?2",
+            params![project,run])?;
+        Ok(())
     }
 
     pub fn versioned(

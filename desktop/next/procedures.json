@@ -410,6 +410,10 @@
     "query",
     "project"
   ],
+  "datasets.countChangesSinceVersion": [
+    "query",
+    "project"
+  ],
   "datasets.countItemsByDatasetId": [
     "query",
     "project"
@@ -426,7 +430,31 @@
     "mutation",
     "project"
   ],
+  "datasets.datasetItemsBasedOnTraceOrObservation": [
+    "query",
+    "project"
+  ],
+  "datasets.deleteDataset": [
+    "mutation",
+    "project"
+  ],
   "datasets.deleteDatasetItem": [
+    "mutation",
+    "project"
+  ],
+  "datasets.deleteDatasetRuns": [
+    "mutation",
+    "project"
+  ],
+  "datasets.deleteMany": [
+    "mutation",
+    "project"
+  ],
+  "datasets.duplicateDataset": [
+    "mutation",
+    "project"
+  ],
+  "datasets.getItemMediaUploadUrl": [
     "mutation",
     "project"
   ],
@@ -446,12 +474,24 @@
     "query",
     "project"
   ],
+  "datasets.itemMediaByItemId": [
+    "query",
+    "project"
+  ],
+  "datasets.itemVersionHistory": [
+    "query",
+    "project"
+  ],
   "datasets.itemsByDatasetId": [
     "query",
     "project"
   ],
   "datasets.listDatasetVersions": [
     "query",
+    "project"
+  ],
+  "datasets.markItemMediaUploadComplete": [
+    "mutation",
     "project"
   ],
   "datasets.runById": [
