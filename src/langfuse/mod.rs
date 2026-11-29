@@ -12,6 +12,8 @@ mod annotation;
 mod comments;
 mod dashboard;
 mod datasets;
+pub(crate) mod evaluation_rules;
+mod evaluators;
 mod experiment_items;
 mod gateway;
 pub(crate) mod monitors;
@@ -161,43 +163,13 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "evals.codeEvalCapabilities" => {
             json!({ "enabled": false, "supportedSourceCodeLanguages": [] })
         }
-        "evalsV2.options" => {
-            let search = input["search"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase();
-            let limit = input["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
-            json!(
-                store
-                    .resources(project, "evaluators")?
-                    .into_iter()
-                    .filter(|row| row["latestVersion"].is_object()
-                        && row["name"]
-                            .as_str()
-                            .is_some_and(|name| name.to_lowercase().contains(&search)))
-                    .take(limit)
-                    .collect::<Vec<_>>()
-            )
+        "evals.globalJobConfigs" => json!(evaluation_rules::MAX_BACKFILL_ITEMS),
+        "batchAction.runEvaluation.create" => evaluation_rules::queue_batch(store, project, input)?,
+        _ if name.starts_with("evalsV2.rules.") => {
+            evaluation_rules::request(store, project, name, input)?
         }
-        "evalsV2.rules.listForExperimentDataset" => {
-            let dataset = required(input, "datasetId")?;
-            json!(
-                store
-                    .resources(project, "evaluation-rules")?
-                    .into_iter()
-                    .filter(|rule| rule["targetObject"] == "EXPERIMENT"
-                        && rule["assignments"].is_array()
-                        && rule["filter"]
-                            .as_array()
-                            .is_some_and(|filters| filters.iter().any(|filter| {
-                                filter["column"] == "experimentDatasetId"
-                                    && filter["value"]
-                                        .as_array()
-                                        .is_some_and(|ids| ids.iter().any(|id| id == dataset))
-                            })))
-                    .collect::<Vec<_>>()
-            )
+        _ if name.starts_with("evalsV2.") || name.starts_with("defaultLlmModel.") => {
+            evaluators::request(store, project, name, input).await?
         }
         "webCallouts.enabled" => {
             json!({ "enabled": false, "id": null, "name": null, "toastMessage": null })
@@ -433,6 +405,7 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     | "minTimestamp"
                     | "maxTimestamp"
                     | "startTime"
+                    | "lastStartTimeTo"
                     | "endTime"
                     | "completionStartTime"
                     | "lastUsedAt"
@@ -442,6 +415,7 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     | "alertedAt"
                     | "nextRunAt"
                     | "lastCompletedAt"
+                    | "blockedAt"
                     | "lastPublishedAt"
                     | "lastClaimedAt"
                     | "firstTrace"

@@ -549,7 +549,7 @@ async fn poll_evaluators(store: &Store, project: &str) -> Result<()> {
     for rule in store
         .resources(project, "evaluation-rules")?
         .into_iter()
-        .filter(|row| row["active"] != false)
+        .filter(|row| row["evaluator"].is_string() && row["active"] != false)
     {
         let now = now_ns();
         let cursor = rule["cursorNs"]

@@ -108,23 +108,52 @@ impl Provider {
         model: Option<&str>,
         prompt: &str,
     ) -> Result<(String, Value)> {
+        self.complete_messages(
+            project,
+            model,
+            &[json!({"role":"user","content":prompt})],
+            &Value::Null,
+        )
+        .await
+    }
+
+    pub(crate) async fn complete_messages(
+        &self,
+        project: &str,
+        model: Option<&str>,
+        messages: &[Value],
+        parameters: &Value,
+    ) -> Result<(String, Value)> {
         let model = model.filter(|s| !s.is_empty()).unwrap_or(&self.model);
-        let messages = json!([{"role":"user","content":prompt}]);
-        let value = if self.format == "anthropic" {
-            self.send(
-                project,
-                "messages",
-                &json!({"model":model,"messages":messages,"max_tokens":2048}),
-            )
-            .await?
+        let mut body = json!({"model":model,"messages":messages});
+        for field in ["temperature", "top_p"] {
+            if parameters[field].is_number() {
+                body[field] = parameters[field].clone();
+            }
+        }
+        let max_tokens = parameters["max_tokens"].as_u64().filter(|n| *n > 0);
+        let route = if self.format == "anthropic" {
+            let (system, chat): (Vec<_>, Vec<_>) = messages
+                .iter()
+                .partition(|message| message["role"] == "system");
+            let system = system
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !system.is_empty() {
+                body["system"] = json!(system);
+            }
+            body["messages"] = json!(chat);
+            body["max_tokens"] = json!(max_tokens.unwrap_or(2048));
+            "messages"
         } else {
-            self.send(
-                project,
-                "chat/completions",
-                &json!({"model":model,"messages":messages}),
-            )
-            .await?
+            if let Some(max_tokens) = max_tokens {
+                body["max_completion_tokens"] = json!(max_tokens);
+            }
+            "chat/completions"
         };
+        let value = self.send(project, route, &body).await?;
         let output = if self.format == "anthropic" {
             value["content"]
                 .as_array()

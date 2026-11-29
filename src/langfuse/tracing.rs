@@ -111,6 +111,32 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 }
             }
         }
+        "events.listCursor" => {
+            let mut rows = event_rows(store, project, input)?;
+            let key = |row: &Value| {
+                (
+                    parse_time(&row["startTime"]).unwrap_or_default(),
+                    row["traceId"].as_str().unwrap_or_default().to_owned(),
+                    row["id"].as_str().unwrap_or_default().to_owned(),
+                )
+            };
+            rows.sort_by_key(|row| std::cmp::Reverse(key(row)));
+            if let Some(cursor) = input["cursor"].as_object() {
+                let cursor = (
+                    parse_time(&cursor["lastStartTimeTo"]).context("Invalid observation cursor")?,
+                    required(&input["cursor"], "lastTraceId")?.to_owned(),
+                    required(&input["cursor"], "lastId")?.to_owned(),
+                );
+                rows.retain(|row| key(row) < cursor);
+            }
+            let (limit, _) = pagination(input)?;
+            let more = rows.len() > limit;
+            rows.truncate(limit);
+            let next = rows.last().filter(|_| more).map(|row| json!({
+                "lastStartTimeTo": row["startTime"], "lastTraceId": row["traceId"], "lastId": row["id"],
+            }));
+            json!({"observations":rows,"hasMore":more,"nextCursor":next})
+        }
         "events.byTraceId" => {
             let id = required(input, "traceId")?;
             let trace = store
@@ -170,7 +196,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 )?
                 .0
         ),
-        "events.batchIO" => {
+        "events.batchIO" | "events.experimentBatchIO" => {
             let ids = input["observations"]
                 .as_array()
                 .context("Observations are required")?;
@@ -192,6 +218,15 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 };
                 if let Some(observation) = item {
                     let mut value = json!({"id": observation.id, "input": observation.input, "output": observation.output, "metadata": observation.metadata});
+                    if input["includeToolCalls"] == true {
+                        value["toolCalls"] = observation.metadata["toolCalls"].clone();
+                    }
+                    if name == "events.experimentBatchIO" {
+                        let context =
+                            super::evaluation_rules::experiment_context(store, project, trace)?;
+                        value["experimentItemExpectedOutput"] = context["expectedOutput"].clone();
+                        value["experimentItemMetadata"] = context["metadata"].clone();
+                    }
                     compact_io(
                         &mut value,
                         input["truncated"]
@@ -419,7 +454,12 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
     Ok(result)
 }
 
-fn observation(store: &Store, project: &str, trace: &str, id: &str) -> Result<Option<Observation>> {
+pub(super) fn observation(
+    store: &Store,
+    project: &str,
+    trace: &str,
+    id: &str,
+) -> Result<Option<Observation>> {
     store.access(|conn| {
         let raw = conn
             .query_row(
@@ -469,7 +509,7 @@ fn observation_wire(item: &Observation, project: &str, with_io: bool) -> Value {
     data
 }
 
-fn event_wire(item: &Observation, trace: &Trace, project: &str, with_io: bool) -> Value {
+pub(super) fn event_wire(item: &Observation, trace: &Trace, project: &str, with_io: bool) -> Value {
     let mut event = observation_wire(item, project, with_io);
     event["traceName"] = json!(trace.name);
     event["traceTags"] = json!(trace.tags);
@@ -478,6 +518,9 @@ fn event_wire(item: &Observation, trace: &Trace, project: &str, with_io: bool) -
     event["release"] = json!(trace.release);
     event["bookmarked"] = json!(false);
     event["public"] = json!(false);
+    event["source"] = json!(trace.source);
+    event["evaluatorId"] = trace.metadata["evaluatorId"].clone();
+    event["evaluationRuleId"] = trace.metadata["evaluationRuleId"].clone();
     event
 }
 
@@ -543,7 +586,7 @@ fn trace_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>>
         .collect())
 }
 
-fn event_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
+pub(super) fn event_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
     let (observations, _) = store.observations(
         project,
         input["traceId"].as_str(),
@@ -569,6 +612,23 @@ fn event_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>>
                 return None;
             }
             let mut row = event_wire(&item, trace, project, true);
+            if trace.source == "Experiment"
+                && input["filter"].as_array().is_some_and(|filters| {
+                    filters.iter().any(|filter| {
+                        filter["column"].as_str().is_some_and(|column| {
+                            column.starts_with("experiment") || column == "isExperimentItemRootSpan"
+                        })
+                    })
+                })
+            {
+                let context =
+                    super::evaluation_rules::experiment_context(store, project, &trace.id).ok()?;
+                row["experimentId"] = context["experimentId"].clone();
+                row["experimentName"] = context["experimentName"].clone();
+                row["experimentDatasetId"] = context["datasetId"].clone();
+                row["isExperimentItemRootSpan"] =
+                    json!(context.is_object() && item.parent_id.is_none());
+            }
             if let Some(names) = topics.get(&trace.id) {
                 row["topics"] = names.clone();
             }
@@ -893,7 +953,7 @@ fn pagination(input: &Value) -> Result<(usize, usize)> {
     Ok((limit as usize, (page * limit) as usize))
 }
 
-fn table_page(input: &Value) -> Value {
+pub(super) fn table_page(input: &Value) -> Value {
     let mut page = input.clone();
     page["page"] = json!(input["page"].as_u64().unwrap_or(1).saturating_sub(1));
     page

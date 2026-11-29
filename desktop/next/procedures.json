@@ -163,6 +163,10 @@
     "query",
     "application"
   ],
+  "batchAction.runEvaluation.create": [
+    "mutation",
+    "project"
+  ],
   "comments.create": [
     "mutation",
     "project"
@@ -370,15 +374,155 @@
     "mutation",
     "project"
   ],
+  "defaultLlmModel.deleteDefaultModel": [
+    "mutation",
+    "project"
+  ],
+  "defaultLlmModel.fetchDefaultModel": [
+    "query",
+    "project"
+  ],
+  "defaultLlmModel.upsertDefaultModel": [
+    "mutation",
+    "project"
+  ],
   "evals.codeEvalCapabilities": [
     "query",
     "application"
+  ],
+  "evals.globalJobConfigs": [
+    "query",
+    "project"
+  ],
+  "evalsV2.activationCostEstimates": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.costByEvaluatorIds": [
+    "query",
+    "project"
+  ],
+  "evalsV2.create": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.delete": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.deleteMany": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.executionSummaries": [
+    "query",
+    "project"
+  ],
+  "evalsV2.filterOptions": [
+    "query",
+    "project"
+  ],
+  "evalsV2.get": [
+    "query",
+    "project"
+  ],
+  "evalsV2.list": [
+    "query",
+    "project"
+  ],
+  "evalsV2.listGallery": [
+    "query",
+    "project"
   ],
   "evalsV2.options": [
     "query",
     "project"
   ],
+  "evalsV2.rules.attach": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.costByRuleIds": [
+    "query",
+    "project"
+  ],
+  "evalsV2.rules.create": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.createOrAttachFromEvaluatorFilters": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.delete": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.deleteMany": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.detach": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.filterOptions": [
+    "query",
+    "project"
+  ],
+  "evalsV2.rules.get": [
+    "query",
+    "project"
+  ],
+  "evalsV2.rules.list": [
+    "query",
+    "project"
+  ],
   "evalsV2.rules.listForExperimentDataset": [
+    "query",
+    "project"
+  ],
+  "evalsV2.rules.listRulesForEvaluator": [
+    "query",
+    "project"
+  ],
+  "evalsV2.rules.reusableFilters": [
+    "query",
+    "project"
+  ],
+  "evalsV2.rules.setEnabled": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.setManyEnabled": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.suggestName": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.rules.update": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.suggestDescription": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.suggestName": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.test": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.update": [
+    "mutation",
+    "project"
+  ],
+  "evalsV2.versions": [
     "query",
     "project"
   ],
@@ -398,6 +542,10 @@
     "query",
     "project"
   ],
+  "events.experimentBatchIO": [
+    "query",
+    "project"
+  ],
   "events.filterOptions": [
     "query",
     "project"
@@ -407,6 +555,10 @@
     "project"
   ],
   "events.getSdkVersionInfo": [
+    "query",
+    "project"
+  ],
+  "events.listCursor": [
     "query",
     "project"
   ],
