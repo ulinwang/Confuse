@@ -798,6 +798,14 @@
     "query",
     "project"
   ],
+  "llmApiKey.test": [
+    "mutation",
+    "project"
+  ],
+  "llmApiKey.testUpdate": [
+    "mutation",
+    "project"
+  ],
   "llmApiKey.update": [
     "mutation",
     "project"
@@ -832,6 +840,10 @@
   ],
   "llmTools.update": [
     "mutation",
+    "project"
+  ],
+  "media.getById": [
+    "query",
     "project"
   ],
   "media.getByTraceOrObservationId": [
@@ -909,6 +921,30 @@
   "observations.byId": [
     "query",
     "project"
+  ],
+  "organizationLlmApiKey.all": [
+    "query",
+    "organization"
+  ],
+  "organizationLlmApiKey.create": [
+    "mutation",
+    "organization"
+  ],
+  "organizationLlmApiKey.delete": [
+    "mutation",
+    "organization"
+  ],
+  "organizationLlmApiKey.test": [
+    "mutation",
+    "organization"
+  ],
+  "organizationLlmApiKey.testUpdate": [
+    "mutation",
+    "organization"
+  ],
+  "organizationLlmApiKey.update": [
+    "mutation",
+    "organization"
   ],
   "organizationModels.delete": [
     "mutation",
@@ -1056,6 +1092,18 @@
     "application"
   ],
   "public.tracingSearchConfig": [
+    "query",
+    "project"
+  ],
+  "scoreAnalytics.estimateScoreComparisonSize": [
+    "query",
+    "project"
+  ],
+  "scoreAnalytics.getScoreComparisonAnalytics": [
+    "query",
+    "project"
+  ],
+  "scoreAnalytics.getScoreIdentifiers": [
     "query",
     "project"
   ],

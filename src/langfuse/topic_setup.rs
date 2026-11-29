@@ -89,12 +89,7 @@ pub(crate) fn processing_enabled(store: &Store, project: &str) -> Result<bool> {
 
 fn model_slot(store: &Store, project: &str, value: &Value) -> Result<Provider> {
     let name = required(value, "provider")?;
-    let id = store
-        .resources(project, "llm-connections")?
-        .into_iter()
-        .find(|item| item["name"] == name || item["id"] == name)
-        .ok_or_else(|| fail("NOT_FOUND", "Model connection not found in this project"))?;
-    store.provider(project, required(&id, "id")?)
+    store.provider(project, name)
 }
 
 fn map_models(store: &Store, project: &str, settings: &Value) -> Result<Value> {

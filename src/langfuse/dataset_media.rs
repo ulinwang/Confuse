@@ -1,4 +1,4 @@
-use super::{dataset_history, fail};
+use super::{dataset_history, fail, signed_media};
 use crate::{
     desktop::required,
     model::{iso, now_ns, parse_time, stable_id},
@@ -8,10 +8,10 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const FIELDS: &[&str] = &["input", "expectedOutput", "metadata"];
+const FIELDS: &[&str] = &["expectedOutput", "input", "metadata"];
 const MEDIA_MAX_BYTES: i64 = 32 * 1024 * 1024;
 
 pub(super) fn request(
@@ -146,35 +146,98 @@ fn item_media(store: &Store, project: &str, input: &Value) -> Result<Value> {
     ))
 }
 
-fn markers(value: &Value, ids: &mut BTreeSet<String>) {
+struct MediaReference<'a> {
+    id: &'a str,
+    field: &'static str,
+    path: String,
+    marker: &'a str,
+}
+
+fn reference_id(text: &str) -> Option<&str> {
+    let marker = text
+        .strip_prefix("@@@langfuseMedia:")?
+        .strip_suffix("@@@")?;
+    let mut id = "";
+    let mut media_type = false;
+    let mut source = false;
+    for part in marker.split('|').filter(|part| !part.is_empty()) {
+        let (key, value) = part.split_once('=')?;
+        match key.trim() {
+            "id" => id = value.trim(),
+            "type" => media_type = !value.trim().is_empty(),
+            "source" => source = !value.trim().is_empty(),
+            _ => {}
+        }
+    }
+    (media_type
+        && source
+        && !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)))
+    .then_some(id)
+}
+
+fn collect_references<'a>(
+    value: &'a Value,
+    field: &'static str,
+    path: &mut String,
+    results: &mut Vec<MediaReference<'a>>,
+) -> Result<()> {
     match value {
-        Value::String(text) => {
-            for suffix in text.split("@@@langfuseMedia:").skip(1) {
-                if let Some((prefix, _)) = suffix.split_once("@@@")
-                    && let Some(id) = prefix.split('|').find_map(|tag| tag.strip_prefix("id="))
-                    && id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-                {
-                    ids.insert(id.to_owned());
-                }
+        Value::String(text) if let Some(id) = reference_id(text) => {
+            if results.len() == 500 {
+                bail!("Too many dataset media references");
+            }
+            results.push(MediaReference {
+                id,
+                field,
+                path: path.clone(),
+                marker: text,
+            });
+        }
+        Value::Array(values) => {
+            let len = path.len();
+            for (index, value) in values.iter().enumerate() {
+                use std::fmt::Write;
+                write!(path, "[{index}]")?;
+                collect_references(value, field, path, results)?;
+                path.truncate(len);
             }
         }
-        Value::Array(values) => values.iter().for_each(|value| markers(value, ids)),
-        Value::Object(fields) => fields.values().for_each(|value| markers(value, ids)),
+        Value::Object(fields) => {
+            let len = path.len();
+            for (key, value) in fields {
+                use std::fmt::Write;
+                write!(
+                    path,
+                    "['{}']",
+                    key.replace('\\', "\\\\").replace('\'', "\\'")
+                )?;
+                collect_references(value, field, path, results)?;
+                path.truncate(len);
+            }
+        }
         _ => {}
     }
+    Ok(())
+}
+
+fn references(row: &Value) -> Result<Vec<MediaReference<'_>>> {
+    let mut references = Vec::new();
+    let mut path = "$".to_owned();
+    for &field in FIELDS {
+        collect_references(&row[field], field, &mut path, &mut references)?;
+    }
+    Ok(references)
 }
 
 pub(crate) fn check_references(tx: &Transaction<'_>, project: &str, row: &Value) -> Result<()> {
-    let mut ids = BTreeSet::new();
-    for field in FIELDS {
-        markers(&row[*field], &mut ids);
-    }
-    if ids.len() > 500 {
-        bail!("Too many dataset media references");
-    }
+    let ids: BTreeSet<_> = references(row)?
+        .into_iter()
+        .map(|reference| reference.id)
+        .collect();
     let mut query = tx.prepare(
         "SELECT EXISTS(SELECT 1 FROM media WHERE project=?1 AND id=?2 AND bytes IS NOT NULL)",
     )?;
@@ -187,31 +250,80 @@ pub(crate) fn check_references(tx: &Transaction<'_>, project: &str, row: &Value)
 }
 
 pub(super) fn resolve(store: &Store, project: &str, item: &Value) -> Result<Vec<Value>> {
-    let mut references = Vec::new();
-    for field in FIELDS {
-        let mut ids = BTreeSet::new();
-        markers(&item[*field], &mut ids);
-        references.extend(ids.into_iter().map(|id| (field, id)));
-    }
+    let references = references(item)?;
     if references.is_empty() {
         return Ok(Vec::new());
     }
     store.transaction(|tx| {
         let now = now_ns();
-        let expires = now + 3_600_000_000_000;
-        tx.execute("DELETE FROM media_read_grants WHERE expires_ns<=?1",[now])?;
-        let mut query = tx.prepare("SELECT mime,size FROM media WHERE project=?1 AND id=?2 AND bytes IS NOT NULL")?;
+        tx.execute("DELETE FROM media_read_grants WHERE expires_ns<=?1", [now])?;
+        let mut query = tx.prepare(
+            "SELECT mime,size FROM media WHERE project=?1 AND id=?2 AND bytes IS NOT NULL",
+        )?;
+        let mut resolved = BTreeMap::new();
         let mut result = Vec::new();
-        for (field,id) in references.into_iter().take(500) {
-            if let Some((mime,size)) = query.query_row(params![project,id],
-                |row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?))).optional()? {
-                let grant = Uuid::new_v4().to_string();
-                tx.execute("INSERT INTO media_read_grants(grant,project,media_id,expires_ns) VALUES(?1,?2,?3,?4)",
-                    params![grant,project,id,expires])?;
-                result.push(json!({"mediaId":id,"contentType":mime,"contentLength":size,"field":field,
-                    "url":format!("confuse-ui://workspace/api/confuse/media/{grant}"),"urlExpiry":iso(expires)}));
+        for reference in references {
+            use std::collections::btree_map::Entry;
+            let media = match resolved.entry(reference.id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let item = query
+                        .query_row(params![project, reference.id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })
+                        .optional()?;
+                    entry.insert(
+                        item.map(|(mime, size)| {
+                            signed_media(tx, project, reference.id, &mime, size, now)
+                        })
+                        .transpose()?,
+                    )
+                }
+            };
+            if let Some(media) = media {
+                result.push(json!({"field":reference.field,"jsonPath":reference.path,
+                    "referenceString":reference.marker,"media":media}));
             }
         }
         Ok(result)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::DEFAULT_PROJECT;
+
+    #[test]
+    fn saved_media_references_keep_their_field_and_path() {
+        let store = Store::memory().unwrap();
+        store
+            .access(|conn| {
+                conn.execute(
+                    "INSERT INTO media(project,id,mime,size,digest,grant,expires_ns,bytes)
+                 VALUES(?1,'image','image/png',1,'digest','pending',0,X'00')",
+                    [DEFAULT_PROJECT],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let marker = "@@@langfuseMedia:type=image/png|id=image|source=bytes@@@";
+        let references = resolve(
+            &store,
+            DEFAULT_PROJECT,
+            &json!({
+                "input":{"images":[marker, format!("Text with {marker}")]},
+                "expectedOutput":marker,
+            }),
+        )
+        .unwrap();
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0]["field"], "expectedOutput");
+        assert_eq!(references[0]["jsonPath"], "$");
+        assert_eq!(references[1]["field"], "input");
+        assert_eq!(references[1]["jsonPath"], "$['images'][0]");
+        assert_eq!(references[1]["referenceString"], marker);
+        assert_eq!(references[1]["media"]["mediaId"], "image");
+        assert_eq!(references[0]["media"], references[1]["media"]);
+    }
 }

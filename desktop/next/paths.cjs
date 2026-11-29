@@ -67,4 +67,8 @@ function appUrl(url) {
   return null;
 }
 
-module.exports = { appUrl, workspacePaths };
+function mediaGrant(pathname) {
+  return /^\/api\/confuse\/media\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(pathname)?.[1] ?? null;
+}
+
+module.exports = { appUrl, mediaGrant, workspacePaths };

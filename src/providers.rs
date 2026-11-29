@@ -22,6 +22,7 @@ use uuid::Uuid;
 const SERVICE: &str = "io.github.ulinwang.confuse-zero";
 const RESPONSE_CAP: usize = 1_048_576;
 pub(crate) const GATEWAY_CONNECTIONS: &str = "gateway-connections";
+pub(crate) const ORGANIZATION_CONNECTIONS: &str = "organization-llm-connections";
 
 #[derive(Clone, Debug)]
 pub struct Provider {
@@ -32,6 +33,7 @@ pub struct Provider {
     pub model: String,
     pub embedding_model: String,
     has_key: bool,
+    organization_owned: bool,
 }
 
 impl Provider {
@@ -52,6 +54,7 @@ impl Provider {
                 .unwrap_or_default()
                 .to_owned(),
             has_key: data["hasKey"].as_bool().unwrap_or_default(),
+            organization_owned: data["scope"] == "organization",
         })
     }
 
@@ -65,7 +68,12 @@ impl Provider {
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder> {
         let key = if self.has_key {
-            Some(model_key(account(project, &self.id)).await?)
+            let owner = if self.organization_owned {
+                DEFAULT_PROJECT
+            } else {
+                project
+            };
+            Some(model_key(account(owner, &self.id)).await?)
         } else {
             None
         };
@@ -132,9 +140,24 @@ impl Provider {
         route: &str,
         value: &Value,
     ) -> Result<reqwest::Response> {
-        let request = self
-            .with_key(project, client()?.post(self.endpoint(route)?).json(value))
-            .await?;
+        self.send_request_with_credential(project, route, value, None)
+            .await
+    }
+
+    async fn send_request_with_credential(
+        &self,
+        project: &str,
+        route: &str,
+        value: &Value,
+        credential: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let request = client()?.post(self.endpoint(route)?).json(value);
+        let request = match credential {
+            Some(key) => self
+                .authenticate(request, Some(key))
+                .timeout(Duration::from_secs(20)),
+            None => self.with_key(project, request).await?,
+        };
         let response = request.send().await?;
         if !response.status().is_success() {
             bail!("{} returned HTTP {}", self.name, response.status().as_u16());
@@ -163,6 +186,33 @@ impl Provider {
         model: Option<&str>,
         messages: &[Value],
         parameters: &Value,
+    ) -> Result<(String, Value)> {
+        self.complete_with_credential(project, model, messages, parameters, None)
+            .await
+    }
+
+    pub(crate) async fn test_connection(
+        &self,
+        project: &str,
+        credential: Option<&str>,
+    ) -> Result<()> {
+        let messages = [json!({"role":"user","content":"How are you?"})];
+        tokio::time::timeout(
+            Duration::from_secs(22),
+            self.complete_with_credential(project, None, &messages, &Value::Null, credential),
+        )
+        .await
+        .context("Model connection test timed out")??;
+        Ok(())
+    }
+
+    async fn complete_with_credential(
+        &self,
+        project: &str,
+        model: Option<&str>,
+        messages: &[Value],
+        parameters: &Value,
+        credential: Option<&str>,
     ) -> Result<(String, Value)> {
         let model = model.filter(|s| !s.is_empty()).unwrap_or(&self.model);
         let mut body = json!({"model":model,"messages":messages});
@@ -193,7 +243,11 @@ impl Provider {
             }
             "chat/completions"
         };
-        let value = self.send(project, route, &body).await?;
+        let value = bounded_json(
+            self.send_request_with_credential(project, route, &body, credential)
+                .await?,
+        )
+        .await?;
         let output = if self.format == "anthropic" {
             value["content"]
                 .as_array()
@@ -248,11 +302,29 @@ impl Provider {
 
 impl Store {
     pub fn provider(&self, project: &str, id: &str) -> Result<Provider> {
-        Provider::from_value(
-            &self
-                .resource(project, "llm-connections", id)?
+        let item = self.resource(project, "llm-connections", id)?;
+        let item = match item {
+            Some(item) => item,
+            None => self
+                .resource(DEFAULT_PROJECT, ORGANIZATION_CONNECTIONS, id)?
                 .context("Model connection is unavailable")?,
-        )
+        };
+        Provider::from_value(&item)
+    }
+
+    pub(crate) fn effective_providers(&self, project: &str) -> Result<Vec<Value>> {
+        let mut project_rows = self.resources(project, "llm-connections")?;
+        let organization_rows = self.resources(DEFAULT_PROJECT, ORGANIZATION_CONNECTIONS)?;
+        let inherited = organization_rows
+            .into_iter()
+            .filter(|candidate| {
+                !project_rows
+                    .iter()
+                    .any(|row| row["name"] == candidate["name"])
+            })
+            .collect::<Vec<_>>();
+        project_rows.extend(inherited);
+        Ok(project_rows)
     }
 
     pub fn configure_provider(&self, project: &str, data: Value) -> Result<Value> {
@@ -279,6 +351,11 @@ impl Store {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         data["id"] = json!(id);
+        data["scope"] = json!(if kind == ORGANIZATION_CONNECTIONS {
+            "organization"
+        } else {
+            "project"
+        });
         data["hasKey"] =
             json!(key.is_some() || previous.as_ref().is_some_and(|obj| obj["hasKey"] == true));
         let provider = Provider::from_value(&data)?;
@@ -331,7 +408,9 @@ impl Store {
     }
 
     pub(crate) fn remove_provider_for(&self, project: &str, kind: &str, id: &str) -> Result<bool> {
-        let provider = self.resource(project, kind, id)?;
+        let provider = self
+            .resource(project, kind, id)?
+            .filter(|row| row["id"] == id);
         if let Some(data) = &provider
             && data["hasKey"] == true
         {
@@ -343,7 +422,11 @@ impl Store {
 
     pub fn remove_provider_keys(&self) -> Result<()> {
         for project in self.projects()? {
-            for kind in ["llm-connections", GATEWAY_CONNECTIONS] {
+            for kind in [
+                "llm-connections",
+                ORGANIZATION_CONNECTIONS,
+                GATEWAY_CONNECTIONS,
+            ] {
                 for item in self.resources(&project.id, kind)? {
                     if item["hasKey"] == true {
                         delete_key(&project.id, field(&item, "id")?)?;

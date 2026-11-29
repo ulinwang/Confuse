@@ -24,6 +24,7 @@ pub(crate) mod gateway_connections;
 pub(crate) mod model_pricing;
 pub(crate) mod monitors;
 pub(crate) mod playground;
+mod score_analytics;
 mod scores;
 mod session_views;
 pub(crate) mod topic_maps;
@@ -192,7 +193,8 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "webCallouts.enabled" => {
             json!({ "enabled": false, "id": null, "name": null, "toastMessage": null })
         }
-        "media.getByTraceOrObservationId" => media(store, project, input)?,
+        "media.getByTraceOrObservationId" => trace_media(store, project, input)?,
+        "media.getById" => media_by_id(store, project, input)?,
         "automations.getAutomations" if input["eventSource"] == "monitor" => json!([{
             "id": monitors::NOTIFICATION_TRIGGER,
             "name": "Notification Center",
@@ -207,6 +209,9 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         }),
         _ if name.starts_with("monitors.") => monitors::request(store, project, name, input)?,
         "scores.getScoreColumns" => dashboard::score_columns(store, project, input)?,
+        _ if name.starts_with("scoreAnalytics.") => {
+            score_analytics::request(store, project, name, input)?
+        }
         _ if name.starts_with("scores.") || name.starts_with("scoreConfigs.") => {
             scores::request(store, project, name, input)?
         }
@@ -220,7 +225,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         _ if name.starts_with("annotationQueues.") || name.starts_with("annotationQueueItems.") => {
             annotation::request(store, project, name, input)?
         }
-        _ if name.starts_with("llmApiKey.") => {
+        _ if name.starts_with("llmApiKey.") || name.starts_with("organizationLlmApiKey.") => {
             playground::connection(store, project, name, input).await?
         }
         _ if name.starts_with("llmSchemas.") || name.starts_with("llmTools.") => {
@@ -360,11 +365,50 @@ fn project_name<'a>(input: &'a Value, field: &str) -> Result<&'a str> {
     Ok(name)
 }
 
-fn media(store: &Store, project: &str, input: &Value) -> Result<Value> {
+const MEDIA_TTL_SECONDS: i64 = 3600;
+
+fn signed_media(
+    tx: &rusqlite::Transaction<'_>,
+    project: &str,
+    id: &str,
+    mime: &str,
+    size: i64,
+    now: i64,
+) -> Result<Value> {
+    let grant = uuid::Uuid::new_v4().to_string();
+    let expiry = now + MEDIA_TTL_SECONDS * 1_000_000_000;
+    tx.execute(
+        "INSERT INTO media_read_grants(grant,project,media_id,expires_ns) VALUES(?1,?2,?3,?4)",
+        params![grant, project, id, expiry],
+    )?;
+    Ok(json!({"mediaId":id,"contentType":mime,"contentLength":size,
+        "url":format!("confuse-ui://workspace/api/confuse/media/{grant}"),"urlExpiry":iso(expiry)}))
+}
+
+fn media_by_id(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let id = required(input, "mediaId")?;
+    store.transaction(|tx| {
+        let (mime, size) = tx
+            .query_row(
+                "SELECT mime,size FROM media WHERE project=?1 AND id=?2 AND bytes IS NOT NULL",
+                params![project, id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| fail("NOT_FOUND", "Media asset not found"))?;
+        let now = now_ns();
+        tx.execute("DELETE FROM media_read_grants WHERE expires_ns<=?1", [now])?;
+        let mut media = signed_media(tx, project, id, &mime, size, now)?;
+        media["urlTtlSeconds"] = json!(MEDIA_TTL_SECONDS);
+        Ok(media)
+    })
+}
+
+fn trace_media(store: &Store, project: &str, input: &Value) -> Result<Value> {
     let trace = required(input, "traceId")?;
     let observation = input["observationId"].as_str().unwrap_or_default();
     let now = now_ns();
-    let expiry = now + 3_600_000_000_000;
     store.transaction(|tx| {
         let mut query = tx.prepare(
             "SELECT m.id,m.mime,m.size,l.field FROM media_trace_links l JOIN media m ON m.project=l.project AND m.id=l.media_id
@@ -381,11 +425,9 @@ fn media(store: &Store, project: &str, input: &Value) -> Result<Value> {
         tx.execute("DELETE FROM media_read_grants WHERE expires_ns<=?1",[now])?;
         let mut rows=Vec::with_capacity(matches.len());
         for (id,mime,size,field) in matches {
-            let grant=uuid::Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO media_read_grants(grant,project,media_id,expires_ns) VALUES(?1,?2,?3,?4)",
-                params![grant,project,id,expiry])?;
-            rows.push(json!({"mediaId":id,"contentType":mime,"contentLength":size,"field":field,
-                "url":format!("/api/confuse/media/{grant}"),"urlExpiry":iso(expiry)}));
+            let mut media = signed_media(tx, project, &id, &mime, size, now)?;
+            media["field"] = json!(field);
+            rows.push(media);
         }
         Ok(json!(rows))
     })
@@ -428,7 +470,6 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     | "validFrom"
                     | "validTo"
                     | "datasetVersion"
-                    | "urlExpiry"
                     | "updatedAt"
                     | "minTimestamp"
                     | "maxTimestamp"
@@ -511,11 +552,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            media(&store, project, &json!({"traceId":"trace"})).unwrap(),
+            trace_media(&store, project, &json!({"traceId":"trace"})).unwrap(),
             json!([])
         );
         assert_eq!(
-            media(
+            trace_media(
                 &store,
                 &other.id,
                 &json!({"traceId":"trace","observationId":"span"})
@@ -523,7 +564,7 @@ mod tests {
             .unwrap(),
             json!([])
         );
-        let rows = media(
+        let rows = trace_media(
             &store,
             project,
             &json!({"traceId":"trace","observationId":"span"}),
@@ -533,8 +574,12 @@ mod tests {
         let grant = rows[0]["url"]
             .as_str()
             .unwrap()
-            .strip_prefix("/api/confuse/media/")
+            .strip_prefix("confuse-ui://workspace/api/confuse/media/")
             .unwrap();
+        let by_id = media_by_id(&store, project, &json!({"mediaId":"fixture"})).unwrap();
+        assert_eq!(by_id["mediaId"], "fixture");
+        assert_eq!(by_id["urlTtlSeconds"], MEDIA_TTL_SECONDS);
+        assert!(media_by_id(&store, &other.id, &json!({"mediaId":"fixture"})).is_err());
         let router = crate::api::router(store.clone());
         let url = format!("/media-object/{grant}");
         let read = router

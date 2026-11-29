@@ -5,7 +5,7 @@ const { mkdirSync } = require("node:fs");
 const path = require("node:path");
 const { Backend } = require("./backend.cjs");
 const { WorkspaceRenderer } = require("./next/window.cjs");
-const { appUrl } = require("./next/paths.cjs");
+const { appUrl, mediaGrant } = require("./next/paths.cjs");
 const { workspaceApi } = require("./next/rpc.cjs");
 const { verifyBundle, removeInstallation } = require("./uninstall.cjs");
 const channels = require("./channels.cjs");
@@ -62,7 +62,13 @@ function createWindow() {
     mainWindow.hide();
   });
   mainWindow.on("closed", () => { mainWindow = undefined; });
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const asset = appUrl(url);
+    if (asset && !asset.search && !asset.hash && mediaGrant(asset.pathname)) {
+      openMediaWindow(asset.href);
+    }
+    return { action: "deny" };
+  });
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (!trustedPage(url)) event.preventDefault();
   });
@@ -70,6 +76,20 @@ function createWindow() {
   mainWindow.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   mainWindow.webContents.session.setPermissionCheckHandler(() => false);
   void mainWindow.loadURL(ui + "/project/" + encodeURIComponent(lastProjectId));
+}
+
+function openMediaWindow(url) {
+  const preview = new BrowserWindow({
+    parent: mainWindow, width: 780, height: 600, title: "Attachment", show: false,
+    webPreferences: { contextIsolation: true, sandbox: true, javascript: false, plugins: true },
+  });
+  preview.webContents.on("will-navigate", event => event.preventDefault());
+  preview.webContents.on("will-redirect", event => event.preventDefault());
+  preview.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  preview.once("ready-to-show", () => preview.show());
+  void preview.loadURL(url).catch(() => {
+    if (!preview.isDestroyed()) preview.destroy();
+  });
 }
 
 function showMainWindow() {

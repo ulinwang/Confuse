@@ -52,6 +52,15 @@ write(path.join(web, "tsconfig.json"), JSON.stringify({
 cpSync(path.join(root, "package.json"), path.join(web, "package.json"));
 
 replace(path.join(src, "utils/api.ts"), "return window.location.origin;", 'return window.location.protocol === "confuse-ui:" ? "" : window.location.origin;');
+replace(path.join(src, "components/ui/safe-url.ts"),
+  "  getSafeUrl(value, {\n    allowedProtocols: SAFE_IMAGE_PROTOCOLS,\n  });",
+  String.raw`  typeof value === "string" &&
+  /^confuse-ui:\/\/workspace\/api\/confuse\/media\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+    ? value
+    : getSafeUrl(value, { allowedProtocols: SAFE_IMAGE_PROTOCOLS });`);
+replace(path.join(src, "components/ui/ResizableImage.tsx"),
+  "                loader={customLoader}",
+  '                loader={customLoader}\n                unoptimized={safeSrc.startsWith("confuse-ui://workspace/api/confuse/media/")}');
 replace(path.join(src, "env.mjs"), 'skipValidation: process.env.DOCKER_BUILD === "1",', "skipValidation: true,");
 replace(path.join(src, "env.mjs"), "process.env.NEXT_PUBLIC_LANGFUSE_PLAYGROUND_STREAMING_ENABLED_DEFAULT,", '"true",');
 

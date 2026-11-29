@@ -1,5 +1,6 @@
 const procedures = require("./procedures.json");
 const { stripTypeScriptTypes } = require("node:module");
+const { mediaGrant } = require("./paths.cjs");
 const organization = "local";
 const maxBodyBytes = 8 * 1024 * 1024;
 const maxBatch = 24;
@@ -170,12 +171,12 @@ function workspaceApi(backend, access) {
         return new Response(null, { status: 503, headers });
       }
     }
-    const media = /^\/api\/confuse\/media\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(url.pathname);
+    const media = mediaGrant(url.pathname);
     if (media && request.method === "GET") {
       try {
         const port = await backend.request("langfuse.media-port", {});
         if (!Number.isInteger(port) || port < 1 || port > 65_535) return new Response(null, { status: 503, headers });
-        const asset = await fetch("http://127.0.0.1:" + port + "/media-object/" + media[1], {
+        const asset = await fetch("http://127.0.0.1:" + port + "/media-object/" + media, {
           signal: request.signal, redirect: "error",
         });
         const type = asset.headers.get("content-type") || "";

@@ -295,17 +295,13 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 .ok_or_else(|| fail("NOT_FOUND", "Prompt version not found"))?;
             let model = &input["modelConfig"];
             let provider = required(model, "provider")?;
-            let connection = store
-                .resources(project, "llm-connections")?
-                .into_iter()
-                .find(|item| item["name"] == provider || item["id"] == provider)
-                .context("Choose a local model connection")?;
+            let connection = store.provider(project, provider)?;
             let run_name = required(input, "runName")?;
             let job = queue_experiment(
                 store,
                 project,
                 json!({
-                    "name":run_name,"datasetId":dataset_id,"promptId":prompt_id,"provider":connection["id"],
+                    "name":run_name,"datasetId":dataset_id,"promptId":prompt_id,"provider":connection.id,
                     "model":required(model,"model")?,"description":input["description"],"datasetVersion":input["datasetVersion"],
                     "metadata":{"prompt_id":prompt_id,"provider":provider,"model":model["model"],
                         "experiment_name":required(input,"name")?,"experiment_run_name":run_name,

@@ -570,13 +570,15 @@ pub(super) fn stored_map_models(store: &Store, project: &str) -> Result<Value> {
         .iter()
         .find(|map| map["mode"] == "live")
         .or_else(|| maps.first());
-    let providers = store.resources(project, "llm-connections")?;
     let slot = |name: &str, field: &str| {
         map.and_then(|map| {
-            let connection = providers
-                .iter()
-                .find(|connection| connection["id"] == map[name])?;
-            Some(json!({ "provider": connection["name"], "model": connection[field] }))
+            let connection = store.provider(project, map[name].as_str()?).ok()?;
+            let model = if field == "embeddingModel" {
+                connection.embedding_model
+            } else {
+                connection.model
+            };
+            Some(json!({ "provider": connection.name, "model": model }))
         })
     };
     Ok(json!({

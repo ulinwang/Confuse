@@ -29,6 +29,7 @@ pub const KINDS: &[&str] = &[
     "models",
     "organization-models",
     "llm-connections",
+    crate::providers::ORGANIZATION_CONNECTIONS,
     crate::providers::GATEWAY_CONNECTIONS,
     "gateway-budgets",
     "llm-schemas",
