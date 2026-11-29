@@ -36,6 +36,8 @@ pub(crate) struct GatewayKey {
     pub id: String,
     pub project: String,
     pub allowed_models: Option<Vec<String>>,
+    pub workspace_connections: bool,
+    pub service_account: bool,
 }
 
 impl Store {
@@ -237,18 +239,38 @@ impl Store {
     pub(crate) fn gateway_key(&self, secret: &str) -> Result<Option<GatewayKey>> {
         let digest = Sha256::digest(secret.as_bytes());
         self.access(|conn| {
-            let row: Option<(String, String, Option<String>)> = conn
+            let row: Option<(String, String, Option<String>, bool, bool)> = conn
                 .query_row(
-                    "SELECT keys.id,project,allowed_models FROM keys LEFT JOIN key_attributes ON keys.id=key_attributes.id
+                    "SELECT keys.id,project,allowed_models,workspace_gateway_keys.id IS NOT NULL,
+                        COALESCE(issued_as='serviceAccount',0)
+                     FROM keys LEFT JOIN key_attributes ON keys.id=key_attributes.id
                      LEFT JOIN gateway_key_settings ON keys.id=gateway_key_settings.id
+                     LEFT JOIN workspace_gateway_keys ON keys.id=workspace_gateway_keys.id
                      WHERE digest=?1 AND kind='gateway' AND (expires_ns IS NULL OR expires_ns>?2)",
                     params![&digest[..], now_ns()],
-                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            row.map(|(id, project, allowed)| Ok(GatewayKey {
-                id, project, allowed_models: allowed.as_deref().map(decode).transpose()?,
-            })).transpose()
+            row.map(
+                |(id, project, allowed, workspace_connections, service_account)| {
+                    Ok(GatewayKey {
+                        id,
+                        project,
+                        allowed_models: allowed.as_deref().map(decode).transpose()?,
+                        workspace_connections,
+                        service_account,
+                    })
+                },
+            )
+            .transpose()
         })
     }
 

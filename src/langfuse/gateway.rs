@@ -1,9 +1,9 @@
-use super::{fail, tracing::paginate};
+use super::{fail, gateway_budgets as budgets, tracing::paginate};
 use crate::{
     desktop::required,
     model::{iso, now_ns, parse_time},
     resources::string_list,
-    store::{Store, decode},
+    store::{DEFAULT_PROJECT, Store, decode},
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
@@ -22,13 +22,45 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
                 json!({ "isConfigured": mode == Some("NONE") || project, "isRecording": mode != Some("NONE") && project }),
             )
         }
-        "aiGateway.getConfig" => Ok(config),
+        "aiGateway.getConfig" | "aiGateway.getOverviewConfig" => {
+            Ok(json!({ "config": config, "hasSpendLimits": budgets::has_limits(store)? }))
+        }
+        "aiGateway.getAnalyticsLabels" => {
+            let keys = keys(store)?
+                .into_iter()
+                .map(|row| {
+                    let key = &row["apiKey"];
+                    json!({"id":key["id"],"name":key["note"],"detail":key["displaySecretKey"],
+                    "ownerUserId":key["user"]["id"]})
+                })
+                .collect::<Vec<_>>();
+            Ok(
+                json!({"apiKeys":keys,"users":[{"id":"confuse-local","name":"Local","detail":null}]}),
+            )
+        }
+        "aiGateway.getNotifiableMembers" | "aiGateway.getInviteeMembers" => Ok(json!([])),
+        "aiGateway.executeAnalyticsQuery" => {
+            let project = config["defaultIngestionProjectId"]
+                .as_str()
+                .filter(|_| config["ingestionMode"] != "NONE")
+                .context("Choose a project to record Gateway requests")?;
+            let mut query = input["query"].clone();
+            if query["view"] != "observations" {
+                bail!("Gateway analytics query observations");
+            }
+            let filters = query["filters"]
+                .as_array_mut()
+                .context("Gateway filters are required")?;
+            filters.push(json!({"column":"aiGatewayKeyId","type":"string","operator":"is not null","value":null}));
+            Ok(store.metrics(project, &query)?["data"].clone())
+        }
         "aiGateway.getClientSetup" => {
             let project = config["defaultIngestionProjectId"].as_str();
-            let rows = project
+            let mut rows = project
                 .map(|project| store.resources(project, "llm-connections"))
                 .transpose()?
                 .unwrap_or_default();
+            rows.extend(super::gateway_connections::enabled_rows(store)?);
             let formats = rows
                 .iter()
                 .filter_map(|row| row["format"].as_str().map(str::to_uppercase))
@@ -80,9 +112,15 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
             Ok(json!({"isTracked":config["defaultIngestionProjectId"].is_string(),"apiKeys":using}))
         }
         "aiGateway.createApiKey" => {
-            let project = config["defaultIngestionProjectId"]
-                .as_str()
-                .context("Select a gateway project in Settings")?;
+            let project = if config["ingestionMode"] == "NONE" {
+                config["defaultIngestionProjectId"]
+                    .as_str()
+                    .unwrap_or(DEFAULT_PROJECT)
+            } else {
+                config["defaultIngestionProjectId"]
+                    .as_str()
+                    .context("Select a gateway project in Settings")?
+            };
             let expiry = if input["expiresAt"].is_null() {
                 None
             } else {
@@ -94,6 +132,8 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
             };
             let name = key_name(input)?;
             let (metadata, allowed) = key_options(input)?;
+            let spend =
+                budgets::validate(&input["spendLimit"], budgets::recording_available(&config))?;
             let issued = input["issuedAs"].as_str().unwrap_or("user");
             if !matches!(issued, "user" | "serviceAccount") {
                 bail!("Invalid gateway key type");
@@ -102,6 +142,10 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
                 let key = Store::write_key(tx,project,"gateway",Some(name),expiry)?;
                 tx.execute("INSERT INTO gateway_key_settings(id,metadata,allowed_models,issued_as) VALUES(?1,?2,?3,?4)",
                     params![key.id,metadata,allowed,issued])?;
+                tx.execute("INSERT INTO workspace_gateway_keys(id) VALUES(?1)",[&key.id])?;
+                if !spend.is_null() {
+                    budgets::set_key(tx, &key.id, &spend)?;
+                }
                 let mut result = json!(key);
                 result["note"] = json!(name);
                 result["expiresAt"] = json!(expiry.map(iso));
@@ -112,6 +156,10 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
             let id = required(input, "id")?;
             let label = key_name(input)?;
             let (metadata, allowed) = key_options(input)?;
+            let spend = input
+                .get("spendLimit")
+                .map(|value| budgets::validate(value, budgets::recording_available(&config)))
+                .transpose()?;
             store.transaction(|tx| {
                 let old: Option<Option<String>> = tx.query_row(
                     "SELECT allowed_models FROM keys LEFT JOIN gateway_key_settings ON keys.id=gateway_key_settings.id WHERE keys.id=?1 AND keys.kind='gateway'",
@@ -127,6 +175,14 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
                 tx.execute("INSERT INTO gateway_key_settings(id,metadata,allowed_models) VALUES(?1,?2,?3)
                     ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata,allowed_models=excluded.allowed_models",
                     params![id,metadata,allowed])?;
+                if let Some(spend) = spend {
+                    let managed = tx.query_row("SELECT EXISTS(SELECT 1 FROM workspace_gateway_keys WHERE id=?1)",[id],|row|row.get::<_,bool>(0))?;
+                    if managed {
+                        budgets::set_key(tx,id,&spend)?;
+                    } else if !spend.is_null() {
+                        bail!("This key uses project credentials. Create a workspace Gateway key with a budget.");
+                    }
+                }
                 Ok(())
             })?;
             keys(store)?
@@ -136,31 +192,38 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
         }
         "aiGateway.revokeApiKey" => {
             let id = required(input, "id")?;
-            store.access(|conn| {
-                if conn.execute("DELETE FROM keys WHERE id=?1 AND kind='gateway'", [id])? == 0 {
+            store.transaction(|tx| {
+                if tx.execute("DELETE FROM keys WHERE id=?1 AND kind='gateway'", [id])? == 0 {
                     return Err(fail("NOT_FOUND", "Gateway key not found"));
                 }
+                budgets::set_key(tx, id, &Value::Null)?;
                 Ok(json!({"success":true}))
             })
         }
-        "aiGateway.getOverviewConfig" => Ok(json!({ "config": config, "hasSpendLimits": false })),
         "aiGateway.updateConfig" => {
             let project = input["defaultIngestionProjectId"].as_str();
             let mode = input["ingestionMode"]
                 .as_str()
                 .context("Ingestion mode is required")?;
-            // Existing project-issued gateway keys always record into their
-            // own project. Other modes require a change to that contract.
-            if mode != "FULL" {
-                bail!("Choose full recording into a local project");
+            if !matches!(mode, "NONE" | "USAGE" | "FULL") {
+                bail!("Invalid Gateway recording mode");
             }
-            let id = project.context("Select a recording project")?;
-            let chosen = store
-                .projects()?
-                .into_iter()
-                .find(|project| project.id == id)
-                .ok_or_else(|| fail("NOT_FOUND", "Project not found"))?;
-            let value = json!({ "organizationId":"local", "defaultIngestionProjectId": chosen.id,
+            if mode != "NONE" && project.is_none() {
+                bail!("Select a recording project");
+            }
+            if mode == "NONE" && budgets::has_limits(store)? {
+                bail!("Remove the Gateway budgets before turning off usage recording");
+            }
+            let chosen = project
+                .map(|id| {
+                    store
+                        .projects()?
+                        .into_iter()
+                        .find(|project| project.id == id)
+                        .ok_or_else(|| fail("NOT_FOUND", "Project not found"))
+                })
+                .transpose()?;
+            let value = json!({ "organizationId":"local", "defaultIngestionProjectId": project,
                 "defaultIngestionProject": chosen, "ingestionMode": mode });
             store.access(|conn| {
                 conn.execute(
@@ -171,6 +234,7 @@ pub(super) fn request(store: &Store, name: &str, input: &Value) -> Result<Value>
             })?;
             Ok(value)
         }
+        _ if budgets::handles(name) => budgets::request(store, &config, name, input),
         _ => Err(fail(
             "NOT_IMPLEMENTED",
             format!("Workspace procedure is unavailable: {name}"),
@@ -187,9 +251,6 @@ fn key_name(input: &Value) -> Result<&str> {
 }
 
 fn key_options(input: &Value) -> Result<(String, Option<String>)> {
-    if !input["spendLimit"].is_null() {
-        bail!("Spend limits are unavailable for local gateway keys");
-    }
     let metadata = if input["metadata"].is_null() {
         "{}".to_owned()
     } else {
@@ -227,7 +288,7 @@ fn key_options(input: &Value) -> Result<(String, Option<String>)> {
 }
 
 fn keys(store: &Store) -> Result<Vec<Value>> {
-    store.access(|conn| {
+    let mut rows = store.access(|conn| {
         let mut query = conn.prepare("SELECT keys.id, public, display, created_ns, note, expires_ns,
             metadata, allowed_models, issued_as, last_used_ns FROM keys LEFT JOIN key_attributes ON keys.id=key_attributes.id
             LEFT JOIN gateway_key_settings ON keys.id=gateway_key_settings.id WHERE kind='gateway' ORDER BY created_ns DESC")?;
@@ -238,7 +299,7 @@ fn keys(store: &Store) -> Result<Vec<Value>> {
             let allowed = r.get::<_,Option<String>>(7)?.map(|value|decode::<Value>(&value)).transpose()?;
             let owner = if r.get::<_,Option<String>>(8)?.as_deref()==Some("serviceAccount") {
                 Value::Null
-            } else {json!({"name":"Local","email":null,"image":null})};
+            } else {json!({"id":"confuse-local","name":"Local","email":null,"image":null})};
             output.push(json!({"metadata":metadata,"allowedModels":allowed,"spendLimit":null,"hasSeveralSpendLimits":false,
                 "apiKey":{"id":r.get::<_,String>(0)?,"publicKey":r.get::<_,String>(1)?,"displaySecretKey":r.get::<_,String>(2)?,
                 "createdAt":iso(r.get(3)?),"note":r.get::<_,Option<String>>(4)?,"expiresAt":r.get::<_,Option<i64>>(5)?.map(iso),
@@ -246,7 +307,13 @@ fn keys(store: &Store) -> Result<Vec<Value>> {
             }));
         }
         Ok(output)
-    })
+    })?;
+    if budgets::has_limits(store)? {
+        for row in &mut rows {
+            row["spendLimit"] = budgets::own_key_limit(store, required(&row["apiKey"], "id")?)?;
+        }
+    }
+    Ok(rows)
 }
 
 fn get(store: &Store) -> Result<Value> {
@@ -261,6 +328,24 @@ fn get(store: &Store) -> Result<Value> {
         return Ok(serde_json::from_str(&data)?);
     }
     Ok(Value::Null)
+}
+
+#[derive(Eq, PartialEq)]
+pub(crate) enum Recording {
+    None,
+    Usage,
+    Full,
+}
+
+pub(crate) fn recording(store: &Store, workspace_key: bool) -> Result<Recording> {
+    if !workspace_key {
+        return Ok(Recording::Full);
+    }
+    Ok(match get(store)?["ingestionMode"].as_str() {
+        Some("NONE") => Recording::None,
+        Some("USAGE") => Recording::Usage,
+        _ => Recording::Full,
+    })
 }
 
 #[cfg(test)]
@@ -341,5 +426,102 @@ mod tests {
         assert!(listed["data"][0]["apiKey"].get("secretKey").is_none());
         request(&store, "aiGateway.revokeApiKey", &json!({"id":id})).unwrap();
         assert!(store.project_for_gateway_key(secret).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_gateway_prices_usage_without_payloads_and_enforces_the_budget() {
+        use crate::providers::GATEWAY_CONNECTIONS;
+        use axum::{Json, Router, routing::post};
+        let store = Store::memory().unwrap();
+        let selected = store.create_project("Workspace gateway").unwrap();
+        request(
+            &store,
+            "aiGateway.updateConfig",
+            &json!({
+                "defaultIngestionProjectId":selected.id,"ingestionMode":"USAGE",
+            }),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mock = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["model"], "gpt-4o");
+                    Json(json!({"choices":[{"message":{"content":"Answer"}}],
+                        "usage":{"prompt_tokens":12,"completion_tokens":10,"total_tokens":22},
+                    }))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        store
+            .configure_provider_for(
+                DEFAULT_PROJECT,
+                GATEWAY_CONNECTIONS,
+                json!({
+                    "name":"catalog","provider":"OPENAI","status":"ENABLED","format":"openai",
+                    "baseUrl":endpoint,"model":"gpt-4o","discoveredModels":["gpt-4o"],
+                }),
+            )
+            .unwrap();
+        let key = request(&store,"aiGateway.createApiKey",&json!({
+            "name":"usage only","spendLimit":{"interval":"TOTAL","limitUsd":0.0001,"alertThresholds":[100]},
+        })).unwrap();
+        let secret = key["secretKey"].as_str().unwrap();
+        let call = || {
+            Request::post("/openai/v1/chat/completions")
+            .header("Authorization",format!("Bearer {secret}"))
+            .header("Content-Type","application/json")
+            .body(Body::from(json!({"model":"catalog:gpt-4o","messages":[{"role":"user","content":"Sample"}]}).to_string()))
+            .unwrap()
+        };
+        let gateway = crate::api::router(store.clone());
+        let response = gateway.clone().oneshot(call()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .unwrap();
+        let (rows, count) = store
+            .observations(&selected.id, None, None, 100, 0)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(rows[0].input.is_null() && rows[0].output.is_null());
+        assert_eq!(rows[0].usage["total"], 22);
+        assert!(rows[0].cost["total"].as_f64().unwrap() > 0.0001);
+        assert_eq!(
+            store
+                .observations(DEFAULT_PROJECT, None, None, 100, 0)
+                .unwrap()
+                .1,
+            0
+        );
+        let spend = request(
+            &store,
+            "aiGateway.getApiKeysSpend",
+            &json!({"apiKeyIds":[key["id"]]}),
+        )
+        .unwrap();
+        assert_eq!(spend["apiKeys"][0]["spentUsd"], rows[0].cost["total"]);
+        assert_eq!(
+            gateway.clone().oneshot(call()).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let notifications = store.notifications(&selected.id).unwrap();
+        assert_eq!(notifications.len(), 1);
+        request(
+            &store,
+            "aiGateway.resetSpendLimit",
+            &json!({"scope":"API_KEY","subjectId":key["id"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            gateway.oneshot(call()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        mock.abort();
     }
 }

@@ -43,11 +43,39 @@
     "mutation",
     "project"
   ],
+  "aiGateway.addConnectionCustomModel": [
+    "mutation",
+    "organization"
+  ],
   "aiGateway.createApiKey": [
     "mutation",
     "organization"
   ],
+  "aiGateway.createConnection": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.createSpendLimits": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.deleteConnection": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.executeAnalyticsQuery": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getAnalyticsLabels": [
+    "query",
+    "organization"
+  ],
   "aiGateway.getApiKeysLastUsed": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getApiKeysSpend": [
     "query",
     "organization"
   ],
@@ -56,6 +84,30 @@
     "organization"
   ],
   "aiGateway.getConfig": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getConnection": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getConnectionModels": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getDefaultSpendLimits": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getInviteeMembers": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getNotifiableMembers": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getOrganizationSpendLimit": [
     "query",
     "organization"
   ],
@@ -71,7 +123,63 @@
     "query",
     "organization"
   ],
+  "aiGateway.listBudgets": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.listConnections": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.listMatchingBudgetSubjects": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.listModelConnections": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.refreshModels": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.removeConnectionCustomModel": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.resetSpendLimit": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.retryConnection": [
+    "mutation",
+    "organization"
+  ],
   "aiGateway.revokeApiKey": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.setDefaultSpendLimit": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.setOrganizationSpendLimit": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.setSpendLimits": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.syncModels": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.testConnection": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.testConnectionModel": [
     "mutation",
     "organization"
   ],
@@ -80,6 +188,14 @@
     "organization"
   ],
   "aiGateway.updateConfig": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.updateConnection": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.updateConnectionModels": [
     "mutation",
     "organization"
   ],
@@ -682,6 +798,30 @@
     "query",
     "project"
   ],
+  "models.delete": [
+    "mutation",
+    "project"
+  ],
+  "models.getAll": [
+    "query",
+    "project"
+  ],
+  "models.getById": [
+    "query",
+    "project"
+  ],
+  "models.lastUsedByModelIds": [
+    "query",
+    "project"
+  ],
+  "models.testMatch": [
+    "query",
+    "project"
+  ],
+  "models.upsert": [
+    "mutation",
+    "project"
+  ],
   "monitors.all": [
     "query",
     "project"
@@ -729,6 +869,26 @@
   "observations.byId": [
     "query",
     "project"
+  ],
+  "organizationModels.delete": [
+    "mutation",
+    "organization"
+  ],
+  "organizationModels.getAll": [
+    "query",
+    "organization"
+  ],
+  "organizationModels.getById": [
+    "query",
+    "organization"
+  ],
+  "organizationModels.testMatch": [
+    "query",
+    "organization"
+  ],
+  "organizationModels.upsert": [
+    "mutation",
+    "organization"
   ],
   "organizations.lastTraceByProject": [
     "query",

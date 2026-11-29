@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS gateway_key_settings(
     issued_as TEXT NOT NULL DEFAULT 'user',
     last_used_ns INTEGER
 );
+CREATE TABLE IF NOT EXISTS workspace_gateway_keys(
+    id TEXT PRIMARY KEY REFERENCES keys(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS traces(
     project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, id TEXT NOT NULL,
     session TEXT, name TEXT NOT NULL, user_id TEXT, source TEXT NOT NULL, start_ns INTEGER NOT NULL,

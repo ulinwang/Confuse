@@ -15,7 +15,10 @@ mod datasets;
 pub(crate) mod evaluation_rules;
 mod evaluators;
 mod experiment_items;
-mod gateway;
+pub(crate) mod gateway;
+pub(crate) mod gateway_budgets;
+pub(crate) mod gateway_connections;
+pub(crate) mod model_pricing;
 pub(crate) mod monitors;
 pub(crate) mod playground;
 mod scores;
@@ -101,6 +104,11 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
                 "events.getAgentGraphData" | "traces.getAgentGraphData"
             ) {
                 mark_dates(&data, "", &mut dates, name.starts_with("topics."));
+            }
+            if name == "models.lastUsedByModelIds"
+                && let Some(rows) = data.as_object()
+            {
+                dates.extend(rows.keys().cloned());
             }
             json!({ "bigints":users::bigint_fields(name,&data), "data": data, "dates": dates })
         }
@@ -207,6 +215,9 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         }
         _ if name.starts_with("llmSchemas.") || name.starts_with("llmTools.") => {
             playground::saved_configuration(store, project, name, input)?
+        }
+        _ if name.starts_with("models.") || name.starts_with("organizationModels.") => {
+            model_pricing::request(store, project, name, input)?
         }
         "projects.create" => json!(store.create_project(project_name(input, "name")?)?),
         "projects.visit" => {
@@ -315,6 +326,9 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         }
         _ if name.starts_with("datasets.") || name.starts_with("experiments.") => {
             datasets::request(store, project, name, input)?
+        }
+        _ if gateway_connections::handles(name) => {
+            gateway_connections::request(store, name, input).await?
         }
         _ if name.starts_with("aiGateway.") => gateway::request(store, name, input)?,
         _ if name.starts_with("topics.") => {

@@ -95,6 +95,10 @@ impl From<anyhow::Error> for Failure {
 }
 
 impl Failure {
+    pub(crate) fn rate_limited(message: impl Into<String>) -> Self {
+        Self(StatusCode::TOO_MANY_REQUESTS, message.into())
+    }
+
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
         Self(StatusCode::FORBIDDEN, message.into())
     }

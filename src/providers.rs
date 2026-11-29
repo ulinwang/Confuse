@@ -1,7 +1,11 @@
 use crate::{
     api::{Failure, read_body},
+    langfuse::{
+        gateway::{Recording, recording},
+        gateway_budgets, model_pricing,
+    },
     model::{Observation, Record, Trace, now_ns, stable_id},
-    store::Store,
+    store::{DEFAULT_PROJECT, Store},
 };
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -17,6 +21,7 @@ use uuid::Uuid;
 
 const SERVICE: &str = "io.github.ulinwang.confuse-zero";
 const RESPONSE_CAP: usize = 1_048_576;
+pub(crate) const GATEWAY_CONNECTIONS: &str = "gateway-connections";
 
 #[derive(Clone, Debug)]
 pub struct Provider {
@@ -54,22 +59,25 @@ impl Provider {
         Ok(self.base.join(relative.trim_start_matches('/'))?)
     }
 
-    fn with_key(
+    async fn with_key(
         &self,
         project: &str,
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder> {
         let key = if self.has_key {
-            let data = security_framework::passwords::get_generic_password(
-                SERVICE,
-                &account(project, &self.id),
-            )
-            .context("Model API key could not be read from Keychain")?;
-            Some(String::from_utf8(data).context("Invalid model API key")?)
+            Some(model_key(account(project, &self.id)).await?)
         } else {
             None
         };
-        let result = if self.format == "anthropic" {
+        Ok(self.authenticate(builder, key.as_deref()))
+    }
+
+    fn authenticate(
+        &self,
+        builder: reqwest::RequestBuilder,
+        key: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        if self.format == "anthropic" {
             let builder = builder.header("anthropic-version", "2023-06-01");
             if let Some(key) = key {
                 builder.header("x-api-key", key)
@@ -80,8 +88,38 @@ impl Provider {
             builder.bearer_auth(key)
         } else {
             builder
+        }
+    }
+
+    pub(crate) async fn list_models(
+        &self,
+        project: &str,
+        credential: Option<&str>,
+    ) -> Result<(u16, Vec<String>)> {
+        let request = client()?
+            .get(self.endpoint("models")?)
+            .timeout(Duration::from_secs(15));
+        let request = if let Some(secret) = credential {
+            self.authenticate(request, Some(secret))
+        } else {
+            self.with_key(project, request).await?
         };
-        Ok(result)
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Ok((status.as_u16(), Vec::new()));
+        }
+        let body = bounded_json(response).await?;
+        let entries = body["data"]
+            .as_array()
+            .context("Model catalog response is missing its data array")?;
+        let ids = entries
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .filter(|id| !id.is_empty() && id.len() <= 500)
+            .map(str::to_owned)
+            .collect();
+        Ok((status.as_u16(), ids))
     }
 
     async fn send(&self, project: &str, route: &str, value: &Value) -> Result<Value> {
@@ -94,7 +132,9 @@ impl Provider {
         route: &str,
         value: &Value,
     ) -> Result<reqwest::Response> {
-        let request = self.with_key(project, client()?.post(self.endpoint(route)?).json(value))?;
+        let request = self
+            .with_key(project, client()?.post(self.endpoint(route)?).json(value))
+            .await?;
         let response = request.send().await?;
         if !response.status().is_success() {
             bail!("{} returned HTTP {}", self.name, response.status().as_u16());
@@ -215,12 +255,21 @@ impl Store {
         )
     }
 
-    pub fn configure_provider(&self, project: &str, mut data: Value) -> Result<Value> {
+    pub fn configure_provider(&self, project: &str, data: Value) -> Result<Value> {
+        self.configure_provider_for(project, "llm-connections", data)
+    }
+
+    pub(crate) fn configure_provider_for(
+        &self,
+        project: &str,
+        kind: &str,
+        mut data: Value,
+    ) -> Result<Value> {
         let id = data["id"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let previous = self.resource(project, "llm-connections", &id)?;
+        let previous = self.resource(project, kind, &id)?;
         let secret = data
             .as_object_mut()
             .context("Invalid connection")?
@@ -232,34 +281,73 @@ impl Store {
         data["id"] = json!(id);
         data["hasKey"] =
             json!(key.is_some() || previous.as_ref().is_some_and(|obj| obj["hasKey"] == true));
-        Provider::from_value(&data)?;
+        let provider = Provider::from_value(&data)?;
+        let old = previous.as_ref().map(Provider::from_value).transpose()?;
+        if key.is_none()
+            && old.as_ref().is_some_and(|old| {
+                old.has_key && (old.base != provider.base || old.format != provider.format)
+            })
+        {
+            bail!("Re-enter the credential before changing the model endpoint");
+        }
         if let Some(key) = key {
+            let before = old
+                .as_ref()
+                .filter(|previous| previous.has_key)
+                .map(|_| {
+                    security_framework::passwords::get_generic_password(
+                        SERVICE,
+                        &account(project, &id),
+                    )
+                    .context("Existing model API key could not be read from Keychain")
+                })
+                .transpose()?;
             security_framework::passwords::set_generic_password(
                 SERVICE,
                 &account(project, &id),
                 key.as_bytes(),
             )
             .context("Could not store model API key in Keychain")?;
+            let result = self.put_resource(project, kind, data);
+            if result.is_err() {
+                if let Some(before) = before {
+                    security_framework::passwords::set_generic_password(
+                        SERVICE,
+                        &account(project, &id),
+                        &before,
+                    )
+                    .context("Could not restore the previous model API key")?;
+                } else {
+                    delete_key(project, &id)?;
+                }
+            }
+            return result;
         }
-        self.put_resource(project, "llm-connections", data)
+        self.put_resource(project, kind, data)
     }
 
     pub fn remove_provider(&self, project: &str, id: &str) -> Result<bool> {
-        let provider = self.resource(project, "llm-connections", id)?;
+        self.remove_provider_for(project, "llm-connections", id)
+    }
+
+    pub(crate) fn remove_provider_for(&self, project: &str, kind: &str, id: &str) -> Result<bool> {
+        let provider = self.resource(project, kind, id)?;
         if let Some(data) = &provider
             && data["hasKey"] == true
         {
             let id = field(data, "id")?;
             delete_key(project, id)?;
         }
-        self.delete_resource(project, "llm-connections", id)
+        self.delete_resource(project, kind, id)
     }
 
     pub fn remove_provider_keys(&self) -> Result<()> {
         for project in self.projects()? {
-            for item in self.resources(&project.id, "llm-connections")? {
-                if item["hasKey"] == true {
-                    delete_key(&project.id, field(&item, "id")?)?;
+            for kind in ["llm-connections", GATEWAY_CONNECTIONS] {
+                for item in self.resources(&project.id, kind)? {
+                    if item["hasKey"] == true {
+                        delete_key(&project.id, field(&item, "id")?)?;
+                    }
                 }
             }
         }
@@ -277,6 +365,22 @@ fn delete_key(project: &str, id: &str) -> Result<()> {
 
 fn account(project: &str, id: &str) -> String {
     format!("{project}:{id}")
+}
+
+async fn model_key(account: String) -> Result<String> {
+    static CREDENTIAL_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let permit = CREDENTIAL_READS.acquire().await?;
+        let data = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            security_framework::passwords::get_generic_password(SERVICE, &account)
+                .context("Model API key could not be read from Keychain")
+        })
+        .await??;
+        String::from_utf8(data).context("Invalid model API key")
+    })
+    .await
+    .context("Allow Confuse to read the model credential in Keychain and retry")?
 }
 
 fn validate_endpoint(value: &str) -> Result<Url> {
@@ -347,12 +451,13 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
         environment: "default".to_owned(),
         input: record.input.clone(),
         output: record.output.clone(),
+        metadata: record.metadata.clone(),
         start_ns: record.start,
         end_ns: end,
         received_ns: end,
         ..Default::default()
     };
-    let obs = Observation {
+    let mut obs = Observation {
         id: span,
         trace_id: id.clone(),
         kind: if record.name == "embeddings" {
@@ -373,6 +478,8 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
         environment: "default".to_owned(),
         input: record.input,
         output: record.output,
+        metadata: record.metadata,
+        model_parameters: record.model_parameters,
         usage: record.usage,
         prompt_name: record.prompt_name,
         prompt_version: record.prompt_version,
@@ -380,6 +487,7 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
         end_ns: end,
         ..Default::default()
     };
+    model_pricing::apply(store, project, &mut obs)?;
     store.ingest(
         project,
         &[Record {
@@ -399,6 +507,8 @@ pub struct Completion {
     pub input: Value,
     pub output: Value,
     pub usage: Value,
+    pub metadata: Value,
+    pub model_parameters: Value,
     pub error: Option<String>,
     pub start: i64,
     pub prompt_name: Option<String>,
@@ -440,28 +550,34 @@ pub(crate) async fn gateway(
         .ok_or_else(Failure::unauthorized)?;
     let key = store.gateway_key(key)?.ok_or_else(Failure::unauthorized)?;
     let project = key.project;
-    let providers = store.resources(&project, "llm-connections")?;
-    if route == "models" && key.allowed_models.is_some() {
+    let project_providers = store.resources(&project, "llm-connections")?;
+    let workspace_providers = if key.workspace_connections {
+        store.resources(DEFAULT_PROJECT, GATEWAY_CONNECTIONS)?
+    } else {
+        Vec::new()
+    };
+    let providers = workspace_providers
+        .iter()
+        .filter(|row| row["status"] == "ENABLED")
+        .map(|row| (row, DEFAULT_PROJECT, true))
+        .chain(
+            project_providers
+                .iter()
+                .map(|row| (row, project.as_str(), false)),
+        )
+        .filter(|(row, _, _)| row["format"] == format)
+        .collect::<Vec<_>>();
+    if route == "models" && (key.allowed_models.is_some() || !workspace_providers.is_empty()) {
         let models: std::collections::BTreeSet<_> = providers
             .iter()
-            .filter(|provider| provider["format"] == format)
-            .flat_map(|provider| {
+            .flat_map(|(provider, _, workspace)| {
                 let name = provider["name"].as_str().unwrap_or_default();
-                [
-                    provider["model"].as_str(),
-                    provider["embeddingModel"].as_str(),
-                ]
-                .into_iter()
-                .flatten()
-                .chain(
-                    provider["customModels"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str),
-                )
-                .filter(|model| !model.is_empty())
-                .map(move |model| format!("{name}:{model}"))
+                connection_models(provider, *workspace)
+                    .into_iter()
+                    .filter(|model| {
+                        crate::langfuse::gateway_connections::model_enabled(provider, model)
+                    })
+                    .map(move |model| format!("{name}:{model}"))
             })
             .filter(|slug| model_allowed(key.allowed_models.as_deref(), slug))
             .collect();
@@ -484,40 +600,50 @@ pub(crate) async fn gateway(
         Value::Null
     };
     let requested = payload["model"].as_str();
-    let explicit = requested
-        .and_then(|model| model.split_once(':'))
-        .and_then(|(name, model)| {
-            providers
+    let explicit_model = requested.and_then(|model| model.split_once(':'));
+    let explicit = explicit_model.and_then(|(name, model)| {
+        providers
+            .iter()
+            .find(|(item, _, _)| connection_named(item, name))
+            .map(|provider| (provider, model))
+    });
+    if explicit.is_none()
+        && explicit_model.is_some_and(|(name, _)| {
+            workspace_providers
                 .iter()
-                .find(|item| {
-                    item["format"] == format
-                        && item["name"]
-                            .as_str()
-                            .is_some_and(|value| value.eq_ignore_ascii_case(name))
-                })
-                .map(|provider| (provider, model))
-        });
+                .any(|item| connection_named(item, name))
+        })
+    {
+        return Err(Failure::forbidden(
+            "This gateway connection is unavailable for the request",
+        ));
+    }
     let model = explicit
         .map(|(_, model)| model)
         .or(requested)
         .map(str::to_owned);
-    let provider = providers
-        .iter()
-        .filter(|item| item["format"] == format)
-        .find(|item| {
-            model.as_ref().is_some_and(|model| {
-                item["model"] == *model
-                    || item["embeddingModel"] == *model
-                    || item["customModels"]
-                        .as_array()
-                        .is_some_and(|models| models.iter().any(|available| available == model))
+    let (row, credentials_project, workspace) = explicit
+        .map(|(selected, _)| selected)
+        .or_else(|| {
+            providers.iter().find(|(item, _, workspace)| {
+                model
+                    .as_ref()
+                    .is_some_and(|model| connection_models(item, *workspace).contains(model))
             })
         })
-        .map(|matched| explicit.map_or(matched, |(selected, _)| selected))
-        .or_else(|| explicit.map(|(selected, _)| selected))
-        .or_else(|| providers.iter().find(|item| item["format"] == format))
-        .ok_or_else(|| Failure::bad("Configure a model connection for this gateway route"))?;
-    let provider = Provider::from_value(provider)?;
+        .or_else(|| providers.iter().find(|(_, _, workspace)| !workspace))
+        .or_else(|| providers.first().filter(|_| model.is_none()))
+        .ok_or_else(|| Failure::bad("Select a model and an enabled gateway connection"))?;
+    if *workspace
+        && model
+            .as_deref()
+            .is_some_and(|model| !crate::langfuse::gateway_connections::model_enabled(row, model))
+    {
+        return Err(Failure::forbidden(
+            "Model is disabled for this gateway connection",
+        ));
+    }
+    let provider = Provider::from_value(row)?;
     if let Some(patterns) = key.allowed_models.as_deref() {
         let Some(model) = model.as_deref() else {
             return Err(Failure::bad("Select a model for this gateway key"));
@@ -545,11 +671,60 @@ pub(crate) async fn gateway(
         request = request.json(&payload);
     }
     let start = now_ns();
-    let reply = provider
-        .with_key(&project, request)?
+    let mode = recording(store, key.workspace_connections)?;
+    if key.workspace_connections
+        && route != "models"
+        && gateway_budgets::exceeded(store, &key.id, key.service_account)?
+    {
+        return Err(Failure::rate_limited(
+            "The AI Gateway spending limit has been reached",
+        ));
+    }
+    let capture = mode != Recording::None && !matches!(route, "models" | "messages/count_tokens");
+    let capture_content = mode == Recording::Full;
+    let metadata = json!({"aiGatewayKeyId":key.id,"gatewayConnectionId":provider.id,
+        "gatewayWorkspaceKey":key.workspace_connections,
+        "aiGatewayKeyOwnerUserId":(!key.service_account).then_some("confuse-local"),
+        "gatewayConnectionName":provider.name,"gatewayProvider":row["provider"],"gatewayFormat":format});
+    let model_parameters = if let Some(tier) = payload["service_tier"].as_str() {
+        json!({"service_tier":tier})
+    } else {
+        Value::Null
+    };
+    let reply = match provider
+        .with_key(credentials_project, request)
+        .await
+        .map_err(|error| Failure::forbidden(error.to_string()))?
         .send()
         .await
-        .map_err(|_| Failure::bad("Model provider could not be reached"))?;
+    {
+        Ok(reply) => reply,
+        Err(_) => {
+            if capture {
+                store.mark_gateway_key_used(&key.id)?;
+                let _ = record_completion(
+                    store,
+                    &project,
+                    Completion {
+                        source: "Gateway",
+                        name: route.to_owned(),
+                        model,
+                        input: if capture_content {
+                            payload
+                        } else {
+                            Value::Null
+                        },
+                        metadata,
+                        model_parameters,
+                        start,
+                        error: Some("Model provider could not be reached".to_owned()),
+                        ..Default::default()
+                    },
+                );
+            }
+            return Err(Failure::bad("Model provider could not be reached"));
+        }
+    };
     let status = reply.status();
     let content_type = reply
         .headers()
@@ -557,7 +732,6 @@ pub(crate) async fn gateway(
         .cloned()
         .unwrap_or(header::HeaderValue::from_static("application/json"));
     let shape = content_type.to_str().unwrap_or_default().to_owned();
-    let capture = !matches!(route, "models" | "messages/count_tokens");
     if capture {
         store.mark_gateway_key_used(&key.id)?;
     }
@@ -565,7 +739,13 @@ pub(crate) async fn gateway(
         source: "Gateway",
         name: route.to_owned(),
         model,
-        input: payload,
+        input: if capture_content {
+            payload
+        } else {
+            Value::Null
+        },
+        metadata,
+        model_parameters,
         start,
         error: (!status.is_success()).then(|| format!("Provider HTTP {}", status.as_u16())),
         ..Default::default()
@@ -597,7 +777,11 @@ pub(crate) async fn gateway(
                 (data,use_metrics)
             };
             let error=if broken{Some("Provider response interrupted".to_owned())}else{start_record.error};
+            let output=if capture_content {output} else {Value::Null};
             let _=record_completion(&store,&project_id,Completion{output,usage,error,..start_record});
+            if key.workspace_connections {
+                let _ = gateway_budgets::notify(&store,&project_id,&key.id,key.service_account);
+            }
         }
     };
     Ok((
@@ -606,6 +790,28 @@ pub(crate) async fn gateway(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+fn connection_named(row: &Value, name: &str) -> bool {
+    row["name"]
+        .as_str()
+        .is_some_and(|current| current.eq_ignore_ascii_case(name))
+}
+
+fn connection_models(row: &Value, workspace: bool) -> std::collections::BTreeSet<String> {
+    if workspace {
+        return crate::langfuse::gateway_connections::models(row);
+    }
+    crate::resources::string_list(&row["customModels"])
+        .into_iter()
+        .chain(
+            ["model", "embeddingModel"]
+                .into_iter()
+                .filter_map(|key| row[key].as_str())
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned),
+        )
+        .collect()
 }
 
 // Match the pinned gateway's case-insensitive connection:model glob contract.

@@ -475,7 +475,7 @@ pub(super) fn observation(
 fn observation_wire(item: &Observation, project: &str, with_io: bool) -> Value {
     let mut data = item.public(project);
     data["internalModel"] = json!(item.model);
-    data["internalModelId"] = Value::Null;
+    data["internalModelId"] = item.metadata["pricingModelId"].clone();
     data["isRootObservation"] = json!(item.parent_id.is_none());
     data["totalTokens"] = json!(usage_total(&item.usage));
     data["inputUsage"] = json!(item.usage["input"].as_i64().unwrap_or(0));
@@ -497,6 +497,8 @@ fn observation_wire(item: &Observation, project: &str, with_io: bool) -> Value {
     ] {
         data[field] = Value::Null;
     }
+    data["usagePricingTierId"] = item.metadata["pricingTierId"].clone();
+    data["usagePricingTierName"] = item.metadata["pricingTierName"].clone();
     if !with_io {
         data.as_object_mut()
             .expect("observation object")

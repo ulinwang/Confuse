@@ -27,7 +27,10 @@ pub const KINDS: &[&str] = &[
     "session-views",
     "comments",
     "models",
+    "organization-models",
     "llm-connections",
+    crate::providers::GATEWAY_CONNECTIONS,
+    "gateway-budgets",
     "llm-schemas",
     "llm-tools",
     "score-configs",
@@ -355,6 +358,9 @@ impl Store {
                         value["totalCost"] = json!(cost_total(&row.cost));
                         value["inputTokens"] = json!(row.usage["input"]);
                         value["outputTokens"] = json!(row.usage["output"]);
+                        for dimension in ["aiGatewayKeyId", "aiGatewayKeyOwnerUserId"] {
+                            value[dimension] = row.metadata[dimension].clone();
+                        }
                         value
                     });
                 for value in rows {
@@ -545,6 +551,8 @@ pub fn matches_filters(value: &Value, filters: &Value) -> bool {
             match filter["operator"].as_str().unwrap_or("=") {
                 "=" | "is" => field == compare,
                 "!=" | "is not" => field != compare,
+                "is null" => field.is_null(),
+                "is not null" => !field.is_null(),
                 "contains" => text.contains(&compare.as_str().unwrap_or_default().to_lowercase()),
                 "does not contain" => {
                     !text.contains(&compare.as_str().unwrap_or_default().to_lowercase())
