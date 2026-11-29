@@ -48,6 +48,7 @@ async fn serve(store: Store, home: PathBuf, outbound: mpsc::Sender<Value>) -> Re
     let topic_task = tokio::spawn(crate::topics::worker(store.clone()));
     let workspace_task = tokio::spawn(crate::workspace::worker(store.clone()));
     let evaluation_task = tokio::spawn(crate::langfuse::evaluation_rules::worker(store.clone()));
+    let export_task = tokio::spawn(crate::langfuse::batch_exports::worker(store.clone()));
     let collector_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -121,6 +122,7 @@ async fn serve(store: Store, home: PathBuf, outbound: mpsc::Sender<Value>) -> Re
     topic_task.abort();
     workspace_task.abort();
     evaluation_task.abort();
+    export_task.abort();
     if let Some(server) = service.server.take() {
         server.stop().await;
     }

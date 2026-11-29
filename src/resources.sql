@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS media_read_grants(
     FOREIGN KEY(project,media_id) REFERENCES media(project,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS media_grant_expiry ON media_read_grants(expires_ns);
+CREATE TABLE IF NOT EXISTS batch_export_grants(
+    grant TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    export TEXT NOT NULL, expires_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS batch_export_grant_expiry ON batch_export_grants(expires_ns);
 CREATE TRIGGER IF NOT EXISTS delete_trace_media AFTER DELETE ON traces
 BEGIN
     DELETE FROM media WHERE project=old.project AND trace=old.id;

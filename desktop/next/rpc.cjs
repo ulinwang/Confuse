@@ -1,6 +1,6 @@
 const procedures = require("./procedures.json");
 const { stripTypeScriptTypes } = require("node:module");
-const { mediaGrant } = require("./paths.cjs");
+const { exportGrant, mediaGrant } = require("./paths.cjs");
 const organization = "local";
 const maxBodyBytes = 8 * 1024 * 1024;
 const maxBatch = 24;
@@ -166,6 +166,20 @@ function workspaceApi(backend, access) {
         });
         await sent.body?.cancel();
         return new Response(null, { status: sent.status, headers });
+      } catch (error) {
+        if (request.signal.aborted) throw error;
+        return new Response(null, { status: 503, headers });
+      }
+    }
+    const exportId = exportGrant(url.pathname);
+    if (exportId && request.method === "GET") {
+      try {
+        const port = await backend.request("langfuse.media-port", {});
+        if (!Number.isInteger(port) || port < 1 || port > 65_535) return new Response(null, { status: 503, headers });
+        const file = await fetch("http://127.0.0.1:" + port + "/batch-export/" + exportId, {
+          signal: request.signal, redirect: "error",
+        });
+        return new Response(file.body, { status: file.status, headers: file.headers });
       } catch (error) {
         if (request.signal.aborted) throw error;
         return new Response(null, { status: 503, headers });

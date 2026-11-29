@@ -5,7 +5,7 @@ const { mkdirSync } = require("node:fs");
 const path = require("node:path");
 const { Backend } = require("./backend.cjs");
 const { WorkspaceRenderer } = require("./next/window.cjs");
-const { appUrl, mediaGrant } = require("./next/paths.cjs");
+const { appUrl, exportGrant, mediaGrant } = require("./next/paths.cjs");
 const { workspaceApi } = require("./next/rpc.cjs");
 const { verifyBundle, removeInstallation } = require("./uninstall.cjs");
 const channels = require("./channels.cjs");
@@ -141,6 +141,12 @@ async function invoke(event, message) {
   if (channel === "desktop.copy") {
     if (typeof payload?.text !== "string" || payload.text.length > 1_000_000) throw new Error("Invalid clipboard text");
     clipboard.writeText(payload.text);
+    return true;
+  }
+  if (channel === "desktop.download-export") {
+    const url = appUrl(payload?.url);
+    if (!url || url.search || url.hash || !exportGrant(url.pathname)) throw new Error("Invalid export URL");
+    mainWindow.webContents.downloadURL(url.href);
     return true;
   }
   if (payload?.confirmed !== true) throw new Error("Confirm removal before uninstalling Confuse");

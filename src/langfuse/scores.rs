@@ -97,7 +97,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
     Ok(value)
 }
 
-fn list(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
+pub(super) fn list(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
     let rows = store.scores(project, None, None, i64::MAX as usize, 0)?.0;
     let mut data = Vec::new();
     for row in rows {

@@ -137,6 +137,11 @@ async fn handle(State(store): State<Store>, request: Request) -> ApiResult<Respo
         return crate::workspace_api::media_transfer(&store, &method, grant, &parts.headers, body)
             .await;
     }
+    if method == Method::GET
+        && let Some(grant) = path.strip_prefix("/batch-export/")
+    {
+        return crate::langfuse::batch_exports::download(&store, grant).await;
+    }
     let path = path
         .strip_prefix("/api/public/")
         .ok_or_else(Failure::missing)?;

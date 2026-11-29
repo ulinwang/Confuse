@@ -686,7 +686,8 @@ async fn process_batch(store: &Store, project: &str, job: &Value) -> Result<()> 
         project,
         BACKFILLS,
         json!({"id":id,"processed":processed,
-        "status":if processed >= targets.len() {"COMPLETED"} else {"QUEUED"}}),
+        "status":if processed >= targets.len() {"COMPLETED"} else {"QUEUED"},
+        "finishedAt":(processed >= targets.len()).then(|| crate::model::iso(now_ns()))}),
     )?;
     Ok(())
 }

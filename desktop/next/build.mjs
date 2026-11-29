@@ -133,6 +133,22 @@ replace(settings, "    content: <BatchExportsSettingsPage projectId={project.id}
       </div>
     ),`);
 
+const batchExportsSettings = path.join(src, "features/batch-exports/components/BatchExportsSettingsPage.tsx");
+removeBetween(batchExportsSettings, '      <p className="mb-4 text-sm">', "      {hasAccess ? (");
+const batchExportButton = path.join(src, "components/BatchExportTableButton.tsx");
+replace(batchExportButton, "You will receive an email when the export is ready.", "Confuse will notify you when the export is ready.");
+const batchExports = path.join(src, "features/batch-exports/components/BatchExportsTable/ConnectedBatchExportsTable.tsx");
+write(batchExports, 'import { toast } from "sonner";\nimport { invoke } from "@/src/confuse/native";\n' + read(batchExports));
+replace(batchExports, "    page: paginationState.pageIndex,\n  });", `    page: paginationState.pageIndex,
+  }, {
+    refetchInterval: (query) => query.state.data?.exports?.some(
+      (row) => row.status === "QUEUED" || row.status === "PROCESSING",
+    ) ? 1500 : false,
+  });`);
+replace(batchExports, "            window.location.href = data.url;", `            void invoke("desktop.download-export", { url: data.url }).catch((error) => {
+              toast.error("Could not open export", { description: error.message });
+            });`);
+
 const classicSidebar = path.join(src, "components/nav/AppSidebar/AppSidebar.tsx");
 replace(classicSidebar, 'import * as React from "react";',
   'import * as React from "react";\nimport { DesktopControls } from "@/src/confuse/DesktopControls";');

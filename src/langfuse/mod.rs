@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::{fmt, sync::LazyLock};
 
 mod annotation;
+mod batch_actions;
+pub(crate) mod batch_exports;
 mod code_evaluator;
 mod comments;
 mod dashboard;
@@ -184,6 +186,12 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         }
         "evals.globalJobConfigs" => json!(evaluation_rules::MAX_BACKFILL_ITEMS),
         "batchAction.runEvaluation.create" => evaluation_rules::queue_batch(store, project, input)?,
+        "batchAction.all" | "batchAction.byId" | "table.getIsBatchActionInProgress" => {
+            batch_actions::request(store, project, name, input)?
+        }
+        _ if name.starts_with("batchExport.") => {
+            batch_exports::request(store, project, name, input)?
+        }
         _ if name.starts_with("evalsV2.rules.") => {
             evaluation_rules::request(store, project, name, input)?
         }

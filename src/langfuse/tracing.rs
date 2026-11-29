@@ -565,7 +565,7 @@ fn compact_io(data: &mut Value, verbosity: Option<&str>) {
     }
 }
 
-fn trace_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
+pub(super) fn trace_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
     // Language-aware search and the original filter builder also operate on
     // serialized I/O/metadata. Keep the persisted data tied to this project.
     let (traces, _) = store.traces(project, &TraceFilter::default(), i64::MAX as usize, 0)?;
@@ -589,6 +589,15 @@ fn trace_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>>
 }
 
 pub(super) fn event_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
+    event_rows_with_io(store, project, input, false)
+}
+
+pub(super) fn event_rows_with_io(
+    store: &Store,
+    project: &str,
+    input: &Value,
+    include_io: bool,
+) -> Result<Vec<Value>> {
     let (observations, _) = store.observations(
         project,
         input["traceId"].as_str(),
@@ -645,12 +654,10 @@ pub(super) fn event_rows(store: &Store, project: &str, input: &Value) -> Result<
                     .as_bool()
                     .is_none_or(|expected| row["hasParentObservation"] == expected)
             {
-                row.as_object_mut()
-                    .expect("observation object")
-                    .remove("input");
-                row.as_object_mut()
-                    .expect("observation object")
-                    .remove("output");
+                if !include_io && let Some(fields) = row.as_object_mut() {
+                    fields.remove("input");
+                    fields.remove("output");
+                }
                 Some(row)
             } else {
                 None
@@ -659,7 +666,7 @@ pub(super) fn event_rows(store: &Store, project: &str, input: &Value) -> Result<
         .collect())
 }
 
-fn session_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
+pub(super) fn session_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
     let (traces, _) = store.traces(project, &TraceFilter::default(), i64::MAX as usize, 0)?;
     let (sessions, _) = store.sessions(project, i64::MAX as usize, 0)?;
     let by_id = traces
@@ -963,8 +970,13 @@ pub(super) fn table_page(input: &Value) -> Value {
 
 pub(super) fn paginate(mut rows: Vec<Value>, input: &Value) -> Result<Vec<Value>> {
     let (limit, offset) = pagination(input)?;
-    if let Some(column) = input["orderBy"]["column"].as_str() {
-        let descending = input["orderBy"]["order"] == "DESC";
+    sort_rows(&mut rows, &input["orderBy"]);
+    Ok(rows.into_iter().skip(offset).take(limit).collect())
+}
+
+pub(super) fn sort_rows(rows: &mut [Value], order: &Value) {
+    if let Some(column) = order["column"].as_str() {
+        let descending = order["order"] == "DESC";
         rows.sort_by(|a, b| {
             let left = &a[column];
             let right = &b[column];
@@ -976,7 +988,6 @@ pub(super) fn paginate(mut rows: Vec<Value>, input: &Value) -> Result<Vec<Value>
             if descending { order.reverse() } else { order }
         });
     }
-    Ok(rows.into_iter().skip(offset).take(limit).collect())
 }
 
 fn observation_metrics(rows: &[Observation]) -> Value {

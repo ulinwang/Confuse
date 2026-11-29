@@ -279,7 +279,31 @@
     "query",
     "application"
   ],
+  "batchAction.all": [
+    "query",
+    "project"
+  ],
+  "batchAction.byId": [
+    "query",
+    "project"
+  ],
   "batchAction.runEvaluation.create": [
+    "mutation",
+    "project"
+  ],
+  "batchExport.all": [
+    "query",
+    "project"
+  ],
+  "batchExport.cancel": [
+    "mutation",
+    "project"
+  ],
+  "batchExport.create": [
+    "mutation",
+    "project"
+  ],
+  "batchExport.downloadUrl": [
     "mutation",
     "project"
   ],
@@ -1316,6 +1340,10 @@
     "project"
   ],
   "skills.skillVersions": [
+    "query",
+    "project"
+  ],
+  "table.getIsBatchActionInProgress": [
     "query",
     "project"
   ],

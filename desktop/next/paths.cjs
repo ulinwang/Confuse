@@ -71,4 +71,8 @@ function mediaGrant(pathname) {
   return /^\/api\/confuse\/media\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(pathname)?.[1] ?? null;
 }
 
-module.exports = { appUrl, mediaGrant, workspacePaths };
+function exportGrant(pathname) {
+  return /^\/api\/confuse\/batch-export\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(pathname)?.[1] ?? null;
+}
+
+module.exports = { appUrl, exportGrant, mediaGrant, workspacePaths };

@@ -39,6 +39,8 @@ pub const KINDS: &[&str] = &[
     "dashboard-widgets",
     "alerts",
     "exports",
+    "batch-exports",
+    "batch-actions",
     "table-view-presets",
     "topic-maps",
     "topic-facets",
