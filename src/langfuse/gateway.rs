@@ -316,7 +316,7 @@ fn keys(store: &Store) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-fn get(store: &Store) -> Result<Value> {
+pub(super) fn get(store: &Store) -> Result<Value> {
     let existing: Option<String> = store.access(|conn| {
         Ok(conn
             .query_row("SELECT value FROM settings WHERE key=?1", [CONFIG], |row| {
@@ -328,6 +328,12 @@ fn get(store: &Store) -> Result<Value> {
         return Ok(serde_json::from_str(&data)?);
     }
     Ok(Value::Null)
+}
+
+pub(super) fn clear_ingestion_project(tx: &rusqlite::Transaction<'_>, project: &str) -> Result<()> {
+    tx.execute("DELETE FROM settings WHERE key=?1 AND json_extract(value,'$.defaultIngestionProjectId')=?2",
+        params![CONFIG,project])?;
+    Ok(())
 }
 
 #[derive(Eq, PartialEq)]
@@ -344,7 +350,8 @@ pub(crate) fn recording(store: &Store, workspace_key: bool) -> Result<Recording>
     Ok(match get(store)?["ingestionMode"].as_str() {
         Some("NONE") => Recording::None,
         Some("USAGE") => Recording::Usage,
-        _ => Recording::Full,
+        Some("FULL") => Recording::Full,
+        _ => return Err(fail("CONFLICT", "Select a gateway project in Settings")),
     })
 }
 

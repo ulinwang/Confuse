@@ -422,15 +422,23 @@ impl Store {
 
     pub fn remove_provider_keys(&self) -> Result<()> {
         for project in self.projects()? {
-            for kind in [
-                "llm-connections",
-                ORGANIZATION_CONNECTIONS,
-                GATEWAY_CONNECTIONS,
-            ] {
-                for item in self.resources(&project.id, kind)? {
-                    if item["hasKey"] == true {
-                        delete_key(&project.id, field(&item, "id")?)?;
-                    }
+            self.remove_provider_keys_for(
+                &project.id,
+                &[
+                    "llm-connections",
+                    ORGANIZATION_CONNECTIONS,
+                    GATEWAY_CONNECTIONS,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_provider_keys_for(&self, project: &str, kinds: &[&str]) -> Result<()> {
+        for kind in kinds {
+            for item in self.resources(project, kind)? {
+                if item["hasKey"] == true {
+                    delete_key(project, field(&item, "id")?)?;
                 }
             }
         }
@@ -636,6 +644,8 @@ pub(crate) async fn gateway(
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
         .ok_or_else(Failure::unauthorized)?;
     let key = store.gateway_key(key)?.ok_or_else(Failure::unauthorized)?;
+    let mode = recording(store, key.workspace_connections)
+        .map_err(|_| Failure::bad("Configure the AI Gateway before using this key"))?;
     let project = key.project;
     let project_providers = store.resources(&project, "llm-connections")?;
     let workspace_providers = if key.workspace_connections {
@@ -758,7 +768,6 @@ pub(crate) async fn gateway(
         request = request.json(&payload);
     }
     let start = now_ns();
-    let mode = recording(store, key.workspace_connections)?;
     if key.workspace_connections
         && route != "models"
         && gateway_budgets::exceeded(store, &key.id, key.service_account)?

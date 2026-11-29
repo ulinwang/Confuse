@@ -279,6 +279,10 @@
     "query",
     "application"
   ],
+  "batchAction.addToDataset.create": [
+    "mutation",
+    "project"
+  ],
   "batchAction.all": [
     "query",
     "project"
@@ -1013,6 +1017,14 @@
   "projects.create": [
     "mutation",
     "organization"
+  ],
+  "projects.delete": [
+    "mutation",
+    "project"
+  ],
+  "projects.deletionProtection": [
+    "query",
+    "project"
   ],
   "projects.environmentFilterOptions": [
     "query",

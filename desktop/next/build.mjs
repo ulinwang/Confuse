@@ -111,6 +111,16 @@ replace(configRedirect, 'import { prisma } from "@langfuse/shared/src/db";\n', "
 removeBetween(configRedirect, "  const evaluator = await ", "  return {\n    redirect:");
 
 const settings = path.join(src, "features/projects/ProjectSettingsPage.tsx");
+const deleteProject = path.join(src, "features/projects/components/DeleteProjectDialogController/DeleteProjectDialogController.tsx");
+replace(deleteProject, 'import { env } from "@/src/env.mjs";\n', "");
+replace(deleteProject, '        window.location.href = env.NEXT_PUBLIC_BASE_PATH ?? "/";',
+  '        window.location.href = "/organization/" + (organization?.id ?? "local");');
+replace(deleteProject, "      renderDialog={() => {\n", `      renderDialog={() => {
+        const protection = deletionProtection.data as { defaultLocalProject?: boolean } | undefined;
+        if (protection?.defaultLocalProject) {
+          return <Dialog title="Default local project" text="This project holds the workspace configuration." />;
+        }
+`);
 for (const prefix of [
   "import { AuditLogsSettingsPage }",
   "import { useExternalMediaStorage }",
@@ -144,10 +154,15 @@ replace(batchExports, "    page: paginationState.pageIndex,\n  });", `    page: 
     refetchInterval: (query) => query.state.data?.exports?.some(
       (row) => row.status === "QUEUED" || row.status === "PROCESSING",
     ) ? 1500 : false,
+    refetchIntervalInBackground: true,
   });`);
 replace(batchExports, "            window.location.href = data.url;", `            void invoke("desktop.download-export", { url: data.url }).catch((error) => {
               toast.error("Could not open export", { description: error.message });
             });`);
+const datasetBatchStatus = path.join(src, "features/batch-actions/components/AddObservationsToDatasetDialog/StatusStep.tsx");
+replace(datasetBatchStatus, "      refetchInterval: 2000, // Poll every 2 seconds",
+  `      refetchInterval: ({ state }) => ["COMPLETED", "FAILED", "PARTIAL"].includes(state.data?.status ?? "") ? false : 2000,
+      refetchIntervalInBackground: true,`);
 
 const classicSidebar = path.join(src, "components/nav/AppSidebar/AppSidebar.tsx");
 replace(classicSidebar, 'import * as React from "react";',

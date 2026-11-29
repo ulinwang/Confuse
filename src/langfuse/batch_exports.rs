@@ -193,6 +193,24 @@ fn file_path(store: &Store, id: &str, format: &Format) -> Result<PathBuf> {
     Ok(root.join("BatchExports").join(format!("{id}.{extension}")))
 }
 
+pub(super) fn remove_project_files(store: &Store, project: &str) -> Result<()> {
+    for row in store.resources(project, EXPORTS)? {
+        let destination = file_path(
+            store,
+            required(&row, "id")?,
+            &Format::parse(&row["format"])?,
+        )?;
+        for path in [destination.with_extension("partial"), destination] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn record_rows(store: &Store, project: &str, query: &Value) -> Result<Vec<Value>> {
     let mut rows = match required(query, "tableName")? {
         "traces" => trace_rows(store, project, query)?,
@@ -334,6 +352,7 @@ fn run_export(store: &Store, project: &str, row: &Value) -> Result<()> {
 
 fn tick(store: &Store) -> Result<()> {
     for project in store.projects()? {
+        let _ = super::dataset_batch::process_pending(store, &project.id);
         for row in store.resources(&project.id, EXPORTS)? {
             let id = required(&row, "id")?;
             if is_active(&row) {

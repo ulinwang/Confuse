@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const EVALUATION_ACTION: &str = "observation-run-batched-evaluation";
+pub(super) const JOBS: &str = "batch-actions";
 
 pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {
     let actions = rows(store, project)?;
@@ -25,7 +26,9 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
         "table.getIsBatchActionInProgress" => {
             let table = required(input, "tableName")?;
             let action = required(input, "actionId")?;
-            Ok(json!(actions.iter().any(|row| row["tableName"] == table
+            Ok(json!(actions.iter().any(|row| (row["tableName"] == table
+                || (action == super::dataset_batch::ADD_OBSERVATIONS
+                    && matches!(table, "events" | "observations")))
                 && row["actionType"] == action
                 && matches!(
                     row["status"].as_str(),
@@ -56,7 +59,7 @@ fn rows(store: &Store, project: &str) -> Result<Vec<Value>> {
             })?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
     })?;
-    let mut rows = store.resources(project, "batch-actions")?;
+    let mut rows = store.resources(project, JOBS)?;
     for action in store.resources(project, "evaluation-backfills")? {
         let id = required(&action, "id")?;
         let failed = failures.get(id).copied().unwrap_or_default();
@@ -80,6 +83,9 @@ fn rows(store: &Store, project: &str) -> Result<Vec<Value>> {
         );
     }
     for row in &mut rows {
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("targets");
+        }
         row["userId"] = json!("confuse-local");
         row["user"] = json!({"name":"Local","image":null});
     }

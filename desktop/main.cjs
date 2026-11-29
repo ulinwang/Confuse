@@ -66,6 +66,8 @@ function createWindow() {
     const asset = appUrl(url);
     if (asset && !asset.search && !asset.hash && mediaGrant(asset.pathname)) {
       openMediaWindow(asset.href);
+    } else if (trustedPage(url)) {
+      void mainWindow.loadURL(url).catch(() => {});
     }
     return { action: "deny" };
   });

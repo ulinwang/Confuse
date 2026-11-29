@@ -14,6 +14,7 @@ pub(crate) mod batch_exports;
 mod code_evaluator;
 mod comments;
 mod dashboard;
+mod dataset_batch;
 pub(crate) mod dataset_history;
 pub(crate) mod dataset_media;
 mod datasets;
@@ -26,6 +27,7 @@ pub(crate) mod gateway_connections;
 pub(crate) mod model_pricing;
 pub(crate) mod monitors;
 pub(crate) mod playground;
+mod projects;
 mod prompt_metrics;
 mod score_analytics;
 mod scores;
@@ -194,6 +196,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         }
         "evals.globalJobConfigs" => json!(evaluation_rules::MAX_BACKFILL_ITEMS),
         "batchAction.runEvaluation.create" => evaluation_rules::queue_batch(store, project, input)?,
+        "batchAction.addToDataset.create" => dataset_batch::queue(store, project, input)?,
         "batchAction.all" | "batchAction.byId" | "table.getIsBatchActionInProgress" => {
             batch_actions::request(store, project, name, input)?
         }
@@ -251,6 +254,8 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
             model_pricing::request(store, project, name, input)?
         }
         "projects.create" => json!(store.create_project(project_name(input, "name")?)?),
+        "projects.deletionProtection" => projects::deletion_protection(store, project)?,
+        "projects.delete" => projects::delete(store, project)?,
         "projects.visit" => {
             store.access(|conn| {
                 conn.execute(
