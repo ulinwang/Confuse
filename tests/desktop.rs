@@ -212,10 +212,17 @@ fn upstream_calls_preserve_sdk_keys_and_scope_data_after_upgrade() {
     );
     assert_eq!(missing["error"]["code"], "NOT_FOUND");
     let filtered = app.request("langfuse.request", json!({
-        "procedure":"traces.all","input":{"projectId":other.id,"page":0,"limit":1,
+        "procedure":"traces.all","input":{"projectId":other.id,"page":1,"limit":1,
             "filter":[{"column":"name","type":"string","value":"upgrade fixture","operator":"="}]}
     }));
     assert_eq!(filtered["data"]["traces"][0]["id"], "other-trace");
+    let second = app.request(
+        "langfuse.request",
+        json!({
+            "procedure":"traces.all","input":{"projectId":other.id,"page":2,"limit":1}
+        }),
+    );
+    assert_eq!(second["data"]["traces"], json!([]));
     assert!(
         filtered["dates"]
             .as_array()

@@ -20,7 +20,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             match name {
                 "traces.countAll" => json!({ "totalCount": rows.len() }),
                 "traces.filterOptions" => trace_filter_options(store, project, &rows)?,
-                _ => json!({ "traces": paginate(rows, input)? }),
+                _ => json!({ "traces": paginate(rows, &table_page(input))? }),
             }
         }
         "traces.metrics" => {
@@ -98,15 +98,16 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             })?;
             Value::Null
         }
-        "events.all" | "events.countAll" | "events.filterOptions" => {
+        "events.all" | "events.sessionAll" | "events.countAll" | "events.filterOptions" => {
             let rows = event_rows(store, project, input)?;
             match name {
                 "events.countAll" => json!({ "totalCount": rows.len() }),
                 "events.filterOptions" => event_filter_options(&rows),
                 _ => {
-                    let (limit, offset) = pagination(input)?;
+                    let page = table_page(input);
+                    let (limit, offset) = pagination(&page)?;
                     let more = rows.len() > offset.saturating_add(limit);
-                    json!({ "observations": paginate(rows, input)?, "hasMore": more })
+                    json!({ "observations": paginate(rows, &page)?, "hasMore": more })
                 }
             }
         }
@@ -405,7 +406,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             if name.contains("countAll") {
                 json!({ "totalCount": rows.len() })
             } else {
-                json!({ "sessions": paginate(rows, input)? })
+                json!({ "sessions": paginate(rows, &table_page(input))? })
             }
         }
         _ => {
@@ -523,11 +524,15 @@ fn trace_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>>
     // Language-aware search and the original filter builder also operate on
     // serialized I/O/metadata. Keep the persisted data tied to this project.
     let (traces, _) = store.traces(project, &TraceFilter::default(), i64::MAX as usize, 0)?;
+    let mut topics = super::topic_maps::names_by_trace(store, project, &input["filter"])?;
     Ok(traces
         .into_iter()
         .map(|trace| {
             let mut row = trace.public();
             row["projectId"] = json!(project);
+            if let Some(names) = topics.remove(&trace.id) {
+                row["topics"] = names;
+            }
             row
         })
         .filter(|row| {
@@ -551,12 +556,22 @@ fn event_rows(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>>
         .iter()
         .map(|trace| (trace.id.as_str(), trace))
         .collect();
+    let topics = super::topic_maps::names_by_trace(store, project, &input["filter"])?;
     Ok(observations
         .into_iter()
         .rev()
         .filter_map(|item| {
             let trace = traces.get(item.trace_id.as_str())?;
+            if input["sessionId"]
+                .as_str()
+                .is_some_and(|id| trace.session_id.as_deref() != Some(id))
+            {
+                return None;
+            }
             let mut row = event_wire(&item, trace, project, true);
+            if let Some(names) = topics.get(&trace.id) {
+                row["topics"] = names.clone();
+            }
             row["hasParentObservation"] = json!(item.parent_id.is_some());
             if matches_search(&row, input)
                 && includes(&row, &input["filter"])
@@ -816,6 +831,21 @@ pub(super) fn includes(row: &Value, conditions: &Value) -> bool {
             let operand = &filter["value"];
             let value = &row[key];
             let operator = filter["operator"].as_str().unwrap_or("=");
+            if key == "topics" && filter["type"] == "categoryOptions" {
+                let names = filter["key"]
+                    .as_str()
+                    .and_then(|facet| value[facet].as_array());
+                let intersects = names
+                    .zip(operand.as_array())
+                    .is_some_and(|(names, requested)| {
+                        requested.iter().any(|topic| names.contains(topic))
+                    });
+                return match operator {
+                    "any of" => intersects,
+                    "none of" => !intersects,
+                    _ => false,
+                };
+            }
             if filter["type"] == "datetime" {
                 return parse_time(value)
                     .zip(parse_time(operand))
@@ -861,6 +891,12 @@ fn pagination(input: &Value) -> Result<(usize, usize)> {
         bail!("Invalid pagination");
     }
     Ok((limit as usize, (page * limit) as usize))
+}
+
+fn table_page(input: &Value) -> Value {
+    let mut page = input.clone();
+    page["page"] = json!(input["page"].as_u64().unwrap_or(1).saturating_sub(1));
+    page
 }
 
 pub(super) fn paginate(mut rows: Vec<Value>, input: &Value) -> Result<Vec<Value>> {

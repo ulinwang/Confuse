@@ -140,6 +140,25 @@ function workspaceApi(backend, access) {
         return Response.json({ message: error.message }, { status: 400, headers });
       }
     }
+    const media = /^\/api\/confuse\/media\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(url.pathname);
+    if (media && request.method === "GET") {
+      try {
+        const port = await backend.request("langfuse.media-port", {});
+        if (!Number.isInteger(port) || port < 1 || port > 65_535) return new Response(null, { status: 503, headers });
+        const asset = await fetch("http://127.0.0.1:" + port + "/media-object/" + media[1], {
+          signal: request.signal, redirect: "error",
+        });
+        const type = asset.headers.get("content-type") || "";
+        if (!asset.ok || !/^(?:image\/|audio\/|video\/|application\/pdf$)/.test(type)) {
+          await asset.body?.cancel();
+          return new Response(null, { status: 404, headers });
+        }
+        return new Response(asset.body, { headers: { ...headers, "content-type": type } });
+      } catch (error) {
+        if (request.signal.aborted) throw error;
+        return new Response(null, { status: 503, headers });
+      }
+    }
     const visit = /^\/api\/project\/([a-zA-Z0-9_-]{1,128})\/visit$/.exec(url.pathname);
     if (visit && request.method === "POST") {
       const result = await execute(backend, "projects.visit", "POST", { json: { projectId: visit[1] } });

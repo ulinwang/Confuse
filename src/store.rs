@@ -32,6 +32,12 @@ pub struct ApiKey {
     pub display_secret_key: String,
 }
 
+pub(crate) struct GatewayKey {
+    pub id: String,
+    pub project: String,
+    pub allowed_models: Option<Vec<String>>,
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -124,6 +130,16 @@ impl Store {
         note: Option<&str>,
         expires_ns: Option<i64>,
     ) -> Result<ApiKey> {
+        self.transaction(|tx| Self::write_key(tx, project, kind, note, expires_ns))
+    }
+
+    pub(crate) fn write_key(
+        conn: &Transaction<'_>,
+        project: &str,
+        kind: &str,
+        note: Option<&str>,
+        expires_ns: Option<i64>,
+    ) -> Result<ApiKey> {
         let id = Uuid::new_v4().to_string();
         let public_key = format!("pk-lf-{id}");
         let secret_key = format!(
@@ -133,28 +149,25 @@ impl Store {
         );
         let display_secret_key = format!("sk-lf-…{}", &secret_key[secret_key.len() - 4..]);
         let digest = Sha256::digest(secret_key.as_bytes());
-        self.transaction(|conn| {
-            conn.execute(
-                "INSERT INTO keys(id, project, kind, public, digest, display, created_ns)
+        conn.execute(
+            "INSERT INTO keys(id, project, kind, public, digest, display, created_ns)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    id,
-                    project,
-                    kind,
-                    public_key,
-                    &digest[..],
-                    display_secret_key,
-                    now_ns()
-                ],
+            params![
+                id,
+                project,
+                kind,
+                public_key,
+                &digest[..],
+                display_secret_key,
+                now_ns()
+            ],
+        )?;
+        if note.is_some() || expires_ns.is_some() {
+            conn.execute(
+                "INSERT INTO key_attributes(id,note,expires_ns) VALUES(?1,?2,?3)",
+                params![id, note, expires_ns],
             )?;
-            if note.is_some() || expires_ns.is_some() {
-                conn.execute(
-                    "INSERT INTO key_attributes(id,note,expires_ns) VALUES(?1,?2,?3)",
-                    params![id, note, expires_ns],
-                )?;
-            }
-            Ok(())
-        })?;
+        }
         Ok(ApiKey {
             id,
             public_key,
@@ -218,16 +231,34 @@ impl Store {
     }
 
     pub fn project_for_gateway_key(&self, secret: &str) -> Result<Option<String>> {
+        Ok(self.gateway_key(secret)?.map(|key| key.project))
+    }
+
+    pub(crate) fn gateway_key(&self, secret: &str) -> Result<Option<GatewayKey>> {
         let digest = Sha256::digest(secret.as_bytes());
         self.access(|conn| {
-            Ok(conn
+            let row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT project FROM keys LEFT JOIN key_attributes ON keys.id=key_attributes.id
+                    "SELECT keys.id,project,allowed_models FROM keys LEFT JOIN key_attributes ON keys.id=key_attributes.id
+                     LEFT JOIN gateway_key_settings ON keys.id=gateway_key_settings.id
                      WHERE digest=?1 AND kind='gateway' AND (expires_ns IS NULL OR expires_ns>?2)",
                     params![&digest[..], now_ns()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
                 )
-                .optional()?)
+                .optional()?;
+            row.map(|(id, project, allowed)| Ok(GatewayKey {
+                id, project, allowed_models: allowed.as_deref().map(decode).transpose()?,
+            })).transpose()
+        })
+    }
+
+    pub(crate) fn mark_gateway_key_used(&self, id: &str) -> Result<()> {
+        self.access(|conn| {
+            conn.execute("INSERT INTO gateway_key_settings(id,last_used_ns)
+                SELECT id,?2 FROM keys WHERE id=?1 AND kind='gateway'
+                ON CONFLICT(id) DO UPDATE SET last_used_ns=max(COALESCE(last_used_ns,0),excluded.last_used_ns)",
+                params![id,now_ns()])?;
+            Ok(())
         })
     }
 

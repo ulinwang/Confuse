@@ -167,6 +167,11 @@ impl Desktop {
     async fn handle(&mut self, channel: &str, payload: &Value) -> Result<Value> {
         match channel {
             "langfuse.session" => return crate::langfuse::session(&self.store),
+            "langfuse.media-port" => {
+                return Ok(json!(
+                    self.server.as_ref().map(|server| server.address.port())
+                ));
+            }
             "langfuse.request" => return crate::langfuse::request(&self.store, payload).await,
             _ => {}
         }

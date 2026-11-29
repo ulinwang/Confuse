@@ -95,6 +95,9 @@ impl From<anyhow::Error> for Failure {
 }
 
 impl Failure {
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, message.into())
+    }
     pub(crate) fn bad(message: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, message.into())
     }

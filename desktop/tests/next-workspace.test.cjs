@@ -15,6 +15,8 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
 
   assert(routes.page("/project/local"));
   assert(routes.page("/project/local/prompts/folder/nested"));
+  assert(routes.page("/project/local/prompts/folder%2Fnested"));
+  assert(routes.render("/_next/data/test-build/project/local/prompts/folder%2Fnested.json"));
   assert(routes.render("/fonts/IBMPlexMono-Regular.woff2"));
   assert(routes.render("/_next/static/chunks/pages/project/%5BprojectId%5D/index.js"));
   assert(routes.render("/_next/data/test-build/project/local.json"));
@@ -24,6 +26,8 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
     "/project/local/private",
     "/project/%2e%2e",
     "/project/local/prompts/%2fetc",
+    "/project/local/prompts/folder%2f..%2fetc",
+    "/project%2flocal/prompts/a",
     "/_next/data/unknown/project/local.json",
     "/_next/static/%2e%2e/BUILD_ID",
     "/fonts/missing.woff2",

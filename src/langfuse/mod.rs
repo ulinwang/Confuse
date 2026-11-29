@@ -201,6 +201,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "webCallouts.enabled" => {
             json!({ "enabled": false, "id": null, "name": null, "toastMessage": null })
         }
+        "media.getByTraceOrObservationId" => media(store, project, input)?,
         "automations.getAutomations" if input["eventSource"] == "monitor" => json!([{
             "id": monitors::NOTIFICATION_TRIGGER,
             "name": "Notification Center",
@@ -361,6 +362,37 @@ fn project_name<'a>(input: &'a Value, field: &str) -> Result<&'a str> {
     Ok(name)
 }
 
+fn media(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    let trace = required(input, "traceId")?;
+    let observation = input["observationId"].as_str().unwrap_or_default();
+    let now = now_ns();
+    let expiry = now + 3_600_000_000_000;
+    store.transaction(|tx| {
+        let mut query = tx.prepare(
+            "SELECT m.id,m.mime,m.size,l.field FROM media_trace_links l JOIN media m ON m.project=l.project AND m.id=l.media_id
+                WHERE l.project=?1 AND l.trace=?2 AND l.observation=?3 AND m.bytes IS NOT NULL
+             UNION ALL
+             SELECT m.id,m.mime,m.size,'input' FROM media m WHERE m.project=?1 AND m.trace=?2 AND ?3=''
+                AND m.bytes IS NOT NULL AND NOT EXISTS(
+                    SELECT 1 FROM media_trace_links l WHERE l.project=m.project AND l.media_id=m.id)
+             ORDER BY 1,4 LIMIT 500",
+        )?;
+        let matches=query.query_map(params![project,trace,observation],|row|
+            Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,i64>(2)?, row.get::<_,String>(3)?))
+        )?.collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute("DELETE FROM media_read_grants WHERE expires_ns<=?1",[now])?;
+        let mut rows=Vec::with_capacity(matches.len());
+        for (id,mime,size,field) in matches {
+            let grant=uuid::Uuid::new_v4().to_string();
+            tx.execute("INSERT INTO media_read_grants(grant,project,media_id,expires_ns) VALUES(?1,?2,?3,?4)",
+                params![grant,project,id,expiry])?;
+            rows.push(json!({"mediaId":id,"contentType":mime,"contentLength":size,"field":field,
+                "url":format!("/api/confuse/media/{grant}"),"urlExpiry":iso(expiry)}));
+        }
+        Ok(json!(rows))
+    })
+}
+
 fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool) {
     match value {
         Value::Object(fields) => {
@@ -434,5 +466,84 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn signed_media_is_read_only_and_scoped_to_its_trace_and_observation() {
+        let store = Store::memory().unwrap();
+        let project = crate::store::DEFAULT_PROJECT;
+        let other = store.create_project("Other").unwrap();
+        let content = b"synthetic-media";
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO media(project,id,trace,mime,size,digest,grant,expires_ns,bytes)
+                VALUES(?1,'fixture','trace','image/png',?2,'digest','upload-grant',?3,?4)",
+                    params![
+                        project,
+                        content.len() as i64,
+                        now_ns() + 1_000_000_000,
+                        content
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO media_trace_links VALUES(?1,'fixture','trace','span','output')",
+                    [project],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            media(&store, project, &json!({"traceId":"trace"})).unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            media(
+                &store,
+                &other.id,
+                &json!({"traceId":"trace","observationId":"span"})
+            )
+            .unwrap(),
+            json!([])
+        );
+        let rows = media(
+            &store,
+            project,
+            &json!({"traceId":"trace","observationId":"span"}),
+        )
+        .unwrap();
+        assert_eq!(rows[0]["field"], "output");
+        let grant = rows[0]["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("/api/confuse/media/")
+            .unwrap();
+        let router = crate::api::router(store.clone());
+        let url = format!("/media-object/{grant}");
+        let read = router
+            .clone()
+            .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(read.into_body(), 128).await.unwrap().as_ref(),
+            content
+        );
+        let write = router
+            .oneshot(Request::put(&url).body(Body::from("mutation")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(write.status(), StatusCode::NOT_FOUND);
     }
 }

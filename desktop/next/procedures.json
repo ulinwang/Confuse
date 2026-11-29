@@ -43,6 +43,18 @@
     "mutation",
     "project"
   ],
+  "aiGateway.createApiKey": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.getApiKeysLastUsed": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.getClientSetup": [
+    "query",
+    "organization"
+  ],
   "aiGateway.getConfig": [
     "query",
     "organization"
@@ -53,6 +65,18 @@
   ],
   "aiGateway.getSetupStatus": [
     "query",
+    "organization"
+  ],
+  "aiGateway.listApiKeys": [
+    "query",
+    "organization"
+  ],
+  "aiGateway.revokeApiKey": [
+    "mutation",
+    "organization"
+  ],
+  "aiGateway.updateApiKey": [
+    "mutation",
     "organization"
   ],
   "aiGateway.updateConfig": [
@@ -390,6 +414,10 @@
     "query",
     "project"
   ],
+  "events.sessionAll": [
+    "query",
+    "project"
+  ],
   "experiments.all": [
     "query",
     "project"
@@ -496,6 +524,10 @@
   ],
   "llmTools.update": [
     "mutation",
+    "project"
+  ],
+  "media.getByTraceOrObservationId": [
+    "query",
     "project"
   ],
   "monitors.all": [

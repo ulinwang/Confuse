@@ -16,6 +16,65 @@ const RUNS: &str = "topic-runs";
 const DAY: i64 = 86_400_000_000_000;
 const SECOND: i64 = 1_000_000_000;
 
+pub(super) fn names_by_trace(
+    store: &Store,
+    project: &str,
+    filters: &Value,
+) -> Result<BTreeMap<String, Value>> {
+    let facets: BTreeSet<_> = filters
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|filter| filter["column"] == "topics" && filter["type"] == "categoryOptions")
+        .filter_map(|filter| filter["key"].as_str())
+        .collect();
+    if facets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let definitions = topics::facet_versions(store, project)?;
+    let maps = store.resources(project, MAPS)?;
+    let mut names = BTreeMap::<String, BTreeMap<String, BTreeSet<String>>>::new();
+    for definition in definitions.iter().filter(|row| {
+        row["name"]
+            .as_str()
+            .is_some_and(|name| facets.contains(name))
+    }) {
+        let id = required(definition, "id")?;
+        let name = required(definition, "name")?;
+        for map in maps.iter().filter(|map| {
+            map["mode"] == "live"
+                && map["facetIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|facet| facet == id))
+        }) {
+            let publication = topics::result(store, project, required(map, "id")?, Some(id))?;
+            let labels: BTreeMap<_, _> = publication["topics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|topic| Some((topic["stableId"].as_str()?, topic["name"].as_str()?)))
+                .collect();
+            for row in publication["assignments"].as_array().into_iter().flatten() {
+                if let Some((trace, topic)) =
+                    row["traceId"].as_str().zip(row["topicStableId"].as_str())
+                    && let Some(label) = labels.get(topic)
+                {
+                    names
+                        .entry(trace.to_owned())
+                        .or_default()
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert((*label).to_owned());
+                }
+            }
+        }
+    }
+    Ok(names
+        .into_iter()
+        .map(|(id, names)| (id, json!(names)))
+        .collect())
+}
+
 pub(super) async fn request(
     store: &Store,
     project: &str,

@@ -13,6 +13,13 @@ CREATE TABLE IF NOT EXISTS key_attributes(
     id TEXT PRIMARY KEY REFERENCES keys(id) ON DELETE CASCADE,
     note TEXT, expires_ns INTEGER
 );
+CREATE TABLE IF NOT EXISTS gateway_key_settings(
+    id TEXT PRIMARY KEY REFERENCES keys(id) ON DELETE CASCADE,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    allowed_models TEXT,
+    issued_as TEXT NOT NULL DEFAULT 'user',
+    last_used_ns INTEGER
+);
 CREATE TABLE IF NOT EXISTS traces(
     project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, id TEXT NOT NULL,
     session TEXT, name TEXT NOT NULL, user_id TEXT, source TEXT NOT NULL, start_ns INTEGER NOT NULL,

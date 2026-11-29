@@ -191,6 +191,9 @@ replace(monitorAutomations, "<ActionIcon type={automation.action.type as ActionT
 const monitorAutomationSource = read(monitorAutomations);
 write(monitorAutomations, monitorAutomationSource.slice(0, monitorAutomationSource.indexOf("/**\n * AddAutomationDropdown")));
 
+const submenu = path.join(src, "components/design-system/ControlledDropdownMenu/ControlledDropdownMenu.tsx");
+replace(submenu, "delay: { open: 75, close: 100 },", "delay: { open: 150, close: 300 },");
+
 const prismaSchema = read(path.join(shared, "prisma/schema.prisma"));
 const enums = Array.from(prismaSchema.matchAll(/^enum (\w+) \{\n([^}]+)^\}/gm), ([, name, body]) => {
   const variants = Array.from(body.matchAll(/^\s*([A-Z_a-z]\w*)\s*(?:@[^\n]+|\/\/[^\n]*)?$/gm), match => match[1]);

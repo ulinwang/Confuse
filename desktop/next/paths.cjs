@@ -6,7 +6,8 @@ function segments(pathname) {
   try {
     const parts = pathname.split("/").slice(1).filter((part, index, all) => part || index < all.length - 1);
     const decoded = parts.map(part => decodeURIComponent(part));
-    return decoded.every(part => part && part !== "." && part !== ".." && !/[\/\\\u0000-\u001f\u007f]/.test(part))
+    return decoded.every(part => !/[\\\u0000-\u001f\u007f]/.test(part) &&
+      part.split("/").every(segment => segment && segment !== "." && segment !== ".."))
       ? decoded
       : null;
   } catch {
@@ -29,16 +30,22 @@ function pageMatcher(entry) {
 function workspacePaths(catalog, buildId) {
   const pages = Object.keys(catalog.entries).filter(entry => !entry.startsWith("_")).map(pageMatcher);
   const publicAssets = new Set(catalog.publicAssets);
+  function matchesPage(parts) {
+    // Next encodes a versioned resource's qualified name as one route parameter.
+    const validNames = parts.every((part, index) => !part.includes("/") ||
+      (index === 3 && parts[0] === "project" && ["prompts", "skills"].includes(parts[2])));
+    return validNames && pages.some(match => match(parts));
+  }
   return {
     page(pathname) {
       const parts = segments(pathname);
-      return parts !== null && (parts.length === 0 || pages.some(match => match(parts)));
+      return parts !== null && (parts.length === 0 || matchesPage(parts));
     },
     render(pathname) {
       if (this.page(pathname)) return true;
       const parts = segments(pathname);
       if (!parts) return false;
-      if (publicAssets.has(parts.join("/"))) return true;
+      if (parts.every(part => !part.includes("/")) && publicAssets.has(parts.join("/"))) return true;
       if (parts[0] !== "_next") return false;
       if (parts[1] === "static" && parts.length > 2) {
         return parts.slice(2).every(part => /^[a-zA-Z0-9._~\[\]@()+-]+$/.test(part));
@@ -47,7 +54,7 @@ function workspacePaths(catalog, buildId) {
       const dataPage = parts.slice(3);
       if (dataPage.length === 0) return false;
       dataPage[dataPage.length - 1] = dataPage.at(-1).slice(0, -5);
-      return dataPage.join("/") === "index" || pages.some(match => match(dataPage));
+      return dataPage.join("/") === "index" || matchesPage(dataPage);
     },
   };
 }

@@ -409,28 +409,101 @@ pub(crate) async fn gateway(
         .and_then(|s| s.strip_prefix("Bearer "))
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
         .ok_or_else(Failure::unauthorized)?;
-    let project = store
-        .project_for_gateway_key(key)?
-        .ok_or_else(Failure::unauthorized)?;
+    let key = store.gateway_key(key)?.ok_or_else(Failure::unauthorized)?;
+    let project = key.project;
     let providers = store.resources(&project, "llm-connections")?;
+    if route == "models" && key.allowed_models.is_some() {
+        let models: std::collections::BTreeSet<_> = providers
+            .iter()
+            .filter(|provider| provider["format"] == format)
+            .flat_map(|provider| {
+                let name = provider["name"].as_str().unwrap_or_default();
+                [
+                    provider["model"].as_str(),
+                    provider["embeddingModel"].as_str(),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(
+                    provider["customModels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                )
+                .filter(|model| !model.is_empty())
+                .map(move |model| format!("{name}:{model}"))
+            })
+            .filter(|slug| model_allowed(key.allowed_models.as_deref(), slug))
+            .collect();
+        let rows = models.into_iter().map(|id| if format == "anthropic" {
+            json!({"id":id,"type":"model","display_name":id,"created_at":"1970-01-01T00:00:00Z"})
+        } else {
+            json!({"id":id,"object":"model","created":0,"owned_by":"confuse"})
+        }).collect::<Vec<_>>();
+        let body = if format == "anthropic" {
+            json!({"data":rows,"has_more":false,"first_id":rows.first().map(|item|&item["id"]),"last_id":rows.last().map(|item|&item["id"])})
+        } else {
+            json!({"object":"list","data":rows})
+        };
+        return Ok(axum::Json(body).into_response());
+    }
     let bytes = read_body(body, headers).await?;
     let mut payload: Value = if method == Method::POST {
         serde_json::from_slice(&bytes).map_err(|_| Failure::bad("Expected JSON request"))?
     } else {
         Value::Null
     };
-    let model = payload["model"].as_str().map(str::to_owned);
+    let requested = payload["model"].as_str();
+    let explicit = requested
+        .and_then(|model| model.split_once(':'))
+        .and_then(|(name, model)| {
+            providers
+                .iter()
+                .find(|item| {
+                    item["format"] == format
+                        && item["name"]
+                            .as_str()
+                            .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                })
+                .map(|provider| (provider, model))
+        });
+    let model = explicit
+        .map(|(_, model)| model)
+        .or(requested)
+        .map(str::to_owned);
     let provider = providers
         .iter()
         .filter(|item| item["format"] == format)
         .find(|item| {
-            model
-                .as_ref()
-                .is_some_and(|model| item["model"] == *model || item["embeddingModel"] == *model)
+            model.as_ref().is_some_and(|model| {
+                item["model"] == *model
+                    || item["embeddingModel"] == *model
+                    || item["customModels"]
+                        .as_array()
+                        .is_some_and(|models| models.iter().any(|available| available == model))
+            })
         })
+        .map(|matched| explicit.map_or(matched, |(selected, _)| selected))
+        .or_else(|| explicit.map(|(selected, _)| selected))
         .or_else(|| providers.iter().find(|item| item["format"] == format))
         .ok_or_else(|| Failure::bad("Configure a model connection for this gateway route"))?;
     let provider = Provider::from_value(provider)?;
+    if let Some(patterns) = key.allowed_models.as_deref() {
+        let Some(model) = model.as_deref() else {
+            return Err(Failure::bad("Select a model for this gateway key"));
+        };
+        if !model_allowed(Some(patterns), &format!("{}:{model}", provider.name)) {
+            return Err(Failure::forbidden(
+                "Model is not allowed for this gateway key",
+            ));
+        }
+    }
+    if explicit.is_some()
+        && let Some(model) = &model
+    {
+        payload["model"] = json!(model);
+    }
     let url = provider.endpoint(route)?;
     let mut request = client()?.request(method.clone(), url);
     if method == Method::POST {
@@ -456,6 +529,9 @@ pub(crate) async fn gateway(
         .unwrap_or(header::HeaderValue::from_static("application/json"));
     let shape = content_type.to_str().unwrap_or_default().to_owned();
     let capture = !matches!(route, "models" | "messages/count_tokens");
+    if capture {
+        store.mark_gateway_key_used(&key.id)?;
+    }
     let start_record = Completion {
         source: "Gateway",
         name: route.to_owned(),
@@ -501,6 +577,48 @@ pub(crate) async fn gateway(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+// Match the pinned gateway's case-insensitive connection:model glob contract.
+fn model_allowed(patterns: Option<&[String]>, slug: &str) -> bool {
+    let Some(patterns) = patterns else {
+        return true;
+    };
+    let slug = slug.to_lowercase();
+    let mut include_pattern = false;
+    let mut included = false;
+    for pattern in patterns {
+        let pattern = pattern.to_lowercase();
+        if let Some(exclude) = pattern.strip_prefix('-') {
+            if glob(exclude, &slug) {
+                return false;
+            }
+        } else {
+            include_pattern = true;
+            included |= glob(&pattern, &slug);
+        }
+    }
+    !include_pattern || included
+}
+
+fn glob(pattern: &str, value: &str) -> bool {
+    let parts: Vec<_> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == value;
+    }
+    let Some(mut body) = value
+        .strip_prefix(parts[0])
+        .and_then(|value| value.strip_suffix(parts[parts.len() - 1]))
+    else {
+        return false;
+    };
+    for part in &parts[1..parts.len() - 1] {
+        let Some((_, rest)) = body.split_once(part) else {
+            return false;
+        };
+        body = rest;
+    }
+    true
 }
 
 fn capture_sse(bytes: &[u8]) -> (Value, Value) {
