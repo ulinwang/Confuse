@@ -12,7 +12,10 @@ const aliases = read(path.join(web, "confuse-aliases.json"));
 const implemented = read(path.join(root, "procedures.json"));
 const parsed = new Map();
 const roots = new Set(["api", "utils", "apiUtils", "trpc", "trpcClient", "queryUtils"]);
-const methods = new Set(["useQuery", "useQueries", "useInfiniteQuery", "useMutation", "fetch", "fetchInfinite", "prefetch", "mutate", "query"]);
+const methods = new Set([
+  "useQuery", "useQueries", "useInfiniteQuery", "useMutation", "useSubscription",
+  "fetch", "fetchInfinite", "prefetch", "mutate", "query", "subscription",
+]);
 
 function routeName(file) {
   return "/" + file.replace(/\.(?:tsx?|jsx?)$/, "").replace(/(^|\/)index$/, "");
@@ -52,8 +55,9 @@ function analyze(file) {
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) add(node.arguments[0]);
       if (ts.isPropertyAccessExpression(node.expression)) {
         const parts = node.expression.getText(source).split(".").map(part => part.trim());
-        if (parts.length === 4 && roots.has(parts[0]) && methods.has(parts[3])) {
-          procedures.add(parts[1] + "." + parts[2]);
+        if (parts.length >= 4 && roots.has(parts[0]) && methods.has(parts.at(-1)) &&
+            parts.slice(1, -1).every(part => /^[a-zA-Z][a-zA-Z0-9_]*$/.test(part))) {
+          procedures.add(parts.slice(1, -1).join("."));
         }
       }
     }

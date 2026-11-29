@@ -134,6 +134,30 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 "cutoffObservationsAfterMaxCount": total > LIMIT, "maxObservationsPerTrace": LIMIT,
             })
         }
+        "events.getAgentGraphData" | "traces.getAgentGraphData" => {
+            let id = required(input, "traceId")?;
+            if store.trace(project, id)?.is_none() {
+                return Err(fail("NOT_FOUND", "Trace not found"));
+            }
+            let from = parse_time(&input["minStartTime"]);
+            let to = parse_time(&input["maxStartTime"]);
+            let (rows, _) = store.observations(project, Some(id), None, 10_000, 0)?;
+            json!(rows.into_iter().filter_map(|row| {
+                if from.is_some_and(|start| row.start_ns < start)
+                    || to.is_some_and(|end| row.start_ns.div_euclid(1_000_000) > end.div_euclid(1_000_000)) {
+                    return None;
+                }
+                let step = &row.metadata["langgraph_step"];
+                let step = step.as_i64().or_else(|| step.as_str()?.parse().ok());
+                let node = row.metadata["langgraph_node"].as_str().zip(step);
+                if node.is_none() && row.kind == "EVENT" {
+                    return None;
+                }
+                let (node, step) = node.unwrap_or((&row.name, 0));
+                Some(json!({"id":row.id,"node":node,"step":step,"parentObservationId":row.parent_id,
+                    "name":row.name,"startTime":iso(row.start_ns),"endTime":iso(row.end_ns),"observationType":row.kind}))
+            }).collect::<Vec<_>>())
+        }
         "events.scoresForTrace" => json!(
             store
                 .scores(
@@ -870,7 +894,7 @@ fn observation_metrics(rows: &[Observation]) -> Value {
     })
 }
 
-fn aggregate_scores(scores: Vec<Value>) -> Value {
+pub(super) fn aggregate_scores(scores: Vec<Value>) -> Value {
     let mut buckets = BTreeMap::<String, Vec<_>>::new();
     for row in scores {
         if let (Some(name), Some(source), Some(kind)) = (

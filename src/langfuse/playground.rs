@@ -10,6 +10,55 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+pub(super) fn saved_configuration(
+    store: &Store,
+    project: &str,
+    name: &str,
+    input: &Value,
+) -> Result<Value> {
+    let (namespace, action) = name.split_once('.').context("Missing operation")?;
+    let (kind, key) = if namespace == "llmTools" {
+        ("llm-tools", "parameters")
+    } else {
+        ("llm-schemas", "schema")
+    };
+    if action == "getAll" {
+        return Ok(json!(store.resources(project, kind)?));
+    }
+    let id = if action == "create" {
+        None
+    } else {
+        Some(required(input, "id")?)
+    };
+    store.transaction(|tx| {
+        if let Some(id) = id {
+            let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND kind=?2 AND id=?3)",
+                rusqlite::params![project,kind,id], |row|row.get::<_,bool>(0))?;
+            if !exists {
+                return Err(fail("NOT_FOUND", "Saved configuration not found"));
+            }
+        }
+        if action == "delete" {
+            tx.execute("DELETE FROM resources WHERE project=?1 AND kind=?2 AND id=?3", rusqlite::params![project,kind,id])?;
+            return Ok(json!({"success":true}));
+        }
+        let label = required(input, "name")?;
+        if label.len() > 128 || !label.bytes().all(|ch|ch.is_ascii_alphanumeric() || b"._-".contains(&ch))
+            || input[key].as_object().is_none()
+        {
+            bail!("Invalid name or schema");
+        }
+        let duplicate = tx.query_row("SELECT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND kind=?2 AND name=?3 AND (?4 IS NULL OR id<>?4))",
+            rusqlite::params![project,kind,label,id], |row|row.get::<_,bool>(0))?;
+        if duplicate {
+            return Err(fail("CONFLICT", "A configuration with this name already exists"));
+        }
+        Store::write_resource(tx, project, kind, json!({
+            "id":id,"name":label,"description":input["description"].as_str().unwrap_or_default(), (key):input[key],
+        }))
+    })
+}
+
 const MAX_SSE_BYTES: usize = 2_097_152;
 
 pub(crate) async fn connection(

@@ -8,12 +8,16 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::{fmt, sync::LazyLock};
 
+mod annotation;
 mod comments;
 mod dashboard;
 mod datasets;
+mod experiment_items;
 mod gateway;
+pub(crate) mod monitors;
 pub(crate) mod playground;
 mod scores;
+mod session_views;
 pub(crate) mod topic_maps;
 pub(crate) mod topic_setup;
 mod tracing;
@@ -88,7 +92,13 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
     Ok(match result {
         Ok(data) => {
             let mut dates = Vec::new();
-            mark_dates(&data, "", &mut dates, name.starts_with("topics."));
+            // Agent graph consumers take the wire timestamps as ISO strings.
+            if !matches!(
+                name,
+                "events.getAgentGraphData" | "traces.getAgentGraphData"
+            ) {
+                mark_dates(&data, "", &mut dates, name.starts_with("topics."));
+            }
             json!({ "data": data, "dates": dates })
         }
         Err(error) => {
@@ -147,6 +157,63 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "public.markdownRenderConfig" => json!({ "characterLimit": 200_000 }),
         "public.checkUpdate" => Value::Null,
         "backgroundMigrations.status" => json!({ "status": "FINISHED" }),
+        "evals.codeEvalCapabilities" => {
+            json!({ "enabled": false, "supportedSourceCodeLanguages": [] })
+        }
+        "evalsV2.options" => {
+            let search = input["search"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
+            let limit = input["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
+            json!(
+                store
+                    .resources(project, "evaluators")?
+                    .into_iter()
+                    .filter(|row| row["latestVersion"].is_object()
+                        && row["name"]
+                            .as_str()
+                            .is_some_and(|name| name.to_lowercase().contains(&search)))
+                    .take(limit)
+                    .collect::<Vec<_>>()
+            )
+        }
+        "evalsV2.rules.listForExperimentDataset" => {
+            let dataset = required(input, "datasetId")?;
+            json!(
+                store
+                    .resources(project, "evaluation-rules")?
+                    .into_iter()
+                    .filter(|rule| rule["targetObject"] == "EXPERIMENT"
+                        && rule["assignments"].is_array()
+                        && rule["filter"]
+                            .as_array()
+                            .is_some_and(|filters| filters.iter().any(|filter| {
+                                filter["column"] == "experimentDatasetId"
+                                    && filter["value"]
+                                        .as_array()
+                                        .is_some_and(|ids| ids.iter().any(|id| id == dataset))
+                            })))
+                    .collect::<Vec<_>>()
+            )
+        }
+        "webCallouts.enabled" => {
+            json!({ "enabled": false, "id": null, "name": null, "toastMessage": null })
+        }
+        "automations.getAutomations" if input["eventSource"] == "monitor" => json!([{
+            "id": monitors::NOTIFICATION_TRIGGER,
+            "name": "Notification Center",
+            "trigger": {"id": monitors::NOTIFICATION_TRIGGER, "eventSource": "monitor"},
+            "action": {"id": monitors::NOTIFICATION_TRIGGER, "type": "DESKTOP_NOTIFICATION"},
+        }]),
+        "automations.getAutomations" => json!([]),
+        "automations.count" => json!(if input["eventSource"] == "monitor" {
+            1
+        } else {
+            0
+        }),
+        _ if name.starts_with("monitors.") => monitors::request(store, project, name, input)?,
         "scores.getScoreColumns" => dashboard::score_columns(store, project, input)?,
         _ if name.starts_with("scores.") || name.starts_with("scoreConfigs.") => {
             scores::request(store, project, name, input)?
@@ -154,8 +221,17 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "organizations.lastTraceByProject" => dashboard::last_trace_by_project(store)?,
         _ if name.starts_with("TableViewPresets.") => views::request(store, project, name, input)?,
         _ if name.starts_with("comments.") => comments::request(store, project, name, input)?,
+        _ if name.starts_with("sessionViews.") => {
+            session_views::request(store, project, name, input)?
+        }
+        _ if name.starts_with("annotationQueues.") || name.starts_with("annotationQueueItems.") => {
+            annotation::request(store, project, name, input)?
+        }
         _ if name.starts_with("llmApiKey.") => {
             playground::connection(store, project, name, input).await?
+        }
+        _ if name.starts_with("llmSchemas.") || name.starts_with("llmTools.") => {
+            playground::saved_configuration(store, project, name, input)?
         }
         "projects.create" => json!(store.create_project(project_name(input, "name")?)?),
         "projects.visit" => {
@@ -256,7 +332,12 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
             }
             Value::Null
         }
-        _ if name.starts_with("dashboard.") => dashboard::request(store, project, name, input)?,
+        _ if name.starts_with("dashboard.") || name.starts_with("dashboardWidgets.") => {
+            dashboard::request(store, project, name, input)?
+        }
+        "experiments.items" | "experiments.itemsCount" | "experiments.batchIO" => {
+            experiment_items::request(store, project, input, name)?
+        }
         _ if name.starts_with("datasets.") || name.starts_with("experiments.") => {
             datasets::request(store, project, name, input)?
         }
@@ -293,8 +374,10 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     "metadata" | "input" | "output" | "config" | "prompt" | "schema"
                     | "toolParameters" | "modelParameters" | "definition" => {}
                     "from" | "to"
-                        if topics
-                            && (parent.ends_with("window") || parent.ends_with("timeRange")) =>
+                        if parent == "dateRange"
+                            || (topics
+                                && (parent.ends_with("window")
+                                    || parent.ends_with("timeRange"))) =>
                     {
                         if parse_time(value).is_some() {
                             dates.push(path);
@@ -321,6 +404,14 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     | "lastUsedAt"
                     | "expiresAt"
                     | "lastUpdatedAt"
+                    | "severityChangedAt"
+                    | "alertedAt"
+                    | "nextRunAt"
+                    | "lastCompletedAt"
+                    | "lastPublishedAt"
+                    | "lastClaimedAt"
+                    | "lockedAt"
+                    | "completedAt"
                     | "finishedAt"
                     | "startedAt"
                     | "uploadedAt" => {

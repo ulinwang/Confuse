@@ -160,10 +160,13 @@ async function setup() {
   const executable = app.isPackaged ? path.join(process.resourcesPath, "confuse-backend")
     : path.join(__dirname, "..", "target", "debug", "confuse");
   backend = new Backend(executable, data);
-  if (!app.isPackaged && process.env.CONFUSE_NEXT_WORKSPACE === "1") {
+  if (app.isPackaged || process.env.CONFUSE_NEXT_WORKSPACE === "1") {
+    const workspaceRoot = app.isPackaged ? path.join(process.resourcesPath, "standalone")
+      : path.join(__dirname, "next", ".workspace", "web", ".next", "standalone");
     workspaceRenderer = new WorkspaceRenderer({
       utilityProcess,
-      web: path.join(__dirname, "next", ".workspace", "web"),
+      root: workspaceRoot,
+      web: path.join(workspaceRoot, ".workspace", "web"),
     });
     await Promise.all([backend.ready, workspaceRenderer.ready]);
     const state = await backend.request("langfuse.session", {});

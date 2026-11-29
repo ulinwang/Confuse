@@ -59,6 +59,82 @@
     "mutation",
     "organization"
   ],
+  "annotationQueueItems.byId": [
+    "query",
+    "project"
+  ],
+  "annotationQueueItems.complete": [
+    "mutation",
+    "project"
+  ],
+  "annotationQueueItems.createMany": [
+    "mutation",
+    "project"
+  ],
+  "annotationQueueItems.deleteMany": [
+    "mutation",
+    "project"
+  ],
+  "annotationQueueItems.itemsByQueueId": [
+    "query",
+    "project"
+  ],
+  "annotationQueueItems.typeById": [
+    "query",
+    "project"
+  ],
+  "annotationQueueItems.unseenPendingItemCountByQueueId": [
+    "query",
+    "project"
+  ],
+  "annotationQueues.all": [
+    "query",
+    "project"
+  ],
+  "annotationQueues.allNamesAndIds": [
+    "query",
+    "project"
+  ],
+  "annotationQueues.byId": [
+    "query",
+    "project"
+  ],
+  "annotationQueues.byObjectId": [
+    "query",
+    "project"
+  ],
+  "annotationQueues.count": [
+    "query",
+    "project"
+  ],
+  "annotationQueues.create": [
+    "mutation",
+    "project"
+  ],
+  "annotationQueues.delete": [
+    "mutation",
+    "project"
+  ],
+  "annotationQueues.fetchAndLockNext": [
+    "mutation",
+    "project"
+  ],
+  "annotationQueues.hasAny": [
+    "query",
+    "project"
+  ],
+  "annotationQueues.update": [
+    "mutation",
+    "project"
+  ],
+  "automations.count": [
+    "query",
+    "project"
+  ],
+  "automations.getAutomations": [
+    "query",
+    "project"
+  ],
   "backgroundMigrations.status": [
     "query",
     "application"
@@ -142,6 +218,26 @@
     "mutation",
     "project"
   ],
+  "dashboardWidgets.all": [
+    "query",
+    "project"
+  ],
+  "dashboardWidgets.create": [
+    "mutation",
+    "project"
+  ],
+  "dashboardWidgets.delete": [
+    "mutation",
+    "project"
+  ],
+  "dashboardWidgets.get": [
+    "query",
+    "project"
+  ],
+  "dashboardWidgets.update": [
+    "mutation",
+    "project"
+  ],
   "datasets.allDatasetMeta": [
     "query",
     "project"
@@ -166,6 +262,10 @@
     "query",
     "project"
   ],
+  "datasets.countAllDatasetItems": [
+    "query",
+    "project"
+  ],
   "datasets.countItemsByDatasetId": [
     "query",
     "project"
@@ -178,8 +278,16 @@
     "mutation",
     "project"
   ],
+  "datasets.createManyDatasetItems": [
+    "mutation",
+    "project"
+  ],
   "datasets.deleteDatasetItem": [
     "mutation",
+    "project"
+  ],
+  "datasets.getRemoteExperiment": [
+    "query",
     "project"
   ],
   "datasets.hasAny": [
@@ -206,6 +314,14 @@
     "query",
     "project"
   ],
+  "datasets.runFilterOptions": [
+    "query",
+    "project"
+  ],
+  "datasets.runItemFilterOptions": [
+    "query",
+    "project"
+  ],
   "datasets.runItemsByItemId": [
     "query",
     "project"
@@ -218,12 +334,28 @@
     "query",
     "project"
   ],
+  "datasets.runsByDatasetIdMetrics": [
+    "query",
+    "project"
+  ],
   "datasets.updateDataset": [
     "mutation",
     "project"
   ],
   "datasets.updateDatasetItem": [
     "mutation",
+    "project"
+  ],
+  "evals.codeEvalCapabilities": [
+    "query",
+    "application"
+  ],
+  "evalsV2.options": [
+    "query",
+    "project"
+  ],
+  "evalsV2.rules.listForExperimentDataset": [
+    "query",
     "project"
   ],
   "events.all": [
@@ -246,6 +378,10 @@
     "query",
     "project"
   ],
+  "events.getAgentGraphData": [
+    "query",
+    "project"
+  ],
   "events.getSdkVersionInfo": [
     "query",
     "project"
@@ -258,7 +394,15 @@
     "query",
     "project"
   ],
+  "experiments.batchIO": [
+    "query",
+    "project"
+  ],
   "experiments.byId": [
+    "query",
+    "project"
+  ],
+  "experiments.byProjectId": [
     "query",
     "project"
   ],
@@ -268,6 +412,26 @@
   ],
   "experiments.createExperiment": [
     "mutation",
+    "project"
+  ],
+  "experiments.filterOptions": [
+    "query",
+    "project"
+  ],
+  "experiments.items": [
+    "query",
+    "project"
+  ],
+  "experiments.itemsCount": [
+    "query",
+    "project"
+  ],
+  "experiments.itemsFilterOptions": [
+    "query",
+    "project"
+  ],
+  "experiments.metrics": [
+    "query",
     "project"
   ],
   "experiments.mostRecent": [
@@ -299,6 +463,82 @@
     "project"
   ],
   "llmApiKey.update": [
+    "mutation",
+    "project"
+  ],
+  "llmSchemas.create": [
+    "mutation",
+    "project"
+  ],
+  "llmSchemas.delete": [
+    "mutation",
+    "project"
+  ],
+  "llmSchemas.getAll": [
+    "query",
+    "project"
+  ],
+  "llmSchemas.update": [
+    "mutation",
+    "project"
+  ],
+  "llmTools.create": [
+    "mutation",
+    "project"
+  ],
+  "llmTools.delete": [
+    "mutation",
+    "project"
+  ],
+  "llmTools.getAll": [
+    "query",
+    "project"
+  ],
+  "llmTools.update": [
+    "mutation",
+    "project"
+  ],
+  "monitors.all": [
+    "query",
+    "project"
+  ],
+  "monitors.count": [
+    "query",
+    "project"
+  ],
+  "monitors.create": [
+    "mutation",
+    "project"
+  ],
+  "monitors.delete": [
+    "mutation",
+    "project"
+  ],
+  "monitors.get": [
+    "query",
+    "project"
+  ],
+  "monitors.getFilterOptions": [
+    "query",
+    "project"
+  ],
+  "monitors.hasAny": [
+    "query",
+    "project"
+  ],
+  "monitors.linkedAllEvaluatorSpendAlerts": [
+    "query",
+    "project"
+  ],
+  "monitors.linkedEvaluatorAlerts": [
+    "query",
+    "project"
+  ],
+  "monitors.suggestName": [
+    "mutation",
+    "project"
+  ],
+  "monitors.update": [
     "mutation",
     "project"
   ],
@@ -354,9 +594,18 @@
     "query",
     "project"
   ],
-  "prompts.allVersions": [
+  "prompts.allPromptMeta": [
     "query",
     "project"
+  ],
+  "prompts.allVersions": [
+    "query",
+    "project",
+    {
+      "commentCounts": [
+        "map"
+      ]
+    }
   ],
   "prompts.byId": [
     "query",
@@ -499,6 +748,34 @@
     "project"
   ],
   "scores.updateAnnotationScore": [
+    "mutation",
+    "project"
+  ],
+  "sessionViews.create": [
+    "mutation",
+    "project"
+  ],
+  "sessionViews.delete": [
+    "mutation",
+    "project"
+  ],
+  "sessionViews.list": [
+    "query",
+    "project"
+  ],
+  "sessionViews.preferences": [
+    "query",
+    "project"
+  ],
+  "sessionViews.setDefaultPin": [
+    "mutation",
+    "project"
+  ],
+  "sessionViews.setPreferences": [
+    "mutation",
+    "project"
+  ],
+  "sessionViews.update": [
     "mutation",
     "project"
   ],
@@ -778,11 +1055,19 @@
     "query",
     "project"
   ],
+  "traces.getAgentGraphData": [
+    "query",
+    "project"
+  ],
   "traces.hasTracingConfigured": [
     "query",
     "project"
   ],
   "traces.metrics": [
+    "query",
+    "project"
+  ],
+  "webCallouts.enabled": [
     "query",
     "project"
   ]

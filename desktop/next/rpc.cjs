@@ -102,7 +102,11 @@ async function execute(backend, name, method, payload) {
     const result = await backend.request("langfuse.request", { procedure: name, input });
     if (result.error) throw new ProcedureError(Object.hasOwn(trpcCodes, result.error.code) ? result.error.code : "INTERNAL_SERVER_ERROR", result.error.message);
     const { data, dates } = result;
-    const values = output === "map" ? ["map"] : dates.length ? Object.fromEntries(dates.map(key => [key, ["Date"]])) : undefined;
+    const annotations = {
+      ...Object.fromEntries(dates.map(key => [key, ["Date"]])),
+      ...(typeof output === "object" ? output : {}),
+    };
+    const values = output === "map" ? ["map"] : Object.keys(annotations).length ? annotations : undefined;
     return {
       httpStatus: 200,
       body: { result: { data: { json: data, ...(values ? { meta: { values, v: 1 } } : {}) } } },
@@ -171,7 +175,7 @@ function workspaceApi(backend, access) {
     const names = match[1].split(",");
     const batch = url.searchParams.get("batch") === "1";
     if (names.length > maxBatch || (!batch && names.length !== 1) ||
-        names.some(name => !/^[a-zA-Z][a-zA-Z0-9_]*\.[a-zA-Z][a-zA-Z0-9_]*$/.test(name))) {
+        names.some(name => !/^(?:[a-zA-Z][a-zA-Z0-9_]*\.){1,4}[a-zA-Z][a-zA-Z0-9_]*$/.test(name))) {
       return new Response(null, { status: 400 });
     }
     try {

@@ -135,6 +135,97 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             store.delete_resource(project, "dashboards", id)?;
             json!({ "success": true })
         }
+        "dashboardWidgets.all" => {
+            let mut widgets: Vec<_> = store
+                .resources(project, "dashboard-widgets")?
+                .into_iter()
+                .map(widget)
+                .collect();
+            widgets.sort_by(|left, right| {
+                right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str())
+            });
+            let total = widgets.len();
+            let mut page = input.clone();
+            page["page"] = json!(input["page"].as_u64().unwrap_or(1).saturating_sub(1));
+            json!({ "widgets": paginate(widgets, &page)?, "totalCount": total })
+        }
+        "dashboardWidgets.get" => {
+            let id = required(input, "widgetId")?;
+            let mut widget = find_widget(store, project, id)?;
+            widget["view"] = json!(
+                required(&widget, "view")?
+                    .to_ascii_lowercase()
+                    .replace('_', "-")
+            );
+            widget
+        }
+        "dashboardWidgets.create" | "dashboardWidgets.update" => {
+            let previous = if name == "dashboardWidgets.update" {
+                Some(find_widget(store, project, required(input, "widgetId")?)?)
+            } else {
+                None
+            };
+            let label = required(input, "name")?.trim();
+            let view = required(input, "view")?;
+            let chart = required(input, "chartType")?;
+            if label.is_empty()
+                || label.len() > 256
+                || !matches!(
+                    view,
+                    "traces"
+                        | "observations"
+                        | "scores-numeric"
+                        | "scores-boolean"
+                        | "scores-categorical"
+                )
+                || !matches!(
+                    chart,
+                    "LINE_TIME_SERIES"
+                        | "AREA_TIME_SERIES"
+                        | "BAR_TIME_SERIES"
+                        | "HORIZONTAL_BAR"
+                        | "VERTICAL_BAR"
+                        | "PIE"
+                        | "NUMBER"
+                        | "HISTOGRAM"
+                        | "PIVOT_TABLE"
+                )
+                || input["dimensions"].as_array().is_none()
+                || input["metrics"].as_array().is_none_or(Vec::is_empty)
+                || input["filters"].as_array().is_none()
+                || input["chartConfig"]["type"] != chart
+            {
+                bail!("Invalid dashboard widget");
+            }
+            let data = widget(store.put_resource(project, "dashboard-widgets", json!({
+                "id": previous.as_ref().map(|old| &old["id"]), "name": label,
+                "description": input["description"].as_str().unwrap_or_default(),
+                "view": view.to_ascii_uppercase().replace('-', "_"),
+                "dimensions": input["dimensions"], "metrics": input["metrics"],
+                "filters": input["filters"], "chartType": chart, "chartConfig": input["chartConfig"],
+                "createdBy": "confuse-local", "updatedBy": "confuse-local",
+                "minVersion": if view == "observations" { 2 } else {1},
+            }))?);
+            json!({ "success": true, "widget": data })
+        }
+        "dashboardWidgets.delete" => {
+            let id = required(input, "widgetId")?;
+            store.transaction(|tx| {
+                let referenced = tx.query_row(
+                  "SELECT EXISTS(SELECT 1 FROM resources, json_each(resources.data, '$.definition.widgets') AS placement
+                    WHERE resources.project=?1 AND kind='dashboards' AND json_extract(placement.value,'$.widgetId')=?2)",
+                    params![project, id], |row| row.get::<_, bool>(0)
+                )?;
+                if referenced {
+                    return Err(fail("CONFLICT", "Remove this widget from its dashboards before deleting it"));
+                }
+                if tx.execute("DELETE FROM resources WHERE project=?1 AND kind='dashboard-widgets' AND id=?2", params![project, id])? == 0 {
+                    return Err(fail("NOT_FOUND", "Widget not found"));
+                }
+                Ok(())
+            })?;
+            json!({ "success": true })
+        }
         _ => {
             return Err(fail(
                 "NOT_IMPLEMENTED",
@@ -164,6 +255,22 @@ fn editable(store: &Store, project: &str, id: &str) -> Result<()> {
         return Err(fail("NOT_FOUND", "Dashboard not found"));
     }
     Ok(())
+}
+
+fn find_widget(store: &Store, project: &str, id: &str) -> Result<Value> {
+    store
+        .resource(project, "dashboard-widgets", id)?
+        .filter(|row| row["id"] == id)
+        .map(widget)
+        .ok_or_else(|| fail("NOT_FOUND", "Widget not found"))
+}
+
+fn widget(mut data: Value) -> Value {
+    data["owner"] = json!("PROJECT");
+    if data["minVersion"].is_null() {
+        data["minVersion"] = json!(1);
+    }
+    data
 }
 
 fn dashboard(mut data: Value) -> Value {

@@ -58,4 +58,27 @@ test("tRPC keeps query dates and refuses mutations over GET or a foreign origin"
   assert.equal((await request("traces.byId", { projectId: "local" }, { headers: { origin: "https://example.test" } })).status, 403);
   assert.equal((await request("unknown.method", { projectId: "local" })).status, 501);
   assert.equal(calls.length, 1);
+  const nested = await request("evalsV2.rules.listForExperimentDataset", { projectId: "local", datasetId: "fixture" });
+  assert.equal(nested.status, 200);
+  assert.equal(calls[1].value.procedure, "evalsV2.rules.listForExperimentDataset");
+  assert.equal((await request("evalsV2.private.unregistered", { projectId: "local" })).status, 501);
+  assert.equal(calls.length, 2);
+});
+
+test("prompt history retains both its comment-count Map and version dates", async () => {
+  const data = {
+    promptVersions: [{ id: "v1", createdAt: "2026-11-25T01:00:00.000Z" }],
+    commentCounts: [["v1", 2]],
+  };
+  const handle = workspaceApi({ async request() {
+    return { data, dates: ["promptVersions.0.createdAt"] };
+  } }, {});
+  const url = new URL("confuse-ui://workspace/api/trpc/prompts.allVersions");
+  url.searchParams.set("input", JSON.stringify({ json: { projectId: "local", name: "fixture" } }));
+  const response = await handle(new Request(url), url);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).result.data, {
+    json: data,
+    meta: { v: 1, values: { "promptVersions.0.createdAt": ["Date"], commentCounts: ["map"] } },
+  });
 });

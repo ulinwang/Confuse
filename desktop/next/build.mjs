@@ -179,6 +179,18 @@ const submitButton = path.join(src, "features/playground/page/components/Message
 replace(submitButton, "        loading={isStreaming}\n", "");
 replace(submitButton, "<p>Submit</p>", '<p>{isStreaming ? "Stop" : "Submit"}</p>');
 
+const monitorForm = path.join(src, "features/monitors/components/MonitorForm.tsx");
+replace(monitorForm,
+  "<FormDescription>\n                        Send Alerts to Slack, Webhooks, and GitHub Actions.\n                      </FormDescription>",
+  "");
+const monitorAutomations = path.join(src, "features/monitors/components/MonitorAutomationsPanel.tsx");
+replace(monitorAutomations, "  Check,\n", "  Bell,\n  Check,\n");
+replace(monitorAutomations, "Set up Slack, Webhook, and Github Action Automations to Receive\n              Alerts", "Loading notification destinations…");
+removeBetween(monitorAutomations, "          {/* One CTA for both states:", "        </CardContent>");
+replace(monitorAutomations, "<ActionIcon type={automation.action.type as ActionTypes} />", '<Bell size="base" />');
+const monitorAutomationSource = read(monitorAutomations);
+write(monitorAutomations, monitorAutomationSource.slice(0, monitorAutomationSource.indexOf("/**\n * AddAutomationDropdown")));
+
 const prismaSchema = read(path.join(shared, "prisma/schema.prisma"));
 const enums = Array.from(prismaSchema.matchAll(/^enum (\w+) \{\n([^}]+)^\}/gm), ([, name, body]) => {
   const variants = Array.from(body.matchAll(/^\s*([A-Z_a-z]\w*)\s*(?:@[^\n]+|\/\/[^\n]*)?$/gm), match => match[1]);
@@ -235,4 +247,14 @@ if (!process.argv.includes("--stage")) {
     env: { ...cleanEnv, NEXT_TELEMETRY_DISABLED: "1", NEXT_PUBLIC_BUILD_ID: "confuse-" + catalog.tag },
     stdio: "inherit",
   });
+  const dist = path.join(web, ".next");
+  const standalone = path.join(dist, "standalone");
+  const runtime = path.join(standalone, path.relative(root, web));
+  cpSync(path.join(web, "confuse-upstream.json"), path.join(runtime, "confuse-upstream.json"));
+  cpSync(path.join(web, "public"), path.join(runtime, "public"), { recursive: true });
+  cpSync(path.join(dist, "static"), path.join(runtime, ".next", "static"), { recursive: true });
+  cpSync(path.join(workspace, "LICENSE"), path.join(standalone, "LICENSE"));
+  for (const script of ["render-server.cjs", "paths.cjs"]) {
+    cpSync(path.join(root, script), path.join(standalone, script));
+  }
 }

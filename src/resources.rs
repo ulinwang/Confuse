@@ -20,9 +20,12 @@ pub const KINDS: &[&str] = &[
     "evaluation-errors",
     "annotation-queues",
     "annotation-items",
+    "session-views",
     "comments",
     "models",
     "llm-connections",
+    "llm-schemas",
+    "llm-tools",
     "score-configs",
     "dashboards",
     "dashboard-widgets",
@@ -61,11 +64,20 @@ impl Store {
         })
     }
 
-    pub fn put_resource(&self, project: &str, kind: &str, mut data: Value) -> Result<Value> {
+    pub fn put_resource(&self, project: &str, kind: &str, data: Value) -> Result<Value> {
         validate_kind(kind)?;
         if matches!(kind, "prompts" | "skills") {
             return self.new_version(project, kind, data);
         }
+        self.transaction(|tx| Self::write_resource(tx, project, kind, data))
+    }
+
+    pub(crate) fn write_resource(
+        tx: &rusqlite::Transaction<'_>,
+        project: &str,
+        kind: &str,
+        mut data: Value,
+    ) -> Result<Value> {
         let fields = data.as_object_mut().context("Expected a JSON object")?;
         let id = fields
             .get("id")
@@ -73,44 +85,70 @@ impl Store {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        self.transaction(|tx|{
-            let raw:Option<String>=tx.query_row("SELECT data FROM resources WHERE project=?1 AND kind=?2 AND id=?3",
-                params![project,kind,id],|r|r.get(0)).optional()?;
-            let mut value=raw.as_deref().map(decode::<Value>).transpose()?.unwrap_or_else(||json!({}));
-            let object=value.as_object_mut().context("Resource is invalid")?;
-            object.extend(std::mem::take(fields));
-            let now=now_ns();
-            object.insert("id".to_owned(),json!(id));
-            object.insert("projectId".to_owned(),json!(project));
-            object.insert("updatedAt".to_owned(),json!(iso(now)));
-            object.entry("createdAt").or_insert(json!(iso(now)));
-            if kind=="datasets" {
-                object.entry("metadata").or_insert(json!(null));
-                object.entry("description").or_insert(json!(null));
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM resources WHERE project=?1 AND kind=?2 AND id=?3",
+                params![project, kind, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut value = raw
+            .as_deref()
+            .map(decode::<Value>)
+            .transpose()?
+            .unwrap_or_else(|| json!({}));
+        let object = value.as_object_mut().context("Resource is invalid")?;
+        object.extend(std::mem::take(fields));
+        let now = now_ns();
+        object.insert("id".to_owned(), json!(id));
+        object.insert("projectId".to_owned(), json!(project));
+        object.insert("updatedAt".to_owned(), json!(iso(now)));
+        object.entry("createdAt").or_insert(json!(iso(now)));
+        if kind == "datasets" {
+            object.entry("metadata").or_insert(Value::Null);
+            object.entry("description").or_insert(Value::Null);
+        }
+        if kind == "dataset-items" {
+            let dataset = object
+                .get("datasetId")
+                .and_then(Value::as_str)
+                .or_else(|| object.get("datasetName").and_then(Value::as_str))
+                .context("Choose a dataset")?;
+            let existing: Option<String> = tx.query_row(
+                "SELECT data FROM resources WHERE project=?1 AND kind='datasets' AND (id=?2 OR name=?2)
+                 ORDER BY id=?2 DESC LIMIT 1",
+                params![project, dataset], |row| row.get(0),
+            ).optional()?;
+            let existing: Value = decode(existing.as_deref().context("Dataset not found")?)?;
+            object.insert("datasetId".to_owned(), existing["id"].clone());
+            object.insert("datasetName".to_owned(), existing["name"].clone());
+            if object.get("status").is_none_or(Value::is_null) {
+                object.insert("status".to_owned(), json!("ACTIVE"));
             }
-            if kind=="dataset-items" {
-                let dataset=object.get("datasetName").or_else(||object.get("datasetId"))
-                    .and_then(Value::as_str).context("Choose a dataset")?;
-                let exist:Option<String>=tx.query_row("SELECT data FROM resources WHERE project=?1 AND kind='datasets' AND (id=?2 OR name=?2)",
-                    params![project,dataset],|r|r.get(0)).optional()?;
-                let existing:Value=decode(exist.as_deref().context("Dataset not found")?)?;
-                object.insert("datasetId".to_owned(),existing["id"].clone());
-                object.insert("datasetName".to_owned(),existing["name"].clone());
-                if object.get("status").is_none_or(Value::is_null) {
-                    object.insert("status".to_owned(),json!("ACTIVE"));
-                }
-                object.entry("mediaReferences").or_insert(json!([]));
-                for key in ["input","expectedOutput","metadata","sourceTraceId","sourceObservationId"] {
-                    object.entry(key).or_insert(Value::Null);
-                }
+            object.entry("mediaReferences").or_insert(json!([]));
+            for key in [
+                "input",
+                "expectedOutput",
+                "metadata",
+                "sourceTraceId",
+                "sourceObservationId",
+            ] {
+                object.entry(key).or_insert(Value::Null);
             }
-            let name=value.get("name").and_then(Value::as_str).unwrap_or_default();
-            if kind=="datasets" && name.is_empty() {bail!("Dataset name is required");}
-            tx.execute("INSERT INTO resources(project,kind,id,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)
-                ON CONFLICT(project,kind,id) DO UPDATE SET name=excluded.name,data=excluded.data",
-                params![project,kind,id,name,now,serde_json::to_string(&value)?])?;
-            Ok(value)
-        })
+        }
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "datasets" && name.is_empty() {
+            bail!("Dataset name is required");
+        }
+        tx.execute(
+            "INSERT INTO resources(project,kind,id,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)
+            ON CONFLICT(project,kind,id) DO UPDATE SET name=excluded.name,data=excluded.data",
+            params![project, kind, id, name, now, serde_json::to_string(&value)?],
+        )?;
+        Ok(value)
     }
 
     pub fn delete_resource(&self, project: &str, kind: &str, id: &str) -> Result<bool> {

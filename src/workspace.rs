@@ -255,7 +255,8 @@ async fn experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
                     project,
                     "experiment-items",
                     json!({"id":run_id,"experimentId":id,"datasetItemId":item_id,
-                    "traceId":trace,"output":output,"score":evaluation,"status":"Complete"}),
+                    "traceId":trace,"output":output,"input":item["input"],"expectedOutput":item["expectedOutput"],
+                    "score":evaluation,"status":"Complete"}),
                 )?;
                 complete += 1;
             }
@@ -500,6 +501,10 @@ fn poll_alerts(store: &Store, project: &str) -> Result<()> {
         .filter(|row| row["active"] != false)
     {
         let now = now_ns();
+        if item["window"].is_string() {
+            crate::langfuse::monitors::poll(store, project, &item, now)?;
+            continue;
+        }
         if item["nextCheckNs"].as_i64().is_some_and(|due| due > now) {
             continue;
         }

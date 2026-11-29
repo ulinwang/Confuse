@@ -10,6 +10,7 @@ module.exports = {
   // The bundled application is served without a metrics/release server.
   env: { NEXT_PUBLIC_LANGFUSE_PLAYGROUND_STREAMING_ENABLED_DEFAULT: "true" },
   experimental: { cpus: 3, turbopackFileSystemCacheForBuild: false, turbopackWorkerAssetPrefix: "" },
+  output: "standalone",
   outputFileTracingRoot: path.resolve(__dirname, "../.."),
   // Upstream's type-only imports describe the original server. The desktop
   // build keeps these UI contracts and verifies local operations separately.

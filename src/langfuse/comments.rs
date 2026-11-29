@@ -108,7 +108,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
     }
 }
 
-fn counts(rows: &[Value]) -> Value {
+pub(super) fn counts(rows: &[Value]) -> Value {
     let mut counts = BTreeMap::new();
     for row in rows {
         if let Some(id) = row["objectId"].as_str() {
@@ -118,7 +118,7 @@ fn counts(rows: &[Value]) -> Value {
     json!(counts.into_iter().collect::<Vec<_>>())
 }
 
-fn object_exists(store: &Store, project: &str, kind: &str, id: &str) -> Result<bool> {
+pub(super) fn object_exists(store: &Store, project: &str, kind: &str, id: &str) -> Result<bool> {
     Ok(match kind {
         "TRACE" => store.trace(project, id)?.is_some(),
         "OBSERVATION" => store.observation(project, id)?.is_some(),

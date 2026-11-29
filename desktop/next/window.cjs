@@ -4,13 +4,13 @@ const path = require("node:path");
 const { appUrl, workspacePaths } = require("./paths.cjs");
 
 class WorkspaceRenderer {
-  constructor({ utilityProcess, web }) {
+  constructor({ utilityProcess, root, web }) {
     this.credential = randomBytes(32).toString("base64url");
     this.catalog = JSON.parse(readFileSync(path.join(web, "confuse-upstream.json"), "utf8"));
     const buildId = readFileSync(path.join(web, ".next", "BUILD_ID"), "utf8").trim();
     this.paths = workspacePaths(this.catalog, buildId);
     this.running = false;
-    this.child = utilityProcess.fork(path.join(__dirname, "render-server.cjs"), [], {
+    this.child = utilityProcess.fork(path.join(root, "render-server.cjs"), [], {
       cwd: web,
       env: {
         NODE_ENV: "production",

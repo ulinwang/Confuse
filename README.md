@@ -23,11 +23,9 @@ npm start --prefix desktop
 
 Run the Rust and desktop tests with `cargo test --locked` and `npm test --prefix desktop`. Run `./scripts/verify-sdk.sh` to exercise official Python 5.2.0 and JS/TS 6.1.1 SDKs against a temporary local project. SDK verification uses Python 3.12 and Node.js 24.
 
-Run `cargo build --release --locked`, then `npm run package --prefix desktop` to build the local-install DMG under `dist`. By default the bundle is ad hoc signed for local validation. For distribution, set `CONFUSE_SIGN_IDENTITY` to a Developer ID Application identity and `CONFUSE_NOTARY_PROFILE` to the configured notarytool Keychain profile.
+### Next.js desktop workspace
 
-### Next.js workspace preview
-
-The preview builds the Langfuse v4.88.0 workspace from commit `9eea2e60a1222936d78a28a0f0b2cafe690fc2a5`. The importer reads the pinned Git objects, excludes enterprise source directories and writes the original page hashes into the build manifest. Set `CONFUSE_LANGFUSE_SOURCE` to reuse a local checkout containing that commit. The build uses Node 24. The Electron preview uses its bundled Node runtime.
+The build uses the Langfuse v4.88.0 workspace from commit `9eea2e60a1222936d78a28a0f0b2cafe690fc2a5`. The importer reads the pinned Git objects, excludes enterprise source directories and writes the original page hashes into the build manifest. Set `CONFUSE_LANGFUSE_SOURCE` to reuse a local checkout containing that commit. Node 24 builds the standalone directory with its assets and license. Electron runs it using its bundled Node runtime.
 
 ```sh
 cargo build --locked
@@ -40,6 +38,6 @@ npm run start:next --prefix desktop
 
 Set `CONFUSE_DATA_DIR` to an isolated directory for fixture testing. The audit reports page entry coverage and tRPC references by route. Add `-- --json` for the complete report.
 
-The preview is development-only while the workspace operation and installation checks in the acceptance matrix are open.
+After the workspace operation checks pass, run `cargo build --release --locked` and `npm run package --prefix desktop`. The arm64 DMG under `dist` contains the standalone Next.js renderer and the Rust backend. Local packages are ad hoc signed. Set `CONFUSE_SIGN_IDENTITY` and `CONFUSE_NOTARY_PROFILE` for a signed and notarized distribution build.
 
 [Acceptance rules](docs/acceptance.md) · [Verification matrix](docs/acceptance.tsv)

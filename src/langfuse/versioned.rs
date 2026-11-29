@@ -11,6 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {
     let result = match name {
         "prompts.hasAny" => json!(!store.resources(project, "prompts")?.is_empty()),
+        "prompts.allPromptMeta" => {
+            let mut rows = store.resources(project, "prompts")?;
+            rows.sort_by_key(|row| std::cmp::Reverse(row["version"].as_i64()));
+            json!(rows.into_iter().map(|row| json!({
+                "id":row["id"],"name":row["name"],"version":row["version"],"prompt":row["prompt"],
+                "type":row["type"],"config":row["config"],"labels":row["labels"],
+            })).collect::<Vec<_>>())
+        }
         "prompts.byId" => store
             .resource(project, "prompts", required(input, "id")?)?
             .unwrap_or(Value::Null),
@@ -88,11 +96,21 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             if input["limit"].is_number() {
                 rows = paginate(rows, input)?;
             }
-            let mut result = json!({ "promptVersions": rows, "totalCount": total });
-            if input["includeCommentCounts"] == true {
-                result["commentCounts"] = json!({});
-            }
-            result
+            let comments = if input["includeCommentCounts"] == true {
+                let ids: BTreeSet<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+                let comments = store
+                    .resources(project, "comments")?
+                    .into_iter()
+                    .filter(|row| {
+                        row["objectType"] == "PROMPT"
+                            && row["objectId"].as_str().is_some_and(|id| ids.contains(id))
+                    })
+                    .collect::<Vec<_>>();
+                super::comments::counts(&comments)
+            } else {
+                json!([])
+            };
+            json!({ "promptVersions": rows, "totalCount": total, "commentCounts": comments })
         }
         "prompts.filterOptions" => {
             let rows = store.resources(project, "prompts")?;

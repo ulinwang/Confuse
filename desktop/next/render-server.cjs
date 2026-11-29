@@ -11,6 +11,8 @@ if (!parent) throw new Error("The workspace renderer requires Electron UtilityPr
 parent.once("message", async ({ data }) => {
   const { web, credential } = data;
   try {
+    const build = JSON.parse(await readFile(path.join(web, ".next", "required-server-files.json"), "utf8"));
+    process.env.__NEXT_PRIVATE_STANDALONE_CONFIG = JSON.stringify(build.config);
     const next = createRequire(path.join(web, "package.json"))("next");
     const catalog = JSON.parse(await readFile(path.join(web, "confuse-upstream.json"), "utf8"));
     const buildID = (await readFile(path.join(web, ".next", "BUILD_ID"), "utf8")).trim();
