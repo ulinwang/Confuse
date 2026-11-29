@@ -1,4 +1,5 @@
 const procedures = require("./procedures.json");
+const { stripTypeScriptTypes } = require("node:module");
 const organization = "local";
 const maxBodyBytes = 8 * 1024 * 1024;
 const maxBatch = 24;
@@ -89,7 +90,7 @@ async function execute(backend, name, method, payload) {
     if (type === "mutation" && method !== "POST") {
       throw new ProcedureError("METHOD_NOT_SUPPORTED", "Use POST for workspace changes");
     }
-    const input = payload?.json ?? {};
+    let input = payload?.json ?? {};
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new ProcedureError("BAD_REQUEST", "Expected an object");
     }
@@ -98,6 +99,18 @@ async function execute(backend, name, method, payload) {
     }
     if (scope === "organization" && input.orgId !== organization && input.organizationId !== organization) {
       throw new ProcedureError("FORBIDDEN", "Invalid local workspace");
+    }
+    if (["evalsV2.create", "evalsV2.update", "evalsV2.test"].includes(name) && input.definition?.type === "CODE") {
+      const { sourceCode, sourceCodeLanguage } = input.definition;
+      if (sourceCodeLanguage !== "TYPESCRIPT" || typeof sourceCode !== "string" ||
+        !sourceCode.trim() || Buffer.byteLength(sourceCode) > 262_144) {
+        throw new ProcedureError("BAD_REQUEST", "Provide a TypeScript evaluator of at most 256 KiB");
+      }
+      try {
+        input = { ...input, definition: { ...input.definition, sourceJavaScript: stripTypeScriptTypes(sourceCode) } };
+      } catch {
+        throw new ProcedureError("BAD_REQUEST", "TypeScript evaluator could not be compiled");
+      }
     }
     const result = await backend.request("langfuse.request", { procedure: name, input });
     if (result.error) throw new ProcedureError(Object.hasOwn(trpcCodes, result.error.code) ? result.error.code : "INTERNAL_SERVER_ERROR", result.error.message);

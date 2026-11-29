@@ -448,7 +448,7 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
         id: id.clone(),
         name: record.name.clone(),
         source: record.source.to_owned(),
-        environment: "default".to_owned(),
+        environment: record.environment.unwrap_or("default").to_owned(),
         input: record.input.clone(),
         output: record.output.clone(),
         metadata: record.metadata.clone(),
@@ -460,7 +460,9 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
     let mut obs = Observation {
         id: span,
         trace_id: id.clone(),
-        kind: if record.name == "embeddings" {
+        kind: if let Some(kind) = record.observation_kind {
+            kind
+        } else if record.name == "embeddings" {
             "EMBEDDING"
         } else {
             "GENERATION"
@@ -475,7 +477,7 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
         }
         .to_owned(),
         status_message: record.error,
-        environment: "default".to_owned(),
+        environment: trace.environment.clone(),
         input: record.input,
         output: record.output,
         metadata: record.metadata,
@@ -502,6 +504,8 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
 #[derive(Default)]
 pub struct Completion {
     pub source: &'static str,
+    pub environment: Option<&'static str>,
+    pub observation_kind: Option<&'static str>,
     pub name: String,
     pub model: Option<String>,
     pub input: Value,

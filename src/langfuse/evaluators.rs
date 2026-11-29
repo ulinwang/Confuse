@@ -1,5 +1,5 @@
 use super::{
-    fail,
+    code_evaluator, evaluation_rules, fail,
     tracing::{includes, paginate, table_page},
 };
 use crate::{
@@ -396,8 +396,11 @@ fn references(template: &str) -> impl Iterator<Item = &str> {
 }
 
 fn normalize(input: &Value) -> Result<Value> {
+    if input["type"] == "CODE" {
+        return code_evaluator::normalize(input);
+    }
     if input["type"] != "LLM_AS_JUDGE" {
-        bail!("Choose an LLM-as-a-judge evaluator for this runtime");
+        bail!("Choose a TypeScript or LLM-as-a-judge evaluator");
     }
     let messages = input["promptMessages"]
         .as_array()
@@ -644,9 +647,24 @@ fn score_value(output: &Value, raw: &Value) -> Result<Value> {
     Ok(json!({"score":score,"reasoning":reasoning}))
 }
 
-pub(super) async fn judge(
+pub(super) async fn evaluate(
     store: &Store,
     project: &str,
+    evaluator_id: Option<&str>,
+    definition: &Value,
+    data: &Value,
+    mapping: &Value,
+) -> Result<Value> {
+    if definition["type"] == "CODE" {
+        return code_evaluator::run(store, project, evaluator_id, definition, data).await;
+    }
+    judge(store, project, evaluator_id, definition, data, mapping).await
+}
+
+async fn judge(
+    store: &Store,
+    project: &str,
+    evaluator_id: Option<&str>,
     definition: &Value,
     data: &Value,
     mapping: &Value,
@@ -700,6 +718,8 @@ pub(super) async fn judge(
         Completion {
             name: "Evaluate".into(),
             source: INTERNAL_SOURCE,
+            environment: Some("langfuse-llm-as-a-judge"),
+            metadata: json!({"evaluatorId":evaluator_id}),
             model: Some(model.clone()),
             input: json!(messages),
             output: json!(text),
@@ -734,11 +754,13 @@ async fn test(store: &Store, project: &str, input: &Value) -> Result<Value> {
     let id = required(input, "observationId")?;
     let observation = super::tracing::observation(store, project, trace, id)?
         .ok_or_else(|| fail("NOT_FOUND", "Observation not found"))?;
-    let mut data = observation.public(project);
-    data["toolCalls"] = observation.metadata["toolCalls"].clone();
-    let mut result = judge(
+    let trace = store.trace(project, trace)?.context("Trace not found")?;
+    let experiment = evaluation_rules::experiment_context(store, project, &trace.id)?;
+    let data = evaluation_rules::evaluation_sample(&observation, &trace, project, &experiment);
+    let mut result = evaluate(
         store,
         project,
+        input["evaluatorId"].as_str(),
         &definition,
         &data,
         &definition["variableMapping"],
@@ -830,16 +852,19 @@ fn activation_estimates(store: &Store, project: &str, input: &Value) -> Result<V
     let runs = store.resources(project, RUNS)?;
     let mut results = Vec::with_capacity(ids.len());
     for (index, id) in ids.iter().enumerate() {
-        get(store, project, id)?;
-        let test_cost = runs
-            .iter()
-            .filter(|run| run["evaluatorId"] == *id)
-            .find_map(|run| run["estimatedCostUsd"].as_f64())
-            .or_else(|| {
-                (index == 0)
-                    .then(|| input["knownTestRunCostUsd"].as_f64())
-                    .flatten()
-            });
+        let evaluator = get(store, project, id)?;
+        let test_cost = if evaluator["type"] == "CODE" {
+            Some(0.0)
+        } else {
+            runs.iter()
+                .filter(|run| run["evaluatorId"] == *id)
+                .find_map(|run| run["estimatedCostUsd"].as_f64())
+                .or_else(|| {
+                    (index == 0)
+                        .then(|| input["knownTestRunCostUsd"].as_f64())
+                        .flatten()
+                })
+        };
         results.push(json!({"evaluatorId":id,"matchingObservations":matching,"sampling":sampling,
             "testRunCostUsd":test_cost,"estimatedCostUsd":test_cost.map(|cost|cost * matching as f64 * sampling)}));
     }

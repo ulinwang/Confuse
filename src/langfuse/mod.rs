@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{fmt, sync::LazyLock};
 
 mod annotation;
+mod code_evaluator;
 mod comments;
 mod dashboard;
 pub(crate) mod dataset_history;
@@ -178,7 +179,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "public.checkUpdate" => Value::Null,
         "backgroundMigrations.status" => json!({ "status": "FINISHED" }),
         "evals.codeEvalCapabilities" => {
-            json!({ "enabled": false, "supportedSourceCodeLanguages": [] })
+            json!({ "enabled": true, "supportedSourceCodeLanguages": ["TYPESCRIPT"] })
         }
         "evals.globalJobConfigs" => json!(evaluation_rules::MAX_BACKFILL_ITEMS),
         "batchAction.runEvaluation.create" => evaluation_rules::queue_batch(store, project, input)?,
@@ -450,6 +451,7 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     | "lockedAt"
                     | "completedAt"
                     | "finishedAt"
+                    | "executionTraceFromTimestamp"
                     | "startedAt"
                     | "uploadedAt" => {
                         if !topics && value.is_string() && parse_time(value).is_some() {

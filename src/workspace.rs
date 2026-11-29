@@ -343,20 +343,27 @@ fn code_score(source: &str, inputs: &Value) -> Result<Value> {
     if source.len() > 64 * 1024 {
         bail!("Evaluator code is too large");
     }
+    let program = format!("JSON.stringify((({source}))({inputs}))");
+    let raw = with_evaluation_runtime(|ctx| {
+        ctx.eval::<String, _>(program.as_bytes())
+            .context("Evaluator did not finish or returned an unsupported value")
+    })?;
+    if raw.len() > 128 * 1024 {
+        bail!("Evaluator response is too large");
+    }
+    Ok(serde_json::from_str(&raw)?)
+}
+
+pub(crate) fn with_evaluation_runtime<T>(
+    run: impl for<'js> FnOnce(rquickjs::Ctx<'js>) -> Result<T>,
+) -> Result<T> {
     let runtime = rquickjs::Runtime::new()?;
     runtime.set_memory_limit(24 * 1024 * 1024);
     runtime.set_max_stack_size(256 * 1024);
     let deadline = Instant::now() + Duration::from_millis(750);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let context = rquickjs::Context::full(&runtime)?;
-    let program = format!("JSON.stringify((({source}))({inputs}))");
-    let raw = context
-        .with(|ctx| ctx.eval::<String, _>(program.as_bytes()))
-        .context("Evaluator did not finish or returned an unsupported value")?;
-    if raw.len() > 128 * 1024 {
-        bail!("Evaluator response is too large");
-    }
-    Ok(serde_json::from_str(&raw)?)
+    context.with(run)
 }
 
 fn configure_export(store: &Store, project: &str, mut data: Value) -> Result<Value> {

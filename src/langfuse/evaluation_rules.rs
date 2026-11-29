@@ -548,27 +548,67 @@ async fn evaluate_sample(store: &Store, project: &str, job: &Value, sample: &Val
         } else {
             &assignment["variableMapping"]
         };
-        let result = evaluators::judge(store, project, &evaluator["definition"], sample, mapping)
-            .await
-            .unwrap_or_else(|error| json!({"success":false,"error":error.to_string()}));
+        let result = evaluators::evaluate(
+            store,
+            project,
+            Some(evaluator_id),
+            &evaluator["definition"],
+            sample,
+            mapping,
+        )
+        .await
+        .unwrap_or_else(|error| json!({"success":false,"error":error.to_string()}));
         if result["success"] == true {
-            let score = &result["result"]["score"];
-            let values = score
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| std::slice::from_ref(score));
-            for value in values {
-                store.put_score(project,json!({"id":stable_id(&[id,evaluator_id,&target,&value.to_string()],16),
-                    "name":evaluator["name"],"traceId":trace_id,"observationId":observation_id,
-                    "dataType":evaluator["definition"]["outputDefinition"]["dataType"],"source":"EVAL",
-                    "value":value,"comment":result["result"]["reasoning"],
-                    "evaluatorId":evaluator_id,
-                    "metadata":{"evaluatorId":evaluator_id,"evaluationRuleId":id,"executionTraceId":result["executionTraceId"]}}))?;
+            for mut score in evaluation_scores(&evaluator, &result) {
+                let mut metadata = score["metadata"].as_object().cloned().unwrap_or_default();
+                metadata.insert("evaluatorId".into(), json!(evaluator_id));
+                metadata.insert("evaluationRuleId".into(), json!(id));
+                metadata.insert(
+                    "executionTraceId".into(),
+                    result["executionTraceId"].clone(),
+                );
+                let label = if evaluator["type"] == "CODE" {
+                    format!("{}:{}", score["name"], score["value"])
+                } else {
+                    score["value"].to_string()
+                };
+                score["id"] = json!(stable_id(&[id, evaluator_id, &target, &label], 16));
+                score["traceId"] = json!(trace_id);
+                score["observationId"] = json!(observation_id);
+                score["source"] = json!("EVAL");
+                score["evaluatorId"] = json!(evaluator_id);
+                score["metadata"] = json!(metadata);
+                if let Some(config) = score["configId"].as_str()
+                    && store.resource(project, "score-configs", config)?.is_none()
+                {
+                    score["configId"] = Value::Null;
+                }
+                store.put_score(project, score)?;
             }
         }
         evaluators::record_run(store, project, evaluator_id, id, &target, &result)?;
     }
     Ok(())
+}
+
+fn evaluation_scores(evaluator: &Value, result: &Value) -> Vec<Value> {
+    if let Some(scores) = result["scores"].as_array() {
+        return scores.clone();
+    }
+    let score = &result["result"]["score"];
+    let values = score
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(score));
+    values
+        .iter()
+        .map(|value| {
+            json!({"name":evaluator["name"],
+                "dataType":evaluator["definition"]["outputDefinition"]["dataType"],
+                "value":value,"comment":result["result"]["reasoning"],
+            })
+        })
+        .collect()
 }
 
 pub(super) fn queue_batch(store: &Store, project: &str, input: &Value) -> Result<Value> {
