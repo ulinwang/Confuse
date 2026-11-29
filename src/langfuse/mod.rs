@@ -26,6 +26,7 @@ pub(crate) mod gateway_connections;
 pub(crate) mod model_pricing;
 pub(crate) mod monitors;
 pub(crate) mod playground;
+mod prompt_metrics;
 mod score_analytics;
 mod scores;
 mod session_views;
@@ -123,7 +124,14 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
             {
                 dates.extend((0..rows.len()).map(|index| index.to_string()));
             }
-            json!({ "bigints":users::bigint_fields(name,&data), "data": data, "dates": dates })
+            let bigints = if name == "prompts.versionMetrics" {
+                (0..data.as_array().map_or(0, Vec::len))
+                    .map(|index| format!("{index}.observationCount"))
+                    .collect()
+            } else {
+                users::bigint_fields(name, &data)
+            };
+            json!({ "bigints":bigints, "data": data, "dates": dates })
         }
         Err(error) => {
             let code = error
@@ -486,6 +494,8 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     | "endTime"
                     | "completionStartTime"
                     | "lastUsedAt"
+                    | "firstUsed"
+                    | "lastUsed"
                     | "expiresAt"
                     | "lastUpdatedAt"
                     | "severityChangedAt"

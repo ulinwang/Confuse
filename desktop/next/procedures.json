@@ -1103,6 +1103,14 @@
     "mutation",
     "project"
   ],
+  "prompts.updateTags": [
+    "mutation",
+    "project"
+  ],
+  "prompts.versionMetrics": [
+    "query",
+    "project"
+  ],
   "public.checkUpdate": [
     "query",
     "application"

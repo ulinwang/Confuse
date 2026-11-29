@@ -1027,7 +1027,19 @@ pub(super) fn aggregate_scores(scores: Vec<Value>) -> Value {
                         .iter()
                         .filter_map(|row| row["value"].as_f64().map(|number| json!(number)))
                         .collect(),
-                    Some("CATEGORICAL" | "BOOLEAN") => rows
+                    Some("BOOLEAN") => rows
+                        .iter()
+                        .filter_map(|row| {
+                            let value = row["value"]
+                                .as_bool()
+                                .or_else(|| row["value"].as_f64().map(|value| value == 1.0));
+                            row["stringValue"]
+                                .as_str()
+                                .or_else(|| value.map(|value| if value { "True" } else { "False" }))
+                                .map(|text| json!(text))
+                        })
+                        .collect(),
+                    Some("CATEGORICAL") => rows
                         .iter()
                         .filter_map(|row| row["stringValue"].as_str().map(|text| json!(text)))
                         .collect(),

@@ -2,7 +2,13 @@ use super::{
     fail,
     tracing::{includes, paginate},
 };
-use crate::{desktop::required, model::parse_time, resources::string_list, skills, store::Store};
+use crate::{
+    desktop::required,
+    model::{iso, now_ns, parse_time},
+    resources::string_list,
+    skills,
+    store::Store,
+};
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -76,8 +82,24 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 json!({ "prompts": paginate(rows, input)?, "totalCount": total })
             }
         }
-        "prompts.allVersions" => {
+        "prompts.versionMetrics" => super::prompt_metrics::version_metrics(store, project, input)?,
+        "prompts.updateTags" => {
             let name = required(input, "name")?;
+            let tags = input["tags"]
+                .as_array()
+                .filter(|tags| tags.iter().all(Value::is_string))
+                .context("Provide prompt tags")?;
+            store.access(|db| {
+                db.execute(
+                    "UPDATE resources SET data=json_set(data,'$.tags',json(?3),'$.updatedAt',?4)
+                    WHERE project=?1 AND kind='prompts' AND name=?2",
+                    params![project, name, serde_json::to_string(tags)?, iso(now_ns())],
+                )?;
+                Ok(Value::Null)
+            })?
+        }
+        "prompts.allVersions" => {
+            let name = input["name"].as_str().context("Prompt name is required")?;
             let mut rows: Vec<_> = store
                 .resources(project, "prompts")?
                 .into_iter()
