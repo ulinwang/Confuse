@@ -165,6 +165,7 @@ fn upsert_correction(store: &Store, project: &str, input: &Value) -> Result<Valu
     let timestamp = parse_time(&input["timestamp"]).context("Invalid correction timestamp")?;
     let observation = input
         .get("observationId")
+        .filter(|id| !id.is_null())
         .map(|id| id.as_str().context("Invalid observation ID"))
         .transpose()?;
     let row = store.transaction(|tx| {

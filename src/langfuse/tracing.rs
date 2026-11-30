@@ -976,10 +976,14 @@ fn session_metrics(store: &Store, project: &str, id: &str, traces: &[Trace]) -> 
     );
     let duration = times.map(|(start, end)| crate::model::seconds(start, end));
     let mut data = observation_metrics(&all);
+    // Langfuse matches input and output cost keys by case-insensitive substring.
     for (field, kind) in [("inputCost", "input"), ("outputCost", "output")] {
         let cost = all
             .iter()
-            .filter_map(|obs| obs.cost[kind].as_f64())
+            .filter_map(|obs| obs.cost.as_object())
+            .flatten()
+            .filter(|(key, _)| key.to_ascii_lowercase().contains(kind))
+            .filter_map(|(_, value)| value.as_f64())
             .sum::<f64>();
         data[field] = json!(cost);
     }
@@ -1451,11 +1455,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trace_correction_accepts_a_null_observation_id() {
+        let store = Store::memory().unwrap();
+        store
+            .ingest(
+                "local",
+                &[Record {
+                    trace: Trace {
+                        id: "trace".to_owned(),
+                        ..Default::default()
+                    },
+                    observation: None,
+                    root: true,
+                }],
+            )
+            .unwrap();
+        let mut request = json!({
+            "procedure":"scores.upsertCorrection",
+            "input":{"projectId":"local","traceId":"trace","observationId":null,
+                "id":"trace-fix","value":"trace replacement","timestamp":"2026-09-01T12:00:00Z"},
+        });
+        let saved = crate::langfuse::request(&store, &request).await.unwrap();
+        assert_eq!(saved["data"]["id"], "trace-fix", "{saved}");
+        assert!(saved["data"]["observationId"].is_null());
+
+        let input = request["input"].as_object_mut().unwrap();
+        input.remove("observationId");
+        input.insert("id".to_owned(), json!("another-id"));
+        input.insert("value".to_owned(), json!("updated trace replacement"));
+        let updated = crate::langfuse::request(&store, &request).await.unwrap();
+        assert_eq!(updated["data"]["id"], "trace-fix");
+        assert_eq!(
+            updated["data"]["longStringValue"],
+            "updated trace replacement"
+        );
+
+        request["input"]["observationId"] = json!(42);
+        let invalid = crate::langfuse::request(&store, &request).await.unwrap();
+        assert_eq!(invalid["error"]["code"], "BAD_REQUEST");
+    }
+
+    #[tokio::test]
     async fn session_costs_follow_the_list_and_detail_contracts() {
         let store = Store::memory().unwrap();
         let start = 1_765_000_000_000_000_000;
         for (id, cost) in [
-            ("paid", json!({"input":0.125,"output":0.25,"total":0.375})),
+            (
+                "paid",
+                json!({"input_cached":0.125,"output":0.125,"provider_OUTPUT_audio":0.125,"total":0.375}),
+            ),
             ("unpriced", Value::Null),
         ] {
             store
