@@ -1,10 +1,18 @@
 # Confuse
 
-Confuse runs on Apple Silicon macOS. Electron runs the Langfuse v4.88.0 Next.js workspace and starts a Rust backend that stores Agent and Langfuse SDK telemetry in SQLite. Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi during first-run setup or through **Connect Agents** in the account menu. [Langfuse source and license](https://github.com/langfuse/langfuse/tree/v4.88.0)
+Confuse is a local observability workspace for coding agents and Langfuse SDK telemetry on Apple Silicon Macs.
+
+## Desktop architecture
+
+Confuse reuses and adapts the MIT-licensed Next.js frontend from Langfuse v4.88.0. It replaces the upstream Docker Compose deployment with a self-contained macOS app. Electron runs the standalone Next.js workspace with its bundled Node.js runtime and launches a local Rust backend that collects telemetry and stores it in SQLite. The DMG includes the services and runtime needed to open the workspace immediately after installation. [Langfuse v4.88.0 source](https://github.com/langfuse/langfuse/tree/v4.88.0) · [Langfuse Docker Compose deployment](https://langfuse.com/self-hosting/deployment/docker-compose)
+
+The build excludes Langfuse Enterprise Edition source directories. The installed app ships the original Langfuse license with the bundled workspace and includes the Confuse license with the upstream copyright attribution to ClickHouse, Inc. [Confuse license](LICENSE) · [Upstream license](https://github.com/langfuse/langfuse/blob/9eea2e60a1222936d78a28a0f0b2cafe690fc2a5/LICENSE)
 
 ## Install
 
-Mount the arm64 DMG and drag **Confuse Zero** into Applications. In the app, choose which Agents to connect and whether to import each Agent's existing sessions. Closing the window keeps collection active. Quit Confuse to stop it. On the next start, the backend reads the Agent records appended while Confuse was closed.
+Find the arm64 DMG in the release assets. Mount it and drag **Confuse Zero** into Applications. [GitHub Releases](https://github.com/ulinwang/Confuse/releases)
+
+Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi during first-run setup or through **Connect Agents** in the account menu. Choose which Agents to connect and whether to import each Agent's existing sessions. Closing the window keeps collection active. Quit Confuse to stop it. On the next start, the backend reads the Agent records appended while Confuse was closed.
 
 Settings shows the local SDK address and creates project keys. Configure model connections for Topics, Playground, evaluations, and AI Gateway. Topics uses the selected project model endpoints to summarize traces and embed and name the summaries.
 
@@ -26,7 +34,7 @@ Run the Rust and desktop tests with `cargo test --locked` and `npm test --prefix
 
 ### Next.js desktop workspace
 
-The build uses the Langfuse v4.88.0 workspace from commit `9eea2e60a1222936d78a28a0f0b2cafe690fc2a5`. The importer reads the pinned Git objects, excludes enterprise source directories and writes the original page hashes into the build manifest. Set `CONFUSE_LANGFUSE_SOURCE` to reuse a local checkout containing that commit. Node 24 builds the standalone directory with its assets and license. Electron runs it using its bundled Node runtime.
+The importer reads the pinned Langfuse Git objects from commit `9eea2e60a1222936d78a28a0f0b2cafe690fc2a5` and writes the original page hashes into the build manifest. Set `CONFUSE_LANGFUSE_SOURCE` to reuse a local checkout containing that commit. Node.js 24 builds the standalone directory with its assets and license.
 
 Set `CONFUSE_DATA_DIR` to an isolated directory for fixture testing. Run `npm run audit:next --prefix desktop` to report page entry coverage and tRPC references by route. Add `-- --json` for the complete report.
 

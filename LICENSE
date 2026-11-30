@@ -20,3 +20,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Langfuse attribution
+
+Confuse incorporates and adapts the MIT-licensed portions of the Next.js
+frontend from Langfuse v4.88.0, copyright (c) 2023-2026 ClickHouse, Inc.
+The desktop build replaces the upstream container deployment with a
+self-contained macOS app using Electron, a local Rust backend, and SQLite.
+
+The importer excludes Langfuse Enterprise Edition source directories. The
+bundled workspace includes the original upstream license. Third-party
+components retain their respective licenses.
+
+Langfuse v4.88.0 source and license
+https://github.com/langfuse/langfuse/tree/v4.88.0
+https://github.com/langfuse/langfuse/blob/9eea2e60a1222936d78a28a0f0b2cafe690fc2a5/LICENSE
