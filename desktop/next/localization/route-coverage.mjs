@@ -74,8 +74,21 @@ function technicalIgnore(text) {
   if (!/[A-Za-z\u3400-\u9fff]/.test(normalized)) return "technical-value";
   if (technicalValues.has(normalized)) return "technical-value";
   if (/^(?:https?:|confuse-ui:|\/|~\/|\.{1,2}\/|[A-Za-z]:\\)/.test(normalized)) return "technical-value";
-  if (/^(?:[a-z]+:)*[a-z0-9_.-]+\.[a-z0-9_.-]+$/i.test(normalized) && !/\s/.test(normalized)) return "technical-value";
+  if (/^(?:[a-z0-9_-]+\.)+(?:json|jsonl|csv|yaml|yml|md|toml|ts|tsx|js|mjs|cjs|py|sh|txt|xml|html|css|png|jpe?g|svg|webp|zip|gz|lock)$/i.test(normalized)) return "technical-value";
   return null;
+}
+
+export function dynamicDeclarationKeys(rule, legacy) {
+  if (!rule || typeof rule.domain !== "string" || !rule.domain) return { error: "Dynamic declaration requires a domain" };
+  if (typeof rule.expression !== "string" || !rule.expression) return { error: "Dynamic declaration requires an expression" };
+  if (rule.catalogs === "all") return { error: `Unbounded dynamic declaration: ${rule.domain}/${rule.expression}` };
+  if (rule.catalogs !== undefined && rule.catalogs !== "legacy") return { error: `Unknown dynamic catalog declaration: ${rule.domain}/${rule.expression}` };
+  if (rule.catalogs === "legacy" && rule.keys !== undefined) return { error: `Dynamic declaration cannot combine catalogs and keys: ${rule.domain}/${rule.expression}` };
+  const keys = rule.catalogs === "legacy" ? Object.keys(legacy) : rule.keys;
+  if (!Array.isArray(keys) || keys.length === 0) return { error: `Dynamic declaration requires a non-empty finite keys set: ${rule.domain}/${rule.expression}` };
+  if (keys.some((key) => typeof key !== "string" || !key)) return { error: `Dynamic declaration contains an empty key: ${rule.domain}/${rule.expression}` };
+  if (new Set(keys).size !== keys.length) return { error: `Dynamic declaration contains duplicate keys: ${rule.domain}/${rule.expression}` };
+  return { keys };
 }
 
 export function analyzeLocalizationFile(file, source) {
@@ -339,13 +352,52 @@ export function evaluateRouteCoverage(closures, { catalogs, legacy }) {
     }
   }
 
+  for (const rule of dynamicRules) {
+    if (rule.catalogs === "legacy" && Object.keys(legacy).length === 0 && rule.domain && rule.expression) continue;
+    const declaration = dynamicDeclarationKeys(rule, legacy);
+    if (declaration.error) errors.push(declaration.error);
+  }
+
   for (const file of closures.files) {
     for (const call of file.calls.filter((candidate) => candidate.dynamic)) {
       const owner = file.owners.length === 1 ? file.owners[0] : null;
       const rule = dynamicRules.find((candidate) => candidate.expression === call.dynamic &&
         (candidate.domain === owner || candidate.domain === "*" || candidate.domain === call.scopeDomain));
       const item = { file: file.file, line: call.line, owner, expression: call.dynamic };
-      if (rule) resolvedDynamicCalls.push(item);
+      if (!rule) {
+        dynamicCalls.push(item);
+        continue;
+      }
+      const declaration = dynamicDeclarationKeys(rule, legacy);
+      if (declaration.error) {
+        dynamicCalls.push(item);
+        continue;
+      }
+      const location = `${file.file}:${call.line}`;
+      const chain = rule.catalogs === "legacy" ? [legacy] : catalogFor(call, file.owners);
+      let valid = true;
+      for (const key of declaration.keys) {
+        const catalog = chain.find((candidate) => Object.hasOwn(candidate, key));
+        if (!catalog) {
+          errors.push(`${location}: dynamic key is not valid for ${call.scopeDomain ?? owner ?? "legacy"}: ${key}`);
+          valid = false;
+          continue;
+        }
+        const sourcePlaceholders = [...new Set([...key.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g)].map((match) => match[1]))].sort();
+        const translatedPlaceholders = [...new Set([...catalog[key].matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g)].map((match) => match[1]))].sort();
+        if (sourcePlaceholders.join("\0") !== translatedPlaceholders.join("\0")) {
+          errors.push(`${location}: dynamic translated placeholder mismatch for ${key}`);
+          valid = false;
+        }
+        if (sourcePlaceholders.length > 0 && call.substitutions === null) {
+          errors.push(`${location}: dynamic call-site placeholders are not statically verifiable for ${key}`);
+          valid = false;
+        } else if (call.substitutions && call.substitutions.join("\0") !== sourcePlaceholders.join("\0")) {
+          errors.push(`${location}: dynamic call-site placeholder mismatch for ${key}`);
+          valid = false;
+        }
+      }
+      if (valid) resolvedDynamicCalls.push({ ...item, keyCount: declaration.keys.length });
       else dynamicCalls.push(item);
     }
   }

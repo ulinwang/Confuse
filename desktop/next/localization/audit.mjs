@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCoverageManifest } from "./coverage-manifest.mjs";
 import { localizationDomains, routeAliases, routeRedirects, routeOwners } from "./manifest.mjs";
 import { ownersForStagedFile, requiredSharedTargets } from "./ownership.mjs";
-import { collectRouteCoverage, evaluateRouteCoverage } from "./route-coverage.mjs";
+import { collectRouteCoverage, dynamicDeclarationKeys, evaluateRouteCoverage } from "./route-coverage.mjs";
 
 const expectedOwnerCounts = {
   home: 1,
@@ -290,11 +290,17 @@ export function auditLocalization(options = {}) {
       warnings.push(`Unresolved dynamic-key set: ${dynamic.domain}/${dynamic.expression} (${dynamic.file})`);
       continue;
     }
-    const keys = rule.catalogs === "all" ? [...keyOwners.keys()] : rule.catalogs === "legacy" ? Object.keys(legacy) : rule.keys;
-    for (const key of keys ?? []) {
+    const declaration = dynamicDeclarationKeys(rule, legacy);
+    if (declaration.error) {
+      errors.push(declaration.error);
+      unresolvedDynamicKeys.push(dynamic);
+      warnings.push(`Invalid dynamic-key declaration: ${dynamic.domain}/${dynamic.expression}`);
+      continue;
+    }
+    for (const key of declaration.keys) {
       if (!keyOwners.has(key)) errors.push(`Dynamic key is absent from catalogs: ${dynamic.domain}/${key}`);
     }
-    resolvedDynamicKeys.push({ ...dynamic, keyCount: keys?.length ?? 0 });
+    resolvedDynamicKeys.push({ ...dynamic, keyCount: declaration.keys.length });
   }
 
   const stagedCatalog = path.join(root, ".workspace/web/confuse-upstream.json");
