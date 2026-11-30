@@ -10,7 +10,9 @@ The build excludes Langfuse Enterprise Edition source directories. The installed
 
 ## Install
 
-Find the arm64 DMG in the release assets. Mount it and drag **Confuse Zero** into Applications. [GitHub Releases](https://github.com/ulinwang/Confuse/releases)
+Find `Confuse-<version>-arm64.dmg` in the release assets. Mount it and drag **Confuse** into Applications. [GitHub Releases](https://github.com/ulinwang/Confuse/releases)
+
+When upgrading from a previous local desktop build, quit the previous app before opening Confuse. Confuse can reuse your existing projects and model credentials.
 
 Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi during first-run setup or through **Connect Agents** in the account menu. Choose which Agents to connect and whether to import each Agent's existing sessions. Closing the window keeps collection active. Quit Confuse to stop it. On the next start, the backend reads the Agent records appended while Confuse was closed.
 

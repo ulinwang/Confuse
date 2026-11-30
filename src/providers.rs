@@ -15,11 +15,14 @@ use axum::{
 };
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
+use security_framework::{base::Result as KeychainResult, passwords};
 use serde_json::{Map, Value, json};
 use std::{net::IpAddr, time::Duration};
 use uuid::Uuid;
 
-const SERVICE: &str = "io.github.ulinwang.confuse-zero";
+const SERVICE: &str = "io.github.ulinwang.confuse";
+const PREVIOUS_SERVICE: &str = "io.github.ulinwang.confuse-zero";
+const KEYCHAIN_ITEM_NOT_FOUND: i32 = -25300;
 const RESPONSE_CAP: usize = 1_048_576;
 pub(crate) const GATEWAY_CONNECTIONS: &str = "gateway-connections";
 pub(crate) const ORGANIZATION_CONNECTIONS: &str = "organization-llm-connections";
@@ -368,34 +371,25 @@ impl Store {
             bail!("Re-enter the credential before changing the model endpoint");
         }
         if let Some(key) = key {
+            let account = account(project, &id);
             let before = old
                 .as_ref()
                 .filter(|previous| previous.has_key)
                 .map(|_| {
-                    security_framework::passwords::get_generic_password(
-                        SERVICE,
-                        &account(project, &id),
-                    )
-                    .context("Existing model API key could not be read from Keychain")
+                    read_model_key(&account)
+                        .context("Existing model API key could not be read from Keychain")
                 })
                 .transpose()?;
-            security_framework::passwords::set_generic_password(
-                SERVICE,
-                &account(project, &id),
-                key.as_bytes(),
-            )
-            .context("Could not store model API key in Keychain")?;
+            let service = before.as_ref().map_or(SERVICE, |(service, _)| *service);
+            passwords::set_generic_password(service, &account, key.as_bytes())
+                .context("Could not store model API key in Keychain")?;
             let result = self.put_resource(project, kind, data);
             if result.is_err() {
-                if let Some(before) = before {
-                    security_framework::passwords::set_generic_password(
-                        SERVICE,
-                        &account(project, &id),
-                        &before,
-                    )
-                    .context("Could not restore the previous model API key")?;
+                if let Some((_, before)) = before {
+                    passwords::set_generic_password(service, &account, &before)
+                        .context("Could not restore the previous model API key")?;
                 } else {
-                    delete_key(project, &id)?;
+                    check_key_removed(passwords::delete_generic_password(service, &account))?;
                 }
             }
             return result;
@@ -447,11 +441,34 @@ impl Store {
 }
 
 fn delete_key(project: &str, id: &str) -> Result<()> {
-    match security_framework::passwords::delete_generic_password(SERVICE, &account(project, id)) {
+    let account = account(project, id);
+    let result =
+        with_keychain_service(|service| passwords::delete_generic_password(service, &account));
+    check_key_removed(result.map(|_| ()))
+}
+
+fn check_key_removed(result: KeychainResult<()>) -> Result<()> {
+    match result {
         Ok(()) => Ok(()),
-        Err(error) if error.code() == -25300 => Ok(()),
+        Err(error) if error.code() == KEYCHAIN_ITEM_NOT_FOUND => Ok(()),
         Err(error) => Err(error).context("Could not remove model API key from Keychain"),
     }
+}
+
+// Existing connections keep the Keychain service that owns their credentials.
+fn with_keychain_service<T>(
+    mut operation: impl FnMut(&str) -> KeychainResult<T>,
+) -> KeychainResult<(&'static str, T)> {
+    match operation(SERVICE) {
+        Err(error) if error.code() == KEYCHAIN_ITEM_NOT_FOUND => {
+            operation(PREVIOUS_SERVICE).map(|value| (PREVIOUS_SERVICE, value))
+        }
+        result => result.map(|value| (SERVICE, value)),
+    }
+}
+
+fn read_model_key(account: &str) -> KeychainResult<(&'static str, Vec<u8>)> {
+    with_keychain_service(|service| passwords::get_generic_password(service, account))
 }
 
 fn account(project: &str, id: &str) -> String {
@@ -462,10 +479,9 @@ async fn model_key(account: String) -> Result<String> {
     static CREDENTIAL_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     tokio::time::timeout(Duration::from_secs(12), async {
         let permit = CREDENTIAL_READS.acquire().await?;
-        let data = tokio::task::spawn_blocking(move || {
+        let (_, data) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            security_framework::passwords::get_generic_password(SERVICE, &account)
-                .context("Model API key could not be read from Keychain")
+            read_model_key(&account).context("Model API key could not be read from Keychain")
         })
         .await??;
         String::from_utf8(data).context("Invalid model API key")
@@ -994,4 +1010,42 @@ pub(crate) fn metrics(data: &Value) -> Value {
         }
     }
     Value::Object(result)
+}
+
+#[cfg(test)]
+mod keychain_tests {
+    use super::*;
+    use security_framework::base::Error;
+
+    #[test]
+    fn stored_keys_use_the_service_that_owns_them() -> KeychainResult<()> {
+        let current = with_keychain_service(|service| {
+            assert_eq!(service, SERVICE);
+            Ok("current key")
+        })?;
+        assert_eq!(current, (SERVICE, "current key"));
+
+        let mut attempts = Vec::new();
+        let previous = with_keychain_service(|service| {
+            attempts.push(service.to_owned());
+            if service == SERVICE {
+                return Err(Error::from_code(KEYCHAIN_ITEM_NOT_FOUND));
+            }
+            Ok("previous key")
+        })?;
+        assert_eq!(attempts, [SERVICE, PREVIOUS_SERVICE]);
+        assert_eq!(previous, (PREVIOUS_SERVICE, "previous key"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_keychain_access_error_does_not_try_the_previous_service() {
+        let access_error = -25308;
+        let error = with_keychain_service::<()>(|service| {
+            assert_eq!(service, SERVICE);
+            Err(Error::from_code(access_error))
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), access_error);
+    }
 }

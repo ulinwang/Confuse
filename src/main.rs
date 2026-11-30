@@ -3,7 +3,10 @@ use confuse::{
     api::Server,
     store::{DEFAULT_PROJECT, Store},
 };
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
@@ -53,5 +56,35 @@ fn data_dir(override_root: Option<PathBuf>) -> Result<PathBuf> {
         return Ok(root);
     }
     let home = env::var_os("HOME").context("HOME is unavailable")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Confuse-Zero"))
+    Ok(default_data_dir(
+        &PathBuf::from(home).join("Library/Application Support"),
+    ))
+}
+
+fn default_data_dir(app_data: &Path) -> PathBuf {
+    let current = app_data.join("io.github.ulinwang.confuse");
+    let previous = app_data.join("Confuse-Zero");
+    if !current.exists() && previous.exists() {
+        return previous;
+    }
+    current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_data_dir_reuses_previous_local_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let current = root.path().join("io.github.ulinwang.confuse");
+        let previous = root.path().join("Confuse-Zero");
+        std::fs::create_dir(root.path().join("Confuse"))?;
+        assert_eq!(default_data_dir(root.path()), current);
+        std::fs::create_dir(&previous)?;
+        assert_eq!(default_data_dir(root.path()), previous);
+        std::fs::create_dir(&current)?;
+        assert_eq!(default_data_dir(root.path()), current);
+        Ok(())
+    }
 }
