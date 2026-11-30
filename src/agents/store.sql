@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS agent_cursors(
     PRIMARY KEY(project,agent,root,stream),
     FOREIGN KEY(project,agent,root) REFERENCES agent_sources(project,agent,root) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS agent_source_errors(
+    project TEXT NOT NULL, agent TEXT NOT NULL, root TEXT NOT NULL, error TEXT NOT NULL,
+    PRIMARY KEY(project,agent,root),
+    FOREIGN KEY(project,agent,root) REFERENCES agent_sources(project,agent,root) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS notifications(
     id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     title TEXT NOT NULL, message TEXT NOT NULL, level TEXT NOT NULL, source TEXT,

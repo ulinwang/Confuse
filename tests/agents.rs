@@ -563,12 +563,7 @@ fn antigravity_history_opt_out_survives_transcript_rewrites_and_restart() {
         .observations(DEFAULT_PROJECT, None, None, 20, 0)
         .unwrap();
     assert_eq!(count, 2);
-    let original_id = before
-        .iter()
-        .find(|row| row.kind == "GENERATION")
-        .unwrap()
-        .id
-        .clone();
+    let original = before.iter().find(|row| row.kind == "GENERATION").unwrap();
     drop(collector);
     drop(store);
 
@@ -590,6 +585,14 @@ fn antigravity_history_opt_out_survives_transcript_rewrites_and_restart() {
             .1,
         3
     );
+    assert_eq!(
+        store
+            .trace(DEFAULT_PROJECT, &original.trace_id)
+            .unwrap()
+            .unwrap()
+            .output,
+        "original reply"
+    );
 
     file.write_all(&later.as_bytes()[split..]).unwrap();
     file.write_all(b"\n").unwrap();
@@ -601,7 +604,7 @@ fn antigravity_history_opt_out_survives_transcript_rewrites_and_restart() {
     assert_eq!(count, 4);
     let updated = observations
         .iter()
-        .find(|row| row.id == original_id)
+        .find(|row| row.id == original.id)
         .unwrap();
     assert_eq!(updated.input, "new prompt");
     assert_eq!(updated.output, "updated reply");
@@ -618,5 +621,283 @@ fn antigravity_history_opt_out_survives_transcript_rewrites_and_restart() {
             .unwrap()
             .1,
         1
+    );
+    assert_eq!(
+        store
+            .trace(DEFAULT_PROJECT, &original.trace_id)
+            .unwrap()
+            .unwrap()
+            .output,
+        "later reply"
+    );
+}
+
+#[test]
+fn antigravity_trace_uses_the_last_valid_reply_after_an_earlier_step_changes() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity");
+    let transcript = antigravity_log(&root.join("brain"), "transcript_full.jsonl");
+    let mut steps = [
+        antigravity_step(0, "USER_INPUT", TIME, "first prompt"),
+        antigravity_step(1, "PLANNER_RESPONSE", TIME, "earlier reply"),
+        antigravity_step(3, "PLANNER_RESPONSE", TIME, "final reply"),
+    ];
+    lines(&transcript, &steps);
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(
+            DEFAULT_PROJECT,
+            &[Selection {
+                agent: Agent::Antigravity,
+                root,
+                history: true,
+            }],
+        )
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (before, count) = store
+        .traces(DEFAULT_PROJECT, &TraceFilter::default(), 20, 0)
+        .unwrap();
+    assert_eq!(count, 1);
+    let trace_id = &before[0].id;
+    assert_eq!(before[0].output, "final reply");
+
+    steps[1]["output_tokens"] = json!(7);
+    fs::remove_file(&transcript).unwrap();
+    lines(&transcript, &steps);
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(
+        store
+            .trace(DEFAULT_PROJECT, trace_id)
+            .unwrap()
+            .unwrap()
+            .output,
+        "final reply"
+    );
+    let (rows, count) = store
+        .observations(DEFAULT_PROJECT, Some(trace_id), None, 20, 0)
+        .unwrap();
+    assert_eq!(count, 3);
+    let earlier = rows
+        .iter()
+        .find(|row| row.output == "earlier reply")
+        .unwrap();
+    assert_eq!(usage_total(&earlier.usage), Some(7));
+
+    // Simulate upgrading a cursor that already stored an earlier reply as the trace output.
+    let legacy = rusqlite::Connection::open(&db).unwrap();
+    legacy
+        .execute(
+            "UPDATE agent_cursors SET data=json_remove(data,'$.transcript_reconciled')",
+            [],
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "UPDATE traces SET data=json_set(data,'$.output','earlier reply')",
+            [],
+        )
+        .unwrap();
+    drop(legacy);
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(
+        store
+            .trace(DEFAULT_PROJECT, trace_id)
+            .unwrap()
+            .unwrap()
+            .output,
+        "final reply"
+    );
+
+    let mut failed = antigravity_step(5, "PLANNER_RESPONSE", TIME, "failed reply");
+    failed["status"] = json!("ERROR");
+    lines(
+        &transcript,
+        &[antigravity_step(4, "PLANNER_RESPONSE", TIME, " "), failed],
+    );
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(
+        store
+            .trace(DEFAULT_PROJECT, trace_id)
+            .unwrap()
+            .unwrap()
+            .output,
+        "final reply"
+    );
+}
+
+#[test]
+fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity-ide");
+    let transcript = antigravity_log(&root.join("brain"), "transcript.jsonl");
+    lines(
+        &transcript,
+        &[antigravity_step(10, "USER_INPUT", TIME, "old prompt")],
+    );
+    let mut selection = Selection {
+        agent: Agent::AntigravityIde,
+        root,
+        history: false,
+    };
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(DEFAULT_PROJECT, std::slice::from_ref(&selection))
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let new_time = iso(now_ns() + 1_000_000_000);
+    lines(
+        &transcript,
+        &[
+            antigravity_step(11, "GENERIC", &new_time, "tool outcome"),
+            antigravity_step(12, "PLANNER_RESPONSE", &new_time, "live reply"),
+            antigravity_step(20, "USER_INPUT", &new_time, "next prompt"),
+            antigravity_step(21, "PLANNER_RESPONSE", &new_time, "next reply"),
+        ],
+    );
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (before, count) = store
+        .traces(DEFAULT_PROJECT, &TraceFilter::default(), 20, 0)
+        .unwrap();
+    assert_eq!(count, 2);
+    let orphan = before
+        .iter()
+        .find(|trace| trace.output == "live reply")
+        .unwrap();
+    assert!(orphan.input.is_null());
+    let (live_observations, count) = store
+        .observations(DEFAULT_PROJECT, Some(&orphan.id), None, 20, 0)
+        .unwrap();
+    assert_eq!(count, 2);
+    let scored = live_observations
+        .iter()
+        .find(|row| row.kind == "GENERATION")
+        .unwrap();
+    store
+        .put_score(
+            DEFAULT_PROJECT,
+            json!({"id":"reply-score", "traceId":orphan.id,
+        "observationId":scored.id, "name":"quality", "value":1}),
+        )
+        .unwrap();
+    drop(collector);
+    drop(store);
+
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    selection.history = true;
+    collector.select(DEFAULT_PROJECT, &[selection]).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (after, count) = store
+        .traces(DEFAULT_PROJECT, &TraceFilter::default(), 20, 0)
+        .unwrap();
+    assert_eq!(count, 2);
+    let reunited = after
+        .iter()
+        .find(|trace| trace.input == "old prompt")
+        .unwrap();
+    assert_eq!(reunited.output, "live reply");
+    assert_eq!(Some(reunited.start_ns), parse_time(&json!(TIME)));
+    let (observations, count) = store
+        .observations(DEFAULT_PROJECT, None, None, 20, 0)
+        .unwrap();
+    assert_eq!(count, 5);
+    for earlier in live_observations {
+        let moved = observations
+            .iter()
+            .find(|row| row.id == earlier.id)
+            .unwrap();
+        assert_eq!(moved.trace_id, reunited.id);
+        assert_eq!(moved.output, earlier.output);
+    }
+    assert!(store.trace(DEFAULT_PROJECT, &orphan.id).unwrap().is_none());
+    let (scores, count) = store
+        .scores(DEFAULT_PROJECT, Some(&reunited.id), None, 10, 0)
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(scores[0]["id"], "reply-score");
+    assert_eq!(scores[0]["traceId"], reunited.id);
+    assert!(
+        after
+            .iter()
+            .any(|trace| trace.input == "next prompt" && trace.output == "next reply")
+    );
+}
+
+#[test]
+fn antigravity_reports_directory_permission_failure_and_recovers_on_retry() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity");
+    let brain = root.join("brain");
+    let transcript = antigravity_log(&brain, "transcript.jsonl");
+    lines(
+        &transcript,
+        &[antigravity_step(0, "USER_INPUT", TIME, "prompt")],
+    );
+    // A conversation without logs is valid and must remain distinct from denied access.
+    fs::create_dir(brain.join("conversation-without-logs")).unwrap();
+    let generated = transcript.parent().unwrap().parent().unwrap();
+    let permissions = fs::metadata(generated).unwrap().permissions();
+    fs::set_permissions(generated, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = transcript
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    let selection = Selection {
+        agent: Agent::Antigravity,
+        root,
+        history: true,
+    };
+    collector
+        .select(DEFAULT_PROJECT, std::slice::from_ref(&selection))
+        .unwrap();
+    let result = collector.update(DEFAULT_PROJECT);
+    fs::set_permissions(generated, permissions).unwrap();
+    // Privileged test runners can traverse directories with mode 000.
+    if !denied {
+        return;
+    }
+    result.unwrap();
+    let notices = store.notifications(DEFAULT_PROJECT).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["level"], "error");
+    assert_eq!(
+        notices[0]["message"],
+        "Session directory permission denied. Check access and retry."
+    );
+    drop(collector);
+    drop(store);
+
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    let sources = json!(collector.sources(DEFAULT_PROJECT).unwrap());
+    assert_eq!(sources[0]["active"], true);
+    assert_eq!(sources[0]["pending"], false);
+    assert_eq!(sources[0]["importError"], "permission-denied");
+    collector.select(DEFAULT_PROJECT, &[selection]).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let sources = json!(collector.sources(DEFAULT_PROJECT).unwrap());
+    assert!(sources[0]["importError"].is_null());
+    assert_eq!(
+        store
+            .observations(DEFAULT_PROJECT, None, None, 20, 0)
+            .unwrap()
+            .1,
+        1
+    );
+    assert!(
+        store
+            .notifications(DEFAULT_PROJECT)
+            .unwrap()
+            .iter()
+            .any(|notice| notice["level"] == "success"
+                && notice["message"] == "Connected · 1 files · 1 records imported")
     );
 }

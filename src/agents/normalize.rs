@@ -11,6 +11,8 @@ pub struct Session {
     model: Option<String>,
     inputs: BTreeMap<String, (Value, i64)>,
     entry_turns: BTreeMap<String, String>,
+    #[serde(skip)]
+    antigravity_prompts: BTreeMap<u64, String>,
     kimi_step: u64,
     kimi_output: String,
     kimi_usage: Value,
@@ -33,6 +35,15 @@ struct Event {
 }
 
 impl Session {
+    pub fn begin_antigravity_snapshot(&mut self) {
+        // A compact transcript can omit a prompt already imported in an earlier snapshot.
+        self.antigravity_prompts = self
+            .inputs
+            .keys()
+            .filter_map(|id| Some((id.parse().ok()?, id.clone())))
+            .collect();
+    }
+
     pub fn learn_header(&mut self, line: &Value) {
         match line.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
@@ -111,6 +122,9 @@ impl Session {
         if event.role == "user" {
             self.inputs
                 .insert(turn.clone(), (event.content.clone(), time));
+            if antigravity && let Ok(step) = id.parse() {
+                self.antigravity_prompts.insert(step, id.clone());
+            }
         }
         let (input, start) = self
             .inputs
@@ -213,6 +227,18 @@ impl Session {
             _ => return None,
         };
         let id = identifier(line, "step_index")?;
+        let step_index = id.parse::<u64>().ok();
+        let turn = if role == "user" {
+            Some(id.clone())
+        } else {
+            step_index
+                .and_then(|step| self.antigravity_prompts.range(..step).next_back())
+                .map(|(_, prompt)| prompt)
+                .or_else(|| self.entry_turns.get(&id))
+                // A newly visible early step must not inherit the previous scan's last turn.
+                .or_else(|| (step_index? < self.turn.parse::<u64>().ok()?).then_some(&id))
+                .cloned()
+        };
         let mut metadata = json!({"stepIndex": line["step_index"], "type": kind});
         for (field, key) in [
             ("tool_calls", "toolCalls"),
@@ -224,7 +250,7 @@ impl Session {
         }
         Some(Event {
             role,
-            turn: self.entry_turns.get(&id).cloned(),
+            turn,
             id: Some(id),
             label,
             model: string(line, "model"),

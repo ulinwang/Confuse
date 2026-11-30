@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -102,6 +102,40 @@ pub struct Source {
     pub initial_ns: i64,
     pub pending: bool,
     pub active: bool,
+    pub import_error: Option<ImportError>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImportError {
+    PermissionDenied,
+    DirectoryUnavailable,
+}
+
+impl ImportError {
+    fn from_scan(error: &anyhow::Error) -> Self {
+        error
+            .downcast_ref::<io::Error>()
+            .map_or(Self::DirectoryUnavailable, |error| {
+                Self::from_io_kind(error.kind())
+            })
+    }
+
+    fn from_io_kind(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            _ => Self::DirectoryUnavailable,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => {
+                "Session directory permission denied. Check access and retry."
+            }
+            Self::DirectoryUnavailable => "Session directory unavailable. Check access and retry.",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -117,6 +151,9 @@ struct Cursor {
     session: Session,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     transcript_steps: BTreeMap<String, String>,
+    // Cursors created before trace outputs were reconciled need one full scan.
+    #[serde(default)]
+    transcript_reconciled: bool,
 }
 
 impl Cursor {
@@ -141,6 +178,16 @@ struct Counts {
     files: usize,
     records: usize,
     skipped: usize,
+    import_error: Option<ImportError>,
+}
+
+impl Counts {
+    fn skip_directory(&mut self, error: ImportError) {
+        self.skipped += 1;
+        if self.import_error != Some(ImportError::PermissionDenied) {
+            self.import_error = Some(error);
+        }
+    }
 }
 
 struct Candidate {
@@ -178,13 +225,32 @@ impl Collector {
     }
 
     pub fn sources(&self, project: &str) -> Result<Vec<Source>> {
-        self.store.access(|conn|{
-            let mut stmt=conn.prepare("SELECT selection,initial_ns,pending,active FROM agent_sources WHERE project=?1 ORDER BY agent,root")?;
-            let data=stmt.query_map([project],|row|Ok((row.get::<_,String>(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+        self.store.access(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT selection,initial_ns,pending,active,error
+                FROM agent_sources LEFT JOIN agent_source_errors USING(project,agent,root)
+                WHERE project=?1 ORDER BY agent,root",
+            )?;
+            let data = stmt.query_map([project], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
             data.map(|row| {
-                let (selection,initial_ns,pending,active)=row?;
-                Ok(Source{selection:decode(&selection)?,initial_ns,pending,active})
-            }).collect()
+                let (selection, initial_ns, pending, active, error) = row?;
+                Ok(Source {
+                    selection: decode(&selection)?,
+                    initial_ns,
+                    pending,
+                    active,
+                    import_error: error.as_deref().map(decode).transpose()?,
+                })
+            })
+            .collect()
         })
     }
 
@@ -200,10 +266,15 @@ impl Collector {
 
     pub fn update(&self, project: &str) -> Result<()> {
         for source in self.sources(project)?.into_iter().filter(|s| s.active) {
-            let result = self.collect_source(project, &source);
-            if source.pending {
-                self.finish_initial(project, &source, result)?;
-            } else if result.is_err() || result.as_ref().is_ok_and(|counts| counts.skipped > 0) {
+            let counts = self
+                .collect_source(project, &source)
+                .unwrap_or_else(|error| Counts {
+                    import_error: Some(ImportError::from_scan(&error)),
+                    ..Default::default()
+                });
+            if source.pending || source.import_error != counts.import_error {
+                self.finish_scan(project, &source, &counts)?;
+            } else if counts.import_error.is_none() && counts.skipped > 0 {
                 self.store.notify(
                     project,
                     source.selection.agent.label(),
@@ -220,50 +291,79 @@ impl Collector {
     fn collect_source(&self, project: &str, source: &Source) -> Result<Counts> {
         let root = &source.selection.root;
         fs::read_dir(root).context("Session directory is unavailable")?;
-        let candidates = find_sessions(source.selection.agent, root)?;
-        let mut counts = Counts {
-            files: candidates.len(),
-            ..Default::default()
-        };
+        let mut counts = Counts::default();
+        let candidates = find_sessions(source.selection.agent, root, &mut counts)?;
+        counts.files = candidates.len();
         for candidate in candidates {
-            if self
-                .collect_file(project, source, &candidate, &mut counts)
-                .is_err()
-            {
-                counts.skipped += 1;
+            if let Err(error) = self.collect_file(project, source, &candidate, &mut counts) {
+                if source.selection.agent.is_antigravity()
+                    && ImportError::from_scan(&error) == ImportError::PermissionDenied
+                {
+                    counts.skip_directory(ImportError::PermissionDenied);
+                } else {
+                    counts.skipped += 1;
+                }
             }
         }
         Ok(counts)
     }
 
-    fn finish_initial(&self, project: &str, source: &Source, result: Result<Counts>) -> Result<()> {
+    fn finish_scan(&self, project: &str, source: &Source, counts: &Counts) -> Result<()> {
         let agent = source.selection.agent;
-        let (message, level) = match result {
-            Ok(counts) if counts.skipped == 0 => (
+        let root = source.selection.root.to_string_lossy();
+        let (message, level) = match counts.import_error {
+            Some(error) => (error.message().to_owned(), "error"),
+            None if counts.skipped == 0 => (
                 format!(
                     "Connected · {} files · {} records imported",
                     counts.files, counts.records
                 ),
                 "success",
             ),
-            Ok(counts) => (
+            None => (
                 format!(
                     "Connected · {} records imported · {} skipped",
                     counts.records, counts.skipped
                 ),
                 "warning",
             ),
-            Err(_) => (
-                "Session directory unavailable. Check access and retry.".to_owned(),
-                "error",
-            ),
         };
-        self.store.transaction(|tx|{
-            let changed=tx.execute("UPDATE agent_sources SET pending=0 WHERE project=?1 AND agent=?2 AND root=?3 AND active=1 AND pending=1",
-                params![project,agent.id(),source.selection.root.to_string_lossy()])?;
-            if changed>0 {
-                Store::write_notification(tx,project,agent.label(),&message,level,Some(agent.id()),true)?;
+        self.store.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE agent_sources SET pending=0 WHERE project=?1 AND agent=?2 AND root=?3
+                 AND active=1 AND pending=?4 AND json_extract(selection,'$.history')=?5",
+                params![
+                    project,
+                    agent.id(),
+                    root,
+                    source.pending,
+                    source.selection.history
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(());
             }
+            if let Some(error) = counts.import_error {
+                tx.execute(
+                    "INSERT INTO agent_source_errors(project,agent,root,error) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(project,agent,root) DO UPDATE SET error=excluded.error",
+                    params![project, agent.id(), root, serde_json::to_string(&error)?],
+                )?;
+            } else if source.import_error.is_some() {
+                tx.execute(
+                    "DELETE FROM agent_source_errors WHERE project=?1 AND agent=?2 AND root=?3",
+                    params![project, agent.id(), root],
+                )?;
+            }
+            Store::write_notification(
+                tx,
+                project,
+                agent.label(),
+                &message,
+                level,
+                Some(agent.id()),
+                true,
+            )?;
             Ok(())
         })
     }
@@ -305,7 +405,7 @@ impl Collector {
             && cursor.caught_up
             && cursor.snapshot_len == len
             && cursor.snapshot_modified == modified
-            && !(snapshot && source.pending)
+            && (!snapshot || (cursor.transcript_reconciled && !source.pending))
         {
             return Ok(());
         }
@@ -342,7 +442,11 @@ impl Collector {
         cursor.snapshot_len = len;
         cursor.snapshot_modified = modified;
         cursor.caught_up = false;
+        if snapshot {
+            cursor.session.begin_antigravity_snapshot();
+        }
         let mut records = Vec::new();
+        let mut transcript_outputs = BTreeMap::new();
         let mut line = Vec::new();
         let mut processed = 0;
         loop {
@@ -405,13 +509,27 @@ impl Collector {
                         };
                     if capture_baseline || old_event {
                         cursor.session.learn_header(&event);
-                    } else if let Some(record) =
+                    } else if let Some(mut record) =
                         cursor
                             .session
                             .normalize(agent, &event, observed_lines, &file.key, now_ns())
-                        && (!snapshot || cursor.is_changed_transcript_step(&line, &record)?)
                     {
-                        records.push(record);
+                        if snapshot {
+                            // Unchanged steps still determine the final reply for their turn.
+                            let output = std::mem::take(&mut record.trace.output);
+                            if !output.is_null()
+                                && !output.as_str().is_some_and(|text| text.trim().is_empty())
+                                && record
+                                    .observation
+                                    .as_ref()
+                                    .is_some_and(|row| row.level != "ERROR")
+                            {
+                                transcript_outputs.insert(record.trace.id.clone(), output);
+                            }
+                        }
+                        if !snapshot || cursor.is_changed_transcript_step(&line, &record)? {
+                            records.push(record);
+                        }
                     }
                 }
                 Err(_) => counts.skipped += 1,
@@ -423,7 +541,7 @@ impl Collector {
             {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
-                self.commit(project, source, file, &cursor, &records)?;
+                self.commit(project, source, file, &cursor, &records, None)?;
                 counts.records += records.len();
                 records.clear();
                 processed = 0;
@@ -436,7 +554,15 @@ impl Collector {
             counts.skipped += 1;
         }
         counts.records += records.len();
-        self.commit(project, source, file, &cursor, &records)?;
+        cursor.transcript_reconciled = snapshot && cursor.caught_up;
+        self.commit(
+            project,
+            source,
+            file,
+            &cursor,
+            &records,
+            cursor.transcript_reconciled.then_some(&transcript_outputs),
+        )?;
         Ok(())
     }
 
@@ -447,14 +573,16 @@ impl Collector {
         file: &Candidate,
         cursor: &Cursor,
         records: &[Record],
+        transcript_outputs: Option<&BTreeMap<String, Value>>,
     ) -> Result<()> {
         let agent = source.selection.agent.id();
         let root = source.selection.root.to_string_lossy();
         self.store.transaction(|tx| {
             let active = tx
                 .query_row(
-                    "SELECT active FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3",
-                    params![project, agent, root],
+                    "SELECT active FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3
+                     AND json_extract(selection,'$.history')=?4",
+                    params![project, agent, root, source.selection.history],
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?
@@ -463,6 +591,18 @@ impl Collector {
                 return Ok(());
             }
             Store::write_records(tx, project, records)?;
+            if source.selection.agent.is_antigravity() && !records.is_empty() {
+                move_antigravity_observations(tx, project, records)?;
+            }
+            if let Some(outputs) = transcript_outputs {
+                let mut update = tx.prepare_cached(
+                    "UPDATE traces SET data=json_set(data,'$.output',json(?3))
+                     WHERE project=?1 AND id=?2 AND data->'$.output' IS NOT ?3",
+                )?;
+                for (trace, output) in outputs {
+                    update.execute(params![project, trace, serde_json::to_string(output)?])?;
+                }
+            }
             tx.execute(
                 "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(project,agent,root,stream) DO UPDATE SET data=excluded.data",
@@ -479,9 +619,61 @@ impl Collector {
     }
 }
 
-fn find_sessions(agent: Agent, root: &Path) -> Result<Vec<Candidate>> {
+fn move_antigravity_observations(
+    tx: &rusqlite::Transaction,
+    project: &str,
+    records: &[Record],
+) -> Result<()> {
+    let mut previous_traces = BTreeSet::new();
+    let mut remove_previous = tx.prepare_cached(
+        "DELETE FROM observations WHERE project=?1 AND id=?2 AND trace<>?3
+         AND EXISTS(SELECT 1 FROM traces WHERE project=?1 AND id=observations.trace AND session=?4 AND source=?5)
+         RETURNING trace",
+    )?;
+    for record in records {
+        let Some(observation) = &record.observation else {
+            continue;
+        };
+        let previous = remove_previous.query_map(
+            params![
+                project,
+                observation.id,
+                record.trace.id,
+                record.trace.session_id,
+                record.trace.source
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        for trace in previous {
+            let trace = trace?;
+            tx.execute(
+                "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4)
+                 WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
+                params![project, trace, observation.id, record.trace.id],
+            )?;
+            previous_traces.insert(trace);
+        }
+    }
+    for trace in previous_traces {
+        // Retain trace-level links when only individual observations can be reassigned.
+        tx.execute(
+            "DELETE FROM traces WHERE project=?1 AND id=?2
+             AND NOT EXISTS(SELECT 1 FROM observations WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS(SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS(SELECT 1 FROM media WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS(SELECT 1 FROM media_trace_links WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND (
+                 json_extract(data,'$.traceId')=?2 OR json_extract(data,'$.sourceTraceId')=?2
+                 OR (json_extract(data,'$.objectType')='TRACE' AND json_extract(data,'$.objectId')=?2)))",
+            params![project, trace],
+        )?;
+    }
+    Ok(())
+}
+
+fn find_sessions(agent: Agent, root: &Path, counts: &mut Counts) -> Result<Vec<Candidate>> {
     if agent.is_antigravity() {
-        return find_antigravity_sessions(root);
+        return find_antigravity_sessions(root, counts);
     }
     let configured = agent.directories();
     let mut files = Vec::new();
@@ -563,9 +755,9 @@ fn find_sessions(agent: Agent, root: &Path) -> Result<Vec<Candidate>> {
     Ok(candidates.into_values().collect())
 }
 
-fn find_antigravity_sessions(root: &Path) -> Result<Vec<Candidate>> {
+fn find_antigravity_sessions(root: &Path, counts: &mut Counts) -> Result<Vec<Candidate>> {
     let brain = root.join("brain");
-    let root = if brain.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+    let root = if metadata_if_present(&brain)?.is_some_and(|meta| meta.is_dir()) {
         &brain
     } else {
         root
@@ -579,31 +771,43 @@ fn find_antigravity_sessions(root: &Path) -> Result<Vec<Candidate>> {
         let Some(key) = entry.file_name().into_string().ok() else {
             continue;
         };
-        let generated = entry.path().join(".system_generated");
-        let logs = generated.join("logs");
-        if ![&generated, &logs]
-            .into_iter()
-            .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
-        {
-            continue;
-        }
-        if let Some(path) = ["transcript_full.jsonl", "transcript.jsonl"]
-            .into_iter()
-            .map(|name| logs.join(name))
-            .find(|path| {
-                path.symlink_metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-            })
-        {
-            candidates.push(Candidate {
+        match antigravity_transcript(&entry.path()) {
+            Ok(Some(path)) => candidates.push(Candidate {
                 key,
                 path,
                 version: 0,
                 compressed: false,
-            });
+            }),
+            Ok(None) => {}
+            Err(error) => counts.skip_directory(ImportError::from_io_kind(error.kind())),
         }
     }
     Ok(candidates)
+}
+
+fn antigravity_transcript(conversation: &Path) -> io::Result<Option<PathBuf>> {
+    let generated = conversation.join(".system_generated");
+    let logs = generated.join("logs");
+    for directory in [&generated, &logs] {
+        if !metadata_if_present(directory)?.is_some_and(|meta| meta.is_dir()) {
+            return Ok(None);
+        }
+    }
+    for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+        let path = logs.join(name);
+        if metadata_if_present(&path)?.is_some_and(|meta| meta.is_file() && meta.len() > 0) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn metadata_if_present(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn visit(root: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<()> {

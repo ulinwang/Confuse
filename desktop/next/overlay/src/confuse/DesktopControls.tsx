@@ -22,7 +22,11 @@ type Selection = { agent: Agent; root: string; history: boolean };
 type Installation = {
   agent: Agent; executable: string | null; root: string; rootReadable: boolean;
 };
-type Source = { selection: Selection; pending: boolean; active: boolean };
+const importErrors = {
+  "permission-denied": "Permission denied",
+  "directory-unavailable": "Session directory unavailable",
+} as const;
+type Source = { selection: Selection; pending: boolean; active: boolean; importError: keyof typeof importErrors | null };
 type Notice = {
   id: string | number; title: string; message: string; source: string | null;
   level: string; createdAt: string; read: boolean;
@@ -263,7 +267,8 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
             const source = sources.find(item => item.selection.agent === agent && item.active);
             const choice = selected[agent];
             const canSelect = Boolean(choice || installation?.rootReadable);
-            const status = source?.pending ? "Importing…" : source ? "Connected" : installation?.rootReadable ? "Detected" :
+            const importError = source?.pending ? null : source?.importError;
+            const status = importError ? importErrors[importError] : source?.pending ? "Importing…" : source ? "Connected" : installation?.rootReadable ? "Detected" :
               installation?.executable ? "Choose session folder" : "Undetected";
             return (
               <div key={agent} className="flex flex-wrap items-start justify-between gap-3">
@@ -274,7 +279,7 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
                       else setSelected(previous => { const next = { ...previous }; delete next[agent]; return next; });
                     }} />
                     <span className="font-medium">{name}</span>
-                    <span className="text-xs text-muted-foreground">{t(status)}</span>
+                    <span className={importError ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{t(status)}</span>
                   </label>
                   {(choice?.root || source?.selection.root) && (
                     <span className="truncate text-xs text-muted-foreground" title={choice?.root ?? source?.selection.root}>
