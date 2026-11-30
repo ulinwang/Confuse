@@ -95,6 +95,13 @@ impl From<anyhow::Error> for Failure {
 }
 
 impl Failure {
+    pub(crate) fn rate_limited(message: impl Into<String>) -> Self {
+        Self(StatusCode::TOO_MANY_REQUESTS, message.into())
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, message.into())
+    }
     pub(crate) fn bad(message: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, message.into())
     }
@@ -129,6 +136,11 @@ async fn handle(State(store): State<Store>, request: Request) -> ApiResult<Respo
     if let Some(grant) = path.strip_prefix("/media-object/") {
         return crate::workspace_api::media_transfer(&store, &method, grant, &parts.headers, body)
             .await;
+    }
+    if method == Method::GET
+        && let Some(grant) = path.strip_prefix("/batch-export/")
+    {
+        return crate::langfuse::batch_exports::download(&store, grant).await;
     }
     let path = path
         .strip_prefix("/api/public/")

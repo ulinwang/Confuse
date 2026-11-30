@@ -435,6 +435,11 @@ fn media_create(
         .ok_or_else(|| Failure::bad("sha256Hash is required"))?;
     let origin = address(store, headers)?;
     let trace = data["traceId"].as_str();
+    let observation = data["observationId"].as_str().unwrap_or_default();
+    let field = data["field"]
+        .as_str()
+        .filter(|value| matches!(*value, "input" | "output" | "metadata"))
+        .unwrap_or("input");
     if trace.is_none() && data["datasetItemId"].as_str().is_none() {
         return Err(Failure::bad("Provide a trace or dataset item"));
     }
@@ -454,6 +459,10 @@ fn media_create(
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL)
             ON CONFLICT(project,id) DO UPDATE SET grant=excluded.grant,expires_ns=excluded.expires_ns",
             params![project,id,trace,mime,size,digest,grant,expires])?;
+        if let Some(trace) = trace {
+            tx.execute("INSERT OR IGNORE INTO media_trace_links(project,media_id,trace,observation,field)
+                       VALUES(?1,?2,?3,?4,?5)",params![project,id,trace,observation,field])?;
+        }
         let uploaded:bool=tx.query_row("SELECT bytes IS NOT NULL FROM media WHERE project=?1 AND id=?2",params![project,id],|r|r.get(0))?;
         Ok(json!({"mediaId":id,"uploadUrl":(!uploaded).then(||format!("{origin}/media-object/{grant}"))}))
     }).map_err(Into::into)
@@ -508,39 +517,42 @@ pub(crate) async fn media_transfer(
     headers: &HeaderMap,
     body: Body,
 ) -> Result<Response, Failure> {
+    if method == Method::GET {
+        let download = store
+            .access(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT mime,bytes FROM media WHERE bytes IS NOT NULL AND (
+                    (grant=?1 AND expires_ns>?2) OR EXISTS (
+                      SELECT 1 FROM media_read_grants g WHERE g.grant=?1 AND g.expires_ns>?2
+                        AND g.project=media.project AND g.media_id=media.id))",
+                        params![grant, now_ns()],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()?)
+            })?
+            .ok_or_else(Failure::missing)?;
+        let mime = header::HeaderValue::from_str(&download.0).map_err(|_| Failure::missing())?;
+        return Ok(([(header::CONTENT_TYPE, mime)], download.1).into_response());
+    }
     let row = store
         .access(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT mime,size,digest,bytes FROM media WHERE grant=?1 AND expires_ns>?2",
+                    "SELECT size,digest FROM media WHERE grant=?1 AND expires_ns>?2",
                     params![grant, now_ns()],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<Vec<u8>>>(3)?,
-                        ))
-                    },
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?)
         })?
         .ok_or_else(Failure::missing)?;
-    if method == Method::GET {
-        let mime = header::HeaderValue::from_str(&row.0).map_err(|_| Failure::missing())?;
-        return Ok((
-            [(header::CONTENT_TYPE, mime)],
-            row.3.ok_or_else(Failure::missing)?,
-        )
-            .into_response());
-    }
-    if method != Method::PUT || row.3.is_some() {
+    if method != Method::PUT {
         return Err(Failure::missing());
     }
     let data = read_body(body, headers).await?;
     let digest = Sha256::digest(&data);
-    if data.len() as i64 != row.1
-        || (hex::encode(digest) != row.2 && STANDARD.encode(digest) != row.2)
+    if data.len() as i64 != row.0
+        || (hex::encode(digest) != row.1 && STANDARD.encode(digest) != row.1)
     {
         return Err(Failure::bad("Media checksum or size mismatch"));
     }

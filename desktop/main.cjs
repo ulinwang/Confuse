@@ -1,16 +1,16 @@
 // The BrowserWindow lifecycle, isolated preload and trusted-sender check follow
 // the MIT-licensed Confuse desktop shell (see LICENSE).
-const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, net, protocol, shell } = require("electron");
-const { existsSync, mkdirSync } = require("node:fs");
+const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, protocol, shell, utilityProcess } = require("electron");
+const { mkdirSync } = require("node:fs");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
 const { Backend } = require("./backend.cjs");
+const { WorkspaceRenderer } = require("./next/window.cjs");
+const { appUrl, exportGrant, mediaGrant } = require("./next/paths.cjs");
+const { workspaceApi } = require("./next/rpc.cjs");
 const { verifyBundle, removeInstallation } = require("./uninstall.cjs");
 const channels = require("./channels.cjs");
 
 const ui = "confuse-ui://workspace";
-const renderer = path.join(__dirname, "build");
-const assets = new Set(["index.html", "app.js", "app.css", "desktop.css", "langfuse.css"]);
 const data = path.resolve(process.env.CONFUSE_DATA_DIR || path.join(app.getPath("appData"), "Confuse-Zero"));
 const userData = path.join(data, "Desktop");
 mkdirSync(userData, { recursive: true, mode: 0o700 });
@@ -20,6 +20,8 @@ protocol.registerSchemesAsPrivileged([{ scheme: "confuse-ui", privileges: { stan
 
 let mainWindow;
 let backend;
+let workspaceRenderer;
+let lastProjectId = "local";
 let quitting = false;
 let didQuit = false;
 
@@ -27,7 +29,12 @@ function isTrustedSender(event) {
   return mainWindow && !mainWindow.isDestroyed() &&
     BrowserWindow.fromWebContents(event.sender) === mainWindow &&
     event.senderFrame === event.sender.mainFrame &&
-    event.senderFrame.url === ui + "/index.html";
+    trustedPage(event.senderFrame.url);
+}
+
+function trustedPage(href) {
+  const route = appUrl(href);
+  return route !== null && workspaceRenderer?.paths.page(route.pathname);
 }
 
 function createWindow() {
@@ -38,7 +45,6 @@ function createWindow() {
     minWidth: 960,
     minHeight: 640,
     show: false,
-    titleBarStyle: "hiddenInset",
     backgroundColor: "#f8f8f7",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -56,12 +62,36 @@ function createWindow() {
     mainWindow.hide();
   });
   mainWindow.on("closed", () => { mainWindow = undefined; });
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  mainWindow.webContents.on("will-navigate", event => event.preventDefault());
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const asset = appUrl(url);
+    if (asset && !asset.search && !asset.hash && mediaGrant(asset.pathname)) {
+      openMediaWindow(asset.href);
+    } else if (trustedPage(url)) {
+      void mainWindow.loadURL(url).catch(() => {});
+    }
+    return { action: "deny" };
+  });
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (!trustedPage(url)) event.preventDefault();
+  });
   mainWindow.webContents.on("will-attach-webview", event => event.preventDefault());
   mainWindow.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   mainWindow.webContents.session.setPermissionCheckHandler(() => false);
-  void mainWindow.loadURL(ui + "/index.html");
+  void mainWindow.loadURL(ui + "/project/" + encodeURIComponent(lastProjectId));
+}
+
+function openMediaWindow(url) {
+  const preview = new BrowserWindow({
+    parent: mainWindow, width: 780, height: 600, title: "Attachment", show: false,
+    webPreferences: { contextIsolation: true, sandbox: true, javascript: false, plugins: true },
+  });
+  preview.webContents.on("will-navigate", event => event.preventDefault());
+  preview.webContents.on("will-redirect", event => event.preventDefault());
+  preview.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  preview.once("ready-to-show", () => preview.show());
+  void preview.loadURL(url).catch(() => {
+    if (!preview.isDestroyed()) preview.destroy();
+  });
 }
 
 function showMainWindow() {
@@ -79,7 +109,7 @@ async function uninstall() {
   const bundle = path.resolve(process.execPath, "../../..");
   verifyBundle(bundle);
   await backend.request("desktop.cleanup", {});
-  await backend.stop();
+  await stopServices();
   didQuit = true;
   mainWindow.close();
   try {
@@ -98,6 +128,7 @@ async function invoke(event, message) {
   const { channel, payload } = message ?? {};
   if (backend && channels.backend.has(channel)) return backend.request(channel, payload);
   if (!channels.shell.has(channel)) throw new Error("Unsupported desktop action");
+  if (channel === "desktop.get-preferred-languages") return app.getPreferredSystemLanguages();
   if (channel === "desktop.hide") {
     mainWindow.close();
     return true;
@@ -113,6 +144,12 @@ async function invoke(event, message) {
   if (channel === "desktop.copy") {
     if (typeof payload?.text !== "string" || payload.text.length > 1_000_000) throw new Error("Invalid clipboard text");
     clipboard.writeText(payload.text);
+    return true;
+  }
+  if (channel === "desktop.download-export") {
+    const url = appUrl(payload?.url);
+    if (!url || url.search || url.hash || !exportGrant(url.pathname)) throw new Error("Invalid export URL");
+    mainWindow.webContents.downloadURL(url.href);
     return true;
   }
   if (payload?.confirmed !== true) throw new Error("Confirm removal before uninstalling Confuse");
@@ -138,16 +175,30 @@ function installMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate([mac, { role: "editMenu" }, { role: "windowMenu" }]));
 }
 
-function setup() {
-  protocol.handle("confuse-ui", request => {
-    const url = new URL(request.url);
-    const requested = url.pathname.slice(1);
-    if (url.hostname !== "workspace" || !assets.has(requested) || !existsSync(path.join(renderer, requested))) return new Response("Not found", { status: 404 });
-    return net.fetch(pathToFileURL(path.join(renderer, requested)).href);
-  });
+function stopServices() {
+  return Promise.allSettled([workspaceRenderer?.stop(), backend?.stop()]);
+}
+
+async function setup() {
   const executable = app.isPackaged ? path.join(process.resourcesPath, "confuse-backend")
     : path.join(__dirname, "..", "target", "debug", "confuse");
   backend = new Backend(executable, data);
+  const workspaceRoot = app.isPackaged ? path.join(process.resourcesPath, "standalone")
+    : path.join(__dirname, "next", ".workspace", "web", ".next", "standalone");
+  workspaceRenderer = new WorkspaceRenderer({
+    utilityProcess,
+    root: workspaceRoot,
+    web: path.join(workspaceRoot, ".workspace", "web"),
+  });
+  await Promise.all([backend.ready, workspaceRenderer.ready]);
+  const state = await backend.request("langfuse.session", {});
+  if (state.lastProjectId) lastProjectId = state.lastProjectId;
+  const api = workspaceApi(backend, workspaceRenderer.catalog.access, workspaceRenderer.projectTranscript);
+  protocol.handle("confuse-ui", request => {
+    const route = appUrl(request.url);
+    if (route?.pathname.startsWith("/api/")) return api(request, route);
+    return workspaceRenderer.respond(request);
+  });
   ipcMain.handle("confuse:invoke", invoke);
   installMenu();
   showMainWindow();
@@ -156,16 +207,21 @@ function setup() {
 if (!app.requestSingleInstanceLock()) {
   app.exit(0);
 } else {
-  app.whenReady().then(setup).catch(error => dialog.showErrorBox("Confuse", error.message));
-  app.on("second-instance", () => { if (app.isReady()) showMainWindow(); });
-  app.on("activate", () => { if (app.isReady()) showMainWindow(); });
+  const startup = app.whenReady().then(setup);
+  startup.catch(error => {
+    dialog.showErrorBox("Confuse", error.message);
+    app.quit();
+  });
+  const activate = () => { startup.then(showMainWindow, () => {}); };
+  app.on("second-instance", activate);
+  app.on("activate", activate);
   app.on("window-all-closed", () => {});
   app.on("before-quit", event => {
     if (didQuit || !backend) return;
     event.preventDefault();
     if (quitting) return;
     quitting = true;
-    backend.stop().finally(() => {
+    stopServices().finally(() => {
       didQuit = true;
       app.quit();
     });

@@ -158,12 +158,18 @@ async fn playground(store: &Store, project: &str, payload: &Value) -> Result<Val
     Ok(json!({"output":output,"traceId":trace,"usage":usage}))
 }
 
-fn queue_experiment(store: &Store, project: &str, mut data: Value) -> Result<Value> {
+pub(crate) fn queue_experiment(store: &Store, project: &str, mut data: Value) -> Result<Value> {
     let _ = required(&data, "name")?;
-    let _ = store
+    let dataset = store
         .resource(project, "datasets", required(&data, "datasetId")?)?
         .context("Choose a dataset")?;
+    let dataset = required(&dataset, "id")?;
     let _ = store.provider(project, required(&data, "provider")?)?;
+    let latest = crate::langfuse::dataset_history::latest(store, project, dataset)?;
+    let requested = crate::langfuse::dataset_history::requested(&data, "datasetVersion")?;
+    let version = latest.map(|latest| requested.map_or(latest, |at| at.min(latest)));
+    data["datasetId"] = json!(dataset);
+    data["datasetVersion"] = json!(version.map(crate::langfuse::dataset_history::timestamp));
     data["status"] = json!("Queued");
     store.put_resource(project, "experiments", data)
 }
@@ -172,13 +178,25 @@ async fn experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
     let id = required(job, "id")?;
     let dataset = required(job, "datasetId")?;
     let provider = store.provider(project, required(job, "provider")?)?;
+    let prompt = job["promptId"]
+        .as_str()
+        .map(|id| {
+            store
+                .resource(project, "prompts", id)?
+                .context("Experiment prompt version is unavailable")
+        })
+        .transpose()?;
+    let model = job["model"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&provider.model);
     store.put_resource(project, "experiments", json!({"id":id,"status":"Running"}))?;
     let mut complete = 0;
     let mut failures = 0;
-    for item in store
-        .resources(project, "dataset-items")?
+    let version = crate::langfuse::dataset_history::requested(job, "datasetVersion")?;
+    for item in crate::langfuse::dataset_history::items_at(store, project, dataset, version)?
         .into_iter()
-        .filter(|item| item["datasetId"] == dataset && item["status"] != "ARCHIVED")
+        .filter(|item| item["status"] != "ARCHIVED")
     {
         let item_id = required(&item, "id")?;
         let run_id = stable_id(&[id, item_id], 16);
@@ -189,12 +207,28 @@ async fn experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
             complete += 1;
             continue;
         }
-        let input = item["input"]
+        let mut input = prompt
+            .as_ref()
+            .map(|prompt| &prompt["prompt"])
+            .unwrap_or(&item["input"]);
+        if input.is_null() {
+            input = &item["input"];
+        }
+        let mut input = input
             .as_str()
             .map(str::to_owned)
-            .unwrap_or_else(|| item["input"].to_string());
+            .unwrap_or_else(|| input.to_string());
+        if prompt.is_some() {
+            for (name, value) in item["input"].as_object().into_iter().flatten() {
+                let value = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                input = input.replace(&format!("{{{{{name}}}}}"), &value);
+            }
+        }
         let start = now_ns();
-        match provider.complete(project, None, &input).await {
+        match provider.complete(project, Some(model), &input).await {
             Ok((output, usage)) => {
                 let trace = record_completion(
                     store,
@@ -202,11 +236,17 @@ async fn experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
                     Completion {
                         source: "Experiment",
                         name: job["name"].as_str().unwrap_or("Experiment").to_owned(),
-                        model: Some(provider.model.clone()),
+                        model: Some(model.to_owned()),
                         input: item["input"].clone(),
                         output: json!(output),
                         usage,
                         start,
+                        prompt_name: prompt
+                            .as_ref()
+                            .and_then(|prompt| prompt["name"].as_str().map(str::to_owned)),
+                        prompt_version: prompt
+                            .as_ref()
+                            .and_then(|prompt| prompt["version"].as_i64()),
                         ..Default::default()
                     },
                 )?;
@@ -221,7 +261,8 @@ async fn experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
                     project,
                     "experiment-items",
                     json!({"id":run_id,"experimentId":id,"datasetItemId":item_id,
-                    "traceId":trace,"output":output,"score":evaluation,"status":"Complete"}),
+                    "traceId":trace,"output":output,"input":item["input"],"expectedOutput":item["expectedOutput"],"datasetItemMetadata":item["metadata"],"datasetItemVersion":item["validFrom"],
+                    "score":evaluation,"status":"Complete"}),
                 )?;
                 complete += 1;
             }
@@ -302,20 +343,27 @@ fn code_score(source: &str, inputs: &Value) -> Result<Value> {
     if source.len() > 64 * 1024 {
         bail!("Evaluator code is too large");
     }
+    let program = format!("JSON.stringify((({source}))({inputs}))");
+    let raw = with_evaluation_runtime(|ctx| {
+        ctx.eval::<String, _>(program.as_bytes())
+            .context("Evaluator did not finish or returned an unsupported value")
+    })?;
+    if raw.len() > 128 * 1024 {
+        bail!("Evaluator response is too large");
+    }
+    Ok(serde_json::from_str(&raw)?)
+}
+
+pub(crate) fn with_evaluation_runtime<T>(
+    run: impl for<'js> FnOnce(rquickjs::Ctx<'js>) -> Result<T>,
+) -> Result<T> {
     let runtime = rquickjs::Runtime::new()?;
     runtime.set_memory_limit(24 * 1024 * 1024);
     runtime.set_max_stack_size(256 * 1024);
     let deadline = Instant::now() + Duration::from_millis(750);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let context = rquickjs::Context::full(&runtime)?;
-    let program = format!("JSON.stringify((({source}))({inputs}))");
-    let raw = context
-        .with(|ctx| ctx.eval::<String, _>(program.as_bytes()))
-        .context("Evaluator did not finish or returned an unsupported value")?;
-    if raw.len() > 128 * 1024 {
-        bail!("Evaluator response is too large");
-    }
-    Ok(serde_json::from_str(&raw)?)
+    context.with(run)
 }
 
 fn configure_export(store: &Store, project: &str, mut data: Value) -> Result<Value> {
@@ -466,6 +514,10 @@ fn poll_alerts(store: &Store, project: &str) -> Result<()> {
         .filter(|row| row["active"] != false)
     {
         let now = now_ns();
+        if item["window"].is_string() {
+            crate::langfuse::monitors::poll(store, project, &item, now)?;
+            continue;
+        }
         if item["nextCheckNs"].as_i64().is_some_and(|due| due > now) {
             continue;
         }
@@ -510,7 +562,7 @@ async fn poll_evaluators(store: &Store, project: &str) -> Result<()> {
     for rule in store
         .resources(project, "evaluation-rules")?
         .into_iter()
-        .filter(|row| row["active"] != false)
+        .filter(|row| row["evaluator"].is_string() && row["active"] != false)
     {
         let now = now_ns();
         let cursor = rule["cursorNs"]

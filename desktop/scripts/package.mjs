@@ -1,23 +1,31 @@
 import { packager } from "@electron/packager";
 import { execFileSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 const out = path.resolve("..", "dist");
 const stage = await mkdtemp(path.join(tmpdir(), "confuse-dmg-"));
 const backend = path.resolve("..", "target", "release", "confuse");
+const workspace = path.resolve("next", ".workspace", "web", ".next", "standalone");
 const manifest = JSON.parse(await readFile("package.json", "utf8"));
 const version = manifest.version;
 const destination = path.join(out, "Confuse-Zero-" + version + "-arm64.dmg");
 const signIdentity = process.env.CONFUSE_SIGN_IDENTITY || "-";
 const signing = signIdentity === "-" ? ["--sign", "-"] : ["--sign", signIdentity, "--options", "runtime", "--timestamp"];
+const applicationFiles = new Set([
+  "", "/main.cjs", "/preload.cjs", "/backend.cjs", "/channels.cjs", "/uninstall.cjs",
+  "/package.json", "/next", "/next/window.cjs", "/next/paths.cjs", "/next/rpc.cjs",
+  "/next/procedures.json",
+]);
 
 function run(command, args) {
   execFileSync(command, args, { stdio: "inherit" });
 }
 try {
   await access(backend);
+  await access(path.join(workspace, ".workspace", "web", "confuse-upstream.json"));
+  await access(path.join(workspace, "render-server.cjs"));
   await mkdir(out, { recursive: true });
   const [packagePath] = await packager({
     dir: ".",
@@ -29,13 +37,13 @@ try {
     platform: "darwin",
     arch: "arm64",
     asar: true,
-    prune: true,
-    ignore: /^\/(renderer|scripts|tests|backend.rs)(\/|$)/,
+    prune: false,
+    ignore: file => !applicationFiles.has(file),
     extraResource: [backend]
   });
   const bundle = path.join(packagePath, "Confuse Zero.app");
   const resources = path.join(bundle, "Contents", "Resources");
-  const { rename, symlink } = await import("node:fs/promises");
+  await cp(workspace, path.join(resources, "standalone"), { recursive: true, verbatimSymlinks: true });
   await rename(path.join(resources, "confuse"), path.join(resources, "confuse-backend"));
   run("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleDisplayName Confuse", path.join(bundle, "Contents", "Info.plist")]);
   run("/usr/bin/codesign", ["--force", "--deep", ...signing, bundle]);

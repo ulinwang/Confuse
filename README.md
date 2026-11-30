@@ -1,6 +1,6 @@
 # Confuse
 
-Confuse runs on Apple Silicon macOS. The Electron desktop shell starts a Rust backend that stores Agent and Langfuse SDK telemetry in SQLite. The desktop renderer uses Langfuse v4.88.0 source components for navigation, tables, trace details and Topics. Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi can be connected from the first-run dialog or Settings. [Renderer source and license](desktop/renderer/langfuse/UPSTREAM.md)
+Confuse runs on Apple Silicon macOS. Electron runs the Langfuse v4.88.0 Next.js workspace and starts a Rust backend that stores Agent and Langfuse SDK telemetry in SQLite. Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi during first-run setup or through **Connect Agents** in the account menu. [Langfuse source and license](https://github.com/langfuse/langfuse/tree/v4.88.0)
 
 ## Install
 
@@ -12,17 +12,24 @@ Use **Confuse → Uninstall Confuse…** to clear the installed app's data and m
 
 ## Build and verify
 
-On an Apple Silicon Mac with Xcode command line tools and Node.js 24, run:
+On an Apple Silicon Mac with Xcode command line tools and Node.js 24, run the following commands.
 
 ```sh
 cargo build --locked
 npm ci --prefix desktop
+npm ci --prefix desktop/next --ignore-scripts --legacy-peer-deps
 npm run build --prefix desktop
 npm start --prefix desktop
 ```
 
 Run the Rust and desktop tests with `cargo test --locked` and `npm test --prefix desktop`. Run `./scripts/verify-sdk.sh` to exercise official Python 5.2.0 and JS/TS 6.1.1 SDKs against a temporary local project. SDK verification uses Python 3.12 and Node.js 24.
 
-Run `cargo build --release --locked`, then `npm run package --prefix desktop` to build the local-install DMG under `dist`. By default the bundle is ad hoc signed for local validation. For distribution, set `CONFUSE_SIGN_IDENTITY` to a Developer ID Application identity and `CONFUSE_NOTARY_PROFILE` to the configured notarytool Keychain profile.
+### Next.js desktop workspace
+
+The build uses the Langfuse v4.88.0 workspace from commit `9eea2e60a1222936d78a28a0f0b2cafe690fc2a5`. The importer reads the pinned Git objects, excludes enterprise source directories and writes the original page hashes into the build manifest. Set `CONFUSE_LANGFUSE_SOURCE` to reuse a local checkout containing that commit. Node 24 builds the standalone directory with its assets and license. Electron runs it using its bundled Node runtime.
+
+Set `CONFUSE_DATA_DIR` to an isolated directory for fixture testing. Run `npm run audit:next --prefix desktop` to report page entry coverage and tRPC references by route. Add `-- --json` for the complete report.
+
+After the workspace operation checks pass, run `cargo build --release --locked` and `npm run package --prefix desktop`. The arm64 DMG under `dist` contains the standalone Next.js renderer and the Rust backend. Local packages are ad hoc signed. Set `CONFUSE_SIGN_IDENTITY` and `CONFUSE_NOTARY_PROFILE` for a signed and notarized distribution build.
 
 [Acceptance rules](docs/acceptance.md) · [Verification matrix](docs/acceptance.tsv)
