@@ -3,6 +3,20 @@ const test = require("node:test");
 const { appUrl, workspacePaths } = require("../next/paths.cjs");
 const { workspaceApi } = require("../next/rpc.cjs");
 
+test("the workspace language follows a supported system preference and falls back to English", async () => {
+  const { isWorkspaceLanguage, systemLanguage } = await import("../next/overlay/src/confuse/locale.mjs");
+
+  assert.equal(systemLanguage(["zh-Hans-CN", "en-US"]), "zh-CN");
+  assert.equal(systemLanguage(["fr-FR", "zh-TW", "en-US"]), "zh-CN");
+  assert.equal(systemLanguage(["en-GB", "zh-CN"]), "en");
+  assert.equal(systemLanguage(["invalid locale", "ja-JP"]), "en");
+  assert.equal(systemLanguage([]), "en");
+  assert.equal(isWorkspaceLanguage("zh-CN"), true);
+  assert.equal(isWorkspaceLanguage("en"), true);
+  assert.equal(isWorkspaceLanguage("fr-FR"), false);
+  assert.equal(isWorkspaceLanguage(null), false);
+});
+
 test("the workspace proxy admits pinned pages, assets and build data only", () => {
   const routes = workspacePaths({
     entries: {
@@ -34,6 +48,23 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
   ]) assert.equal(routes.render(rejected), false, rejected);
   assert.equal(appUrl("confuse-ui://other/project/local"), null);
   assert.equal(appUrl("confuse-ui://workspace@other/project/local"), null);
+});
+
+test("the local account session can refresh after a display name update", async () => {
+  const handle = workspaceApi({
+    async request(channel) {
+      assert.equal(channel, "langfuse.session");
+      return { displayName: "QA local account", projects: [] };
+    },
+  }, { project: [], organization: [] });
+  const csrf = new URL("confuse-ui://workspace/api/auth/csrf");
+  const session = new URL("confuse-ui://workspace/api/auth/session");
+  const { csrfToken } = await (await handle(new Request(csrf), csrf)).json();
+  function refresh(token) {
+    return handle(new Request(session, { method: "POST", body: JSON.stringify({ csrfToken: token }) }), session);
+  }
+  assert.equal((await refresh("invalid")).status, 403);
+  assert.equal((await (await refresh(csrfToken)).json()).user.name, "QA local account");
 });
 
 test("tRPC keeps query dates and refuses mutations over GET or a foreign origin", async () => {

@@ -1,9 +1,11 @@
 import { Root as DialogState } from "@radix-ui/react-dialog";
-import { Bell, Plug, RefreshCw } from "@langfuse/icons";
+import { Plug, RefreshCw } from "@langfuse/icons";
+import { useQuery } from "@tanstack/react-query";
 import { useRouter } from "next/router";
-import { useCallback, useEffect, useState } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Button } from "@/src/components/ui/button";
 import { Dialog } from "@/src/components/design-system/Dialog/Dialog";
+import { useDesktopLocale } from "./DesktopLocale";
 import { type DesktopState, invoke } from "./native";
 
 const agents = {
@@ -23,19 +25,80 @@ type Notice = {
   id: string | number; title: string; message: string; source: string | null;
   level: string; createdAt: string; read: boolean;
 };
+type Panel = "setup" | "notifications" | "uninstall";
 
-export function DesktopControls({ collapsed = false }: { collapsed?: boolean }) {
+const DesktopControlsContext = createContext<{
+  unread: number;
+  requestNotifications: () => void;
+  onAccountMenuClosed: (event: Event) => boolean;
+}>({ unread: 0, requestNotifications: () => {}, onAccountMenuClosed: () => false });
+
+export function useDesktopControls() {
+  return useContext(DesktopControlsContext);
+}
+
+export function useAccountMenuLabel(name: string) {
+  const { t } = useDesktopLocale();
+  const { unread } = useDesktopControls();
+  const account = t("Account menu for {name}", { name });
+  return unread ? t("{account}, {count} unread notifications", { account, count: unread }) : account;
+}
+
+export function AccountUnreadDot({ className }: { className: string }) {
+  const { unread } = useDesktopControls();
+  return unread > 0 ? (
+    <span data-desktop-unread aria-hidden="true" className={`bg-primary-accent ring-background absolute size-2 rounded-full ring-2 ${className}`} />
+  ) : null;
+}
+
+export function DesktopControlsProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
-  const project = typeof router.query.projectId === "string" ? router.query.projectId : "local";
-  const [panel, setPanel] = useState<"setup" | "notifications" | "uninstall" | null>(null);
+  const routeProject = typeof router.query.projectId === "string" ? router.query.projectId : null;
+  const [lastProject, setLastProject] = useState("local");
+  const project = routeProject ?? lastProject;
+  const { locale, t } = useDesktopLocale();
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const currentPanel = useRef<Panel | null>(null);
+  const notificationsRequested = useRef(false);
+  const restoreAccountFocus = useRef(false);
   const [firstLaunch, setFirstLaunch] = useState(false);
-  const [notices, setNotices] = useState<Notice[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const refresh = useCallback(async () => {
-    const items = await invoke<Notice[]>("notifications.list", { project });
-    setNotices(items);
-  }, [project]);
+  const noticesQuery = useQuery({
+    queryKey: ["desktop-notifications", project],
+    queryFn: () => invoke<Notice[]>("notifications.list", { project }),
+    enabled: typeof window !== "undefined" && Boolean(window.confuse),
+    refetchInterval: 3_000,
+    refetchIntervalInBackground: true,
+  });
+  const notices = noticesQuery.data ?? [];
+  const unread = notices.filter(notice => !notice.read).length;
+
+  useEffect(() => { if (routeProject) setLastProject(routeProject); }, [routeProject]);
+
+  const showPanel = useCallback((next: Panel | null) => {
+    currentPanel.current = next;
+    setError("");
+    setPanel(next);
+  }, []);
+
+  function onAccountMenuClosed(event: Event) {
+    if (!notificationsRequested.current) return false;
+    notificationsRequested.current = false;
+    restoreAccountFocus.current = true;
+    event.preventDefault();
+    showPanel("notifications");
+    return true;
+  }
+
+  function onDesktopDialogClosed(event: Event) {
+    if (!restoreAccountFocus.current) return;
+    event.preventDefault();
+    if (!currentPanel.current) {
+      restoreAccountFocus.current = false;
+      document.querySelector<HTMLButtonElement>("[data-confuse-account-menu]")?.focus({ preventScroll: true });
+    }
+  }
 
   useEffect(() => {
     if (!window.confuse) return;
@@ -43,30 +106,13 @@ export function DesktopControls({ collapsed = false }: { collapsed?: boolean }) 
     invoke<DesktopState>("desktop.get-state").then(state => {
       if (active && !state.onboarded) {
         setFirstLaunch(true);
-        setPanel("setup");
+        showPanel("setup");
       }
     }).catch(error => { if (active) setError(error.message); });
-    const closeSetup = window.confuse.onReopenSetup(() => setPanel("setup"));
-    const closeUninstall = window.confuse.onUninstallRequested(() => setPanel("uninstall"));
+    const closeSetup = window.confuse.onReopenSetup(() => showPanel("setup"));
+    const closeUninstall = window.confuse.onUninstallRequested(() => showPanel("uninstall"));
     return () => { active = false; closeSetup(); closeUninstall(); };
-  }, []);
-
-  useEffect(() => {
-    if (!window.confuse) return;
-    let active = true;
-    setNotices([]);
-    const poll = async () => {
-      try {
-        const items = await invoke<Notice[]>("notifications.list", { project });
-        if (active) setNotices(items);
-      } catch (error) {
-        if (active) setError((error as Error).message);
-      }
-    };
-    void poll();
-    const timer = window.setInterval(poll, 3_000);
-    return () => { active = false; clearInterval(timer); };
-  }, [project]);
+  }, [showPanel]);
 
   async function drive(action: () => Promise<unknown>) {
     setBusy(true);
@@ -80,56 +126,51 @@ export function DesktopControls({ collapsed = false }: { collapsed?: boolean }) 
     }
   }
 
-  const unread = notices.filter(notice => !notice.read).length;
-  const close = () => { if (!busy) { setPanel(null); setError(""); } };
+  const close = () => { if (!busy) showPanel(null); };
+  const noticeError = error || noticesQuery.error?.message;
   return (
-    <div className="min-w-0 px-1">
-      <Button
-        variant="ghost"
-        className="w-full justify-start"
-        aria-label={unread ? `Notifications (${unread} unread)` : "Notifications"}
-        title="Notifications"
-        onClick={() => { setError(""); setPanel("notifications"); }}
-      >
-        <Bell size="base" />
-        {!collapsed && <span>Notifications{unread ? ` (${unread})` : ""}</span>}
-      </Button>
+    <DesktopControlsContext.Provider value={{
+      unread,
+      requestNotifications: () => { notificationsRequested.current = true; },
+      onAccountMenuClosed,
+    }}>
+      {children}
       {panel === "setup" && (
-        <ConnectAgents key={project} project={project} firstLaunch={firstLaunch} onClose={() => {
+        <ConnectAgents key={project} project={project} firstLaunch={firstLaunch} onCloseAutoFocus={onDesktopDialogClosed} onClose={() => {
           setFirstLaunch(false); close();
         }} />
       )}
       {panel === "notifications" && (
         <DialogState open onOpenChange={open => { if (!open) close(); }}>
-          <Dialog title="Notifications" closeLabel="Close">
+          <Dialog title={t("Notifications")} closeLabel={t("Close")} onCloseAutoFocus={onDesktopDialogClosed}>
             <Dialog.Body>
-              {error && <p role="alert" className="text-destructive">{error}</p>}
+              {noticeError && <p role="alert" className="text-destructive">{noticeError}</p>}
               {unread > 0 && <Button className="self-start" variant="secondary" disabled={busy} onClick={() => void drive(async () => {
                 await invoke("notifications.mark-read", { project });
-                await refresh();
-              })}>Mark all read</Button>}
-              {notices.length === 0 && !error && <p className="text-muted-foreground">No notifications</p>}
+                await noticesQuery.refetch({ throwOnError: true });
+              })}>{t("Mark all read")}</Button>}
+              {notices.length === 0 && !noticeError && <p className="text-muted-foreground">{t(noticesQuery.isPending ? "Loading…" : "No notifications")}</p>}
               <ul className="flex flex-col gap-4">
                 {notices.map(notice => (
                   <li key={notice.id} className="flex flex-col gap-1">
                     <div className="flex items-baseline justify-between gap-4">
-                      <strong className={notice.read ? "font-medium" : "font-bold"}>{notice.title}</strong>
+                      <strong className={notice.read ? "font-medium" : "font-bold"}>{notice.source ? notice.title : t(notice.title)}</strong>
                       <time dateTime={notice.createdAt} className="shrink-0 text-xs text-muted-foreground">
-                        {new Date(notice.createdAt).toLocaleString()}
+                        {new Date(notice.createdAt).toLocaleString(locale)}
                       </time>
                     </div>
-                    <p className="break-words text-muted-foreground">{notice.message}</p>
+                    <p className="break-words text-muted-foreground">{agentNoticeText(notice, t)}</p>
                     {notice.source && Object.hasOwn(agents, notice.source) && notice.level !== "success" && (
                       <Button variant="secondary" className="self-start" disabled={busy} onClick={() => void drive(async () => {
                         await invoke("agents.retry", { project, agent: notice.source });
-                        await refresh();
-                      })}>Retry</Button>
+                        await noticesQuery.refetch({ throwOnError: true });
+                      })}>{t("Retry")}</Button>
                     )}
                   </li>
                 ))}
               </ul>
-              <Button variant="ghost" className="self-start" onClick={() => setPanel("setup")}>
-                <Plug size="base" /> Connect Agents
+              <Button variant="ghost" className="self-start" onClick={() => showPanel("setup")}>
+                <Plug size="base" /> {t("Connect Agents")}
               </Button>
             </Dialog.Body>
           </Dialog>
@@ -137,22 +178,34 @@ export function DesktopControls({ collapsed = false }: { collapsed?: boolean }) 
       )}
       {panel === "uninstall" && (
         <DialogState open onOpenChange={open => { if (!open) close(); }}>
-          <Dialog title="Uninstall Confuse" actions={[{
-            label: "Uninstall", variant: "destructive", disabled: busy, loading: busy,
+          <Dialog title={t("Uninstall Confuse")} closeLabel={t("Cancel")} onCloseAutoFocus={onDesktopDialogClosed} actions={[{
+            label: t("Uninstall"), variant: "destructive", disabled: busy, loading: busy,
             onClick: () => void drive(() => invoke("desktop.uninstall", { confirmed: true })),
           }]}>
             <Dialog.Body>
-              <p>Move Confuse to Trash and delete its local workspace and credentials?</p>
+              <p>{t("Move Confuse to Trash and delete its local workspace and credentials?")}</p>
               {error && <p role="alert" className="text-destructive">{error}</p>}
             </Dialog.Body>
           </Dialog>
         </DialogState>
       )}
-    </div>
+    </DesktopControlsContext.Provider>
   );
 }
 
-function ConnectAgents({ project, firstLaunch, onClose }: { project: string; firstLaunch: boolean; onClose: () => void }) {
+function agentNoticeText(notice: Notice, t: ReturnType<typeof useDesktopLocale>["t"]) {
+  if (!notice.source || !Object.hasOwn(agents, notice.source)) return notice.message;
+  const imported = /^Connected · (\d+) files · (\d+) records imported$/.exec(notice.message);
+  if (imported) return t("Connected · {files} files · {records} records imported", { files: imported[1], records: imported[2] });
+  const skipped = /^Connected · (\d+) records imported · (\d+) skipped$/.exec(notice.message);
+  if (skipped) return t("Connected · {records} records imported · {skipped} skipped", { records: skipped[1], skipped: skipped[2] });
+  return t(notice.message);
+}
+
+function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
+  project: string; firstLaunch: boolean; onClose: () => void; onCloseAutoFocus: (event: Event) => void;
+}) {
+  const { t } = useDesktopLocale();
   const [installations, setInstallations] = useState<Installation[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
   const [selected, setSelected] = useState<Partial<Record<Agent, Selection>>>({});
@@ -192,16 +245,16 @@ function ConnectAgents({ project, firstLaunch, onClose }: { project: string; fir
   const canClose = !busy && !firstLaunch;
   return (
     <DialogState open onOpenChange={open => { if (!open && canClose) onClose(); }}>
-      <Dialog title="Connect Agents" size="md" requireExplicitClose={firstLaunch || busy} hideCloseButton={firstLaunch}
+      <Dialog title={t("Connect Agents")} closeLabel={t("Cancel")} onCloseAutoFocus={onCloseAutoFocus} size="md" requireExplicitClose={firstLaunch || busy} hideCloseButton={firstLaunch}
         actions={[
-          ...(firstLaunch ? [{ label: "Skip", variant: "secondary" as const, disabled: busy, onClick: () => void submit([]) }] : []),
-          { label: "Connect", disabled: busy || scanning || choices.length === 0, loading: busy, onClick: () => void submit(choices) },
+          ...(firstLaunch ? [{ label: t("Skip"), variant: "secondary" as const, disabled: busy, onClick: () => void submit([]) }] : []),
+          { label: t("Connect"), disabled: busy || scanning || choices.length === 0, loading: busy, onClick: () => void submit(choices) },
         ]}
       >
         <Dialog.Body>
           {error && <p role="alert" className="text-destructive">{error}</p>}
           <Button variant="secondary" className="self-end" disabled={scanning || busy} onClick={() => void scan()}>
-            <RefreshCw size="base" /> {scanning ? "Scanning…" : "Rescan"}
+            <RefreshCw size="base" /> {t(scanning ? "Scanning…" : "Rescan")}
           </Button>
           {Object.entries(agents).map(([key, name]) => {
             const agent = key as Agent;
@@ -220,7 +273,7 @@ function ConnectAgents({ project, firstLaunch, onClose }: { project: string; fir
                       else setSelected(previous => { const next = { ...previous }; delete next[agent]; return next; });
                     }} />
                     <span className="font-medium">{name}</span>
-                    <span className="text-xs text-muted-foreground">{status}</span>
+                    <span className="text-xs text-muted-foreground">{t(status)}</span>
                   </label>
                   {(choice?.root || source?.selection.root) && (
                     <span className="truncate text-xs text-muted-foreground" title={choice?.root ?? source?.selection.root}>
@@ -231,7 +284,7 @@ function ConnectAgents({ project, firstLaunch, onClose }: { project: string; fir
                     <label className="flex items-center gap-2">
                       <input type="checkbox" disabled={busy} checked={choice.history} onChange={event => {
                         setSelected(previous => ({ ...previous, [agent]: { ...choice, history: event.target.checked } }));
-                      }} /> Import history
+                      }} /> {t("Import history")}
                     </label>
                   )}
                 </div>
@@ -240,11 +293,11 @@ function ConnectAgents({ project, firstLaunch, onClose }: { project: string; fir
                     const root = await invoke<string | null>("desktop.pick-directory");
                     if (root) select(agent, root);
                   } catch (error) { setError((error as Error).message); }
-                }}>Choose folder</Button>
+                }}>{t("Choose folder")}</Button>
                 {source && <Button variant="ghost" disabled={busy} onClick={async () => {
                   try { await invoke("agents.disable", { project, agent }); await scan(); }
                   catch (error) { setError((error as Error).message); }
-                }}>Disconnect</Button>}
+                }}>{t("Disconnect")}</Button>}
               </div>
             );
           })}
@@ -255,15 +308,16 @@ function ConnectAgents({ project, firstLaunch, onClose }: { project: string; fir
 }
 
 export function LocalExport({ project }: { project: string }) {
+  const { t } = useDesktopLocale();
   const [format, setFormat] = useState("jsonl");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ path: string; count: number }>();
   const [error, setError] = useState("");
   return (
     <section className="flex flex-col gap-3">
-      <h2 className="font-bold">Local export</h2>
+      <h2 className="font-bold">{t("Local export")}</h2>
       <div className="flex items-center gap-3">
-        <select aria-label="Export format" value={format} onChange={event => setFormat(event.target.value)}>
+        <select aria-label={t("Export format")} value={format} onChange={event => setFormat(event.target.value)}>
           <option value="jsonl">JSONL</option>
           <option value="csv">CSV</option>
         </select>
@@ -274,10 +328,10 @@ export function LocalExport({ project }: { project: string }) {
             if (directory) setResult(await invoke("workspace.export", { project, data: { directory, format } }));
           } catch (error) { setError((error as Error).message); }
           finally { setBusy(false); }
-        }}>Export traces</Button>
+        }}>{t("Export traces")}</Button>
       </div>
       {error && <p role="alert" className="text-destructive">{error}</p>}
-      {result && <p role="status" className="break-all">{result.count} traces saved to {result.path}</p>}
+      {result && <p role="status" className="break-all">{t("{count} traces saved to {path}", result)}</p>}
     </section>
   );
 }

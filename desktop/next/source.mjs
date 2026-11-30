@@ -42,6 +42,7 @@ const organization = "organization/[organizationId]";
 
 export function isWorkspacePage(file) {
   if (/^_(app|document|error)\.(tsx|ts)$/.test(file)) return true;
+  if (file === "account/settings/index.tsx") return true;
   if (file === organization + "/index.tsx" || file.startsWith(organization + "/ai-gateway/")) return true;
   if (!file.startsWith(projectPrefix)) return false;
   const projectPath = file.slice(projectPrefix.length);

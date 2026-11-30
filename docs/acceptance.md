@@ -33,7 +33,7 @@ Use separate synthetic cohorts for all four built-in facets, a fixed clock, and 
 
 - Project overview, dashboards and widgets, alerts, traces and trace detail, observations, sessions and session detail, Topics, prompts and versions, skills and files, datasets and items, experiments and results, evaluations and annotation, scores, Playground, AI Gateway and project settings.
 - Topics includes the map selector, filters, facet and display switches, run history and trace preview. Playground includes streamed deltas, successful completion and cancellation against a deterministic local provider.
-- The desktop additions include Agent selection and optional history, the lower-left notification center, failed-import retry, local exports and uninstall. Use an existing database copy to exercise project IDs, data and SDK keys across upgrade. Use a fresh database to exercise both completing and skipping Agent setup.
+- The desktop additions include Agent selection and optional history, the lower-left account menu with language and notification controls, failed-import retry, local exports and uninstall. Test the account menu with both sidebar variants expanded and collapsed. Use an existing database copy to exercise project IDs, data and SDK keys across upgrade. Use a fresh database to exercise both completing and skipping Agent setup.
 - Capture paired upstream and installed-app screenshots using the same synthetic data, at 1280 × 840 and 960 × 640 in both themes. Check navigation groups, toolbars, filters, table density, detail panes and overlay stacking. Record desktop-only differences with the screenshot pair.
 
 ## Release procedure

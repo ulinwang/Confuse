@@ -98,7 +98,17 @@ pub(crate) fn session(store: &Store) -> Result<Value> {
             )
             .optional()?)
     })?;
-    Ok(json!({ "projects": projects, "lastProjectId": last_project }))
+    let display_name = store.access(|conn| {
+        use rusqlite::OptionalExtension;
+        Ok(conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='account-display-name'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    })?;
+    Ok(json!({ "projects": projects, "lastProjectId": last_project, "displayName": display_name }))
 }
 
 pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
@@ -191,6 +201,19 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "public.tracingSearchConfig" => json!({ "legacyTracingIoSearchEnabled": true }),
         "public.markdownRenderConfig" => json!({ "characterLimit": 200_000 }),
         "public.checkUpdate" => Value::Null,
+        "userAccount.updateDisplayName" => {
+            let name = required(input, "name")?.trim();
+            if name.is_empty() || name.chars().count() > 100 || name.contains(['<', '>', '\0']) {
+                return Err(fail("BAD_REQUEST", "Invalid display name"));
+            }
+            store.access(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings(key,value) VALUES('account-display-name',?1)",
+                    [name],
+                )?;
+                Ok(Value::Null)
+            })?
+        }
         "backgroundMigrations.status" => json!({ "status": "FINISHED" }),
         "evals.codeEvalCapabilities" => {
             json!({ "enabled": true, "supportedSourceCodeLanguages": ["TYPESCRIPT"] })

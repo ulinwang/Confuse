@@ -128,6 +128,7 @@ async function invoke(event, message) {
   const { channel, payload } = message ?? {};
   if (backend && channels.backend.has(channel)) return backend.request(channel, payload);
   if (!channels.shell.has(channel)) throw new Error("Unsupported desktop action");
+  if (channel === "desktop.get-preferred-languages") return app.getPreferredSystemLanguages();
   if (channel === "desktop.hide") {
     mainWindow.close();
     return true;

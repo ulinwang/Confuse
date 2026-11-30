@@ -1,4 +1,5 @@
 const procedures = require("./procedures.json");
+const { randomUUID } = require("node:crypto");
 const { stripTypeScriptTypes } = require("node:module");
 const { exportGrant, mediaGrant } = require("./paths.cjs");
 const organization = "local";
@@ -61,7 +62,7 @@ function sessionData(state, access) {
       accessAuditLogMode: "none",
     },
     user: {
-      id: "confuse-local", name: "Local", email: "", image: null, admin: false, hasPassword: false,
+      id: "confuse-local", name: state.displayName ?? "Local", email: "", image: null, admin: false, hasPassword: false,
       featureFlags: flags, canCreateOrganizations: false, v4BetaEnabled: true,
       organizations: [{
         id: organization, name: "Confuse",
@@ -132,6 +133,7 @@ async function execute(backend, name, method, payload) {
 }
 
 function workspaceApi(backend, access) {
+  const csrfToken = randomUUID();
   return async (request, url) => {
     const origin = request.headers.get("origin");
     if (origin && origin !== "confuse-ui://workspace" && origin !== "null") {
@@ -141,7 +143,14 @@ function workspaceApi(backend, access) {
       return new Response(null, { status: 403 });
     }
     const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
+    if (url.pathname === "/api/auth/csrf" && request.method === "GET") {
+      return Response.json({ csrfToken }, { headers });
+    }
     if (url.pathname === "/api/auth/session" && ["GET", "POST"].includes(request.method)) {
+      if (request.method === "POST") {
+        const input = await requestBody(request).catch(() => null);
+        if (input?.csrfToken !== csrfToken) return new Response(null, { status: 403, headers });
+      }
       const state = await backend.request("langfuse.session", {});
       return Response.json(sessionData(state, access), { headers });
     }
