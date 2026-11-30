@@ -2,7 +2,7 @@
   "name": "confuse",
   "productName": "Confuse",
   "appBundleId": "io.github.ulinwang.confuse",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Confuse desktop workspace",
   "author": "Confuse contributors",
   "private": true,

@@ -10,7 +10,7 @@ The build excludes Langfuse Enterprise Edition source directories. The installed
 
 ## Install
 
-Find `Confuse-<version>-arm64.dmg` in the release assets. Mount it and drag **Confuse** into Applications. [GitHub Releases](https://github.com/ulinwang/Confuse/releases)
+Find `Confuse-<version>-arm64.dmg` in the release assets. Mount it and drag **Confuse** into Applications. Open `Install.txt` in the DMG for first-launch instructions if macOS blocks the app. [GitHub Releases](https://github.com/ulinwang/Confuse/releases)
 
 When upgrading from a previous local desktop build, quit the previous app before opening Confuse. Confuse can reuse your existing projects and model credentials.
 
