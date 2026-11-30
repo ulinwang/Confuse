@@ -1,8 +1,9 @@
 use confuse::{
     agents::{Agent, Collector, Discovery, Selection},
-    model::{TraceFilter, usage_total},
+    model::{Observation, Record, Trace, TraceFilter, parse_time, usage_total},
     store::{DEFAULT_PROJECT, Store},
 };
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -299,4 +300,377 @@ fn current_agent_records_use_the_shared_trace_model() {
         );
     }
     assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 4);
+}
+
+#[test]
+fn kimi_wire_history_replays_exhausted_cursors_and_resumes_an_open_step() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("confuse.sqlite");
+    let root = temp.path().join("kimi");
+    let session = root.join("sessions/wm_fixture/session_fixture");
+    let wire = session.join("agents/main/wire.jsonl");
+    let at = 1_787_140_800_000_i64;
+    let loop_event = |time, event: Value| json!({"type":"context.append_loop_event","time":time,"agentId":"main","event":event});
+    let tokens = json!({"inputOther":5,"inputCacheRead":3,"inputCacheCreation":2,"output":4});
+    lines(
+        &wire,
+        &[
+            json!({"type":"metadata","protocol_version":"1.5"}),
+            json!({"type":"agent.message.appended","time":at,"message":{
+                "message":{"role":"user","content":[{"type":"text","text":"hello"}]},
+                "meta":{"promptId":"prompt","userMessageId":"user"}}}),
+            json!({"type":"agent.turn.started","time":at,"turnId":"turn"}),
+            json!({"type":"turn.prompt","time":at,"turnId":"turn","promptId":"prompt",
+                "input":[{"type":"text","text":"hello"}]}),
+            json!({"type":"context.append_message","time":at,"message":{
+                "role":"user","content":[{"type":"text","text":"injected context"}],
+                "origin":{"kind":"system"}}}),
+            loop_event(
+                at + 1,
+                json!({"type":"step.begin","step":1,"turnId":"loop-turn","uuid":"step"}),
+            ),
+            json!({"type":"llm.request","time":at+2,"kind":"loop","model":"fixture-model"}),
+            json!({"type":"usage.record","time":at+3,"usageScope":"turn","usage":tokens,"model":"fixture-model"}),
+            loop_event(
+                at + 4,
+                json!({"type":"content.part","turnId":"loop-turn","stepUuid":"step",
+                "part":{"type":"think","think":"private reasoning"}}),
+            ),
+            loop_event(
+                at + 5,
+                json!({"type":"content.part","turnId":"loop-turn","stepUuid":"step",
+                "part":{"type":"text","text":"hel"}}),
+            ),
+            loop_event(
+                at + 6,
+                json!({"type":"tool.call","turnId":"loop-turn","stepUuid":"step",
+                "uuid":"call","toolCallId":"link","name":"read","args":{"path":"fixture.txt"}}),
+            ),
+        ],
+    );
+    lines(
+        &session.join("agents/agent-0/wire.jsonl"),
+        &[
+            json!({"type":"metadata","protocol_version":"1.5"}),
+            json!({"type":"turn.prompt","time":at,"turnId":"turn","promptId":"prompt",
+                "input":[{"type":"text","text":"sub-agent prompt"}]}),
+        ],
+    );
+    let other_project;
+    {
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store.clone());
+        other_project = store.create_project("Without history").unwrap().id;
+        for project in [DEFAULT_PROJECT, &other_project] {
+            collector
+                .select(
+                    project,
+                    &[Selection {
+                        agent: Agent::KimiCode,
+                        root: root.clone(),
+                        history: false,
+                    }],
+                )
+                .unwrap();
+            collector.update(project).unwrap();
+            assert_eq!(
+                store
+                    .traces(project, &TraceFilter::default(), 10, 0)
+                    .unwrap()
+                    .1,
+                0
+            );
+        }
+    }
+    let legacy = Connection::open(&db).unwrap();
+    legacy.execute("UPDATE agent_sources SET selection=json_set(selection,'$.history',json('true')) WHERE project=?1", [DEFAULT_PROJECT]).unwrap();
+    legacy.execute("UPDATE agent_cursors SET data=json_remove(data,'$.kimi_wire_history','$.session.kimi_wire')", []).unwrap();
+    drop(legacy);
+    let trace_id;
+    let generation_id;
+    {
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store.clone());
+        collector.update(DEFAULT_PROJECT).unwrap();
+        collector.update(&other_project).unwrap();
+        let (traces, count) = store
+            .traces(DEFAULT_PROJECT, &TraceFilter::default(), 10, 0)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(traces.iter().all(|trace| trace.session_id.as_deref()
+            == Some("kimi-code:sessions/wm_fixture/session_fixture")));
+        let trace = traces
+            .iter()
+            .find(|trace| trace.input[0]["text"] == "hello")
+            .unwrap();
+        trace_id = trace.id.clone();
+        let (rows, count) = store
+            .observations(DEFAULT_PROJECT, Some(&trace_id), Some("GENERATION"), 10, 0)
+            .unwrap();
+        assert_eq!(count, 1);
+        generation_id = rows[0].id.clone();
+        assert_eq!(rows[0].output, "hel");
+        assert_eq!(usage_total(&rows[0].usage), Some(14));
+        assert_eq!(
+            store
+                .traces(&other_project, &TraceFilter::default(), 10, 0)
+                .unwrap()
+                .1,
+            0
+        );
+        let notifications = store.notifications(DEFAULT_PROJECT).unwrap();
+        assert_eq!(notifications.len(), 2);
+        assert!(
+            notifications
+                .iter()
+                .any(|row| row["message"] == "Connected · 2 files · 5 records imported")
+        );
+    }
+    lines(
+        &wire,
+        &[
+            loop_event(
+                at + 7,
+                json!({"type":"tool.result","parentUuid":"call","toolCallId":"link",
+                "result":{"output":"file data","isError":true}}),
+            ),
+            loop_event(
+                at + 8,
+                json!({"type":"content.part","turnId":"loop-turn","stepUuid":"step",
+                "part":{"type":"text","text":"lo"}}),
+            ),
+            loop_event(
+                at + 9,
+                json!({"type":"step.end","turnId":"loop-turn","uuid":"step",
+                "messageId":"answer","usage":tokens}),
+            ),
+            json!({"type":"agent.message.appended","time":at+10,"message":{
+                "message":{"role":"assistant","content":[{"type":"text","text":"hello"}]},
+                "meta":{"messageId":"answer","usage":tokens,"model":{"model":"fixture-model"}}}}),
+            json!({"type":"agent.message.appended","time":at+11,"message":{
+                "message":{"role":"tool","toolCallId":"link","content":[{"type":"text","text":"file data"}]}}}),
+            json!({"type":"agent.turn.ended","time":at+12,"turnId":"turn"}),
+            json!({"type":"turn.ended","time":at+12,"turnId":"loop-turn"}),
+        ],
+    );
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector.update(DEFAULT_PROJECT).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (rows, count) = store
+        .observations(DEFAULT_PROJECT, Some(&trace_id), None, 10, 0)
+        .unwrap();
+    assert_eq!(count, 4);
+    let generation = rows.iter().find(|row| row.id == generation_id).unwrap();
+    assert_eq!(generation.output[0]["text"], "hello");
+    assert_eq!(generation.model.as_deref(), Some("fixture-model"));
+    assert_eq!(generation.usage["input_cached"], 3);
+    assert_eq!(generation.usage["input_cache_write"], 2);
+    assert_eq!(generation.start_ns, parse_time(&json!(at + 1)).unwrap());
+    assert_eq!(
+        rows.iter()
+            .filter_map(|row| usage_total(&row.usage))
+            .sum::<i64>(),
+        14
+    );
+    let call = rows.iter().find(|row| row.name == "read").unwrap();
+    let result = rows
+        .iter()
+        .find(|row| row.parent_id.as_ref() == Some(&call.id))
+        .unwrap();
+    assert_eq!(call.input["path"], "fixture.txt");
+    assert_eq!(result.output, "file data");
+    assert_eq!(result.level, "ERROR");
+    assert_eq!(
+        store
+            .trace(DEFAULT_PROJECT, &trace_id)
+            .unwrap()
+            .unwrap()
+            .end_ns,
+        parse_time(&json!(at + 12)).unwrap()
+    );
+    assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 2);
+}
+
+#[test]
+fn codex_turn_spans_link_tools_across_cursor_commits_and_turn_changes() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("confuse.sqlite");
+    let root = temp.path().join("codex");
+    let wire = root.join("sessions/rollout-fixture.jsonl");
+    let item = |payload| json!({"type":"response_item","timestamp":TIME,"payload":payload});
+    let turn = |id| json!({"type":"event_msg","timestamp":TIME,"payload":{"type":"task_started","turn_id":id}});
+    lines(
+        &wire,
+        &[
+            json!({"type":"session_meta","timestamp":TIME,"payload":{"id":"codex-fixture"}}),
+            turn("first"),
+            item(json!({"type":"message","role":"user","content":"hello"})),
+            item(
+                json!({"type":"custom_tool_call","id":"explicit-id","call_id":"custom","name":"exec","input":"fixture input"}),
+            ),
+            item(
+                json!({"type":"function_call","call_id":"function","name":"lookup","arguments":"{}"}),
+            ),
+        ],
+    );
+    {
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store);
+        collector
+            .select(
+                DEFAULT_PROJECT,
+                &[Selection {
+                    agent: Agent::Codex,
+                    root,
+                    history: true,
+                }],
+            )
+            .unwrap();
+        collector.update(DEFAULT_PROJECT).unwrap();
+    }
+    lines(
+        &wire,
+        &[
+            turn("second"),
+            item(json!({"type":"message","role":"user","content":"next"})),
+            item(
+                json!({"type":"custom_tool_call_output","id":"result-id","call_id":"custom","output":"exec output"}),
+            ),
+            item(
+                json!({"type":"function_call_output","call_id":"function","output":"lookup output"}),
+            ),
+            item(
+                json!({"type":"function_call_output","call_id":"missing","output":"orphan output"}),
+            ),
+            item(json!({"type":"message","role":"assistant","content":"second answer"})),
+        ],
+    );
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector.update(DEFAULT_PROJECT).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (traces, count) = store
+        .traces(DEFAULT_PROJECT, &TraceFilter::default(), 10, 0)
+        .unwrap();
+    assert_eq!(count, 2);
+    for trace in traces {
+        let (rows, _) = store
+            .observations(DEFAULT_PROJECT, Some(&trace.id), None, 20, 0)
+            .unwrap();
+        let roots: Vec<_> = rows.iter().filter(|row| row.parent_id.is_none()).collect();
+        assert_eq!(roots.len(), 1);
+        let root = roots[0];
+        assert_eq!(root.kind, "SPAN");
+        assert_eq!(root.input, trace.input);
+        assert_eq!(root.output, trace.output);
+        if trace.input == "hello" {
+            assert_eq!(rows.len(), 6);
+            for (name, output) in [("exec", "exec output"), ("lookup", "lookup output")] {
+                let call = rows.iter().find(|row| row.name == name).unwrap();
+                let result = rows.iter().find(|row| row.output == output).unwrap();
+                assert_eq!(call.parent_id.as_ref(), Some(&root.id));
+                assert_eq!(result.parent_id.as_ref(), Some(&call.id));
+            }
+        } else {
+            assert_eq!(trace.output, "second answer");
+            assert_eq!(rows.len(), 4);
+            assert!(
+                rows.iter()
+                    .filter(|row| row.id != root.id)
+                    .all(|row| row.parent_id.as_ref() == Some(&root.id))
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_upgrade_repairs_observations_without_original_rollouts() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("confuse.sqlite");
+    let trace = Trace {
+        id: "codex-trace".to_owned(),
+        session_id: Some("codex:archived".to_owned()),
+        source: "Codex".to_owned(),
+        start_ns: 100,
+        end_ns: 200,
+        ..Default::default()
+    };
+    let observation = |id: &str, call: &str, parent: Option<&str>| Observation {
+        id: id.to_owned(),
+        trace_id: trace.id.clone(),
+        parent_id: parent.map(str::to_owned),
+        kind: "TOOL".to_owned(),
+        start_ns: 110,
+        metadata: json!({"toolCallId":call}),
+        ..Default::default()
+    };
+    {
+        let store = Store::open(&db).unwrap();
+        let rows = [
+            observation("old-call", "linked", None),
+            observation("old-result", "linked", Some("wrong-id")),
+            observation("unmatched-result", "missing", Some("another-wrong-id")),
+        ];
+        store
+            .ingest(
+                DEFAULT_PROJECT,
+                &rows
+                    .into_iter()
+                    .map(|obs| Record {
+                        trace: trace.clone(),
+                        observation: Some(obs),
+                        root: false,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        store
+            .ingest(
+                DEFAULT_PROJECT,
+                &[Record {
+                    trace: Trace {
+                        id: "sdk-trace".to_owned(),
+                        source: "SDK".to_owned(),
+                        ..trace.clone()
+                    },
+                    observation: Some(Observation {
+                        id: "sdk-root".to_owned(),
+                        trace_id: "sdk-trace".to_owned(),
+                        ..Default::default()
+                    }),
+                    root: true,
+                }],
+            )
+            .unwrap();
+    }
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "DELETE FROM settings WHERE key='agent:codex:turn-spans'",
+            [],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let store = Store::open(&db).unwrap();
+        let (rows, count) = store
+            .observations(DEFAULT_PROJECT, Some(&trace.id), None, 10, 0)
+            .unwrap();
+        assert_eq!(count, 4);
+        let find = |id| rows.iter().find(|row| row.id == id).unwrap();
+        let span = rows.iter().find(|row| row.parent_id.is_none()).unwrap();
+        assert_eq!(
+            (span.kind.as_str(), span.start_ns, span.end_ns),
+            ("SPAN", 100, 200)
+        );
+        assert_eq!(find("old-call").parent_id.as_ref(), Some(&span.id));
+        assert_eq!(find("old-result").parent_id.as_deref(), Some("old-call"));
+        assert_eq!(find("unmatched-result").parent_id.as_ref(), Some(&span.id));
+        let (sdk, count) = store
+            .observations(DEFAULT_PROJECT, Some("sdk-trace"), None, 10, 0)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(sdk[0].id, "sdk-root");
+        assert!(sdk[0].parent_id.is_none());
+    }
 }

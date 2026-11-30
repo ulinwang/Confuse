@@ -1,3 +1,5 @@
+mod kimi;
+
 use super::Agent;
 use crate::model::{Observation, Record, Trace, parse_time, stable_id};
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,11 @@ pub struct Session {
     kimi_step: u64,
     kimi_output: String,
     kimi_usage: Value,
+    #[serde(default)]
+    kimi_wire: kimi::Wire,
     codex_usage_total: Value,
+    #[serde(default)]
+    codex_tool_ids: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -25,6 +31,8 @@ struct Event {
     turn: Option<String>,
     label: Option<String>,
     model: Option<String>,
+    start_ns: Option<i64>,
+    input: Option<Value>,
     content: Value,
     usage: Value,
     cost: Value,
@@ -67,15 +75,18 @@ impl Session {
             .or_else(|| line["message"].get("timestamp"))
             .and_then(parse_time)
             .unwrap_or(received);
+        let kimi_wire = agent == Agent::KimiCode
+            && line["type"].as_str().is_some_and(|kind| kind.contains('.'));
         let event = match agent {
             Agent::Pi | Agent::ClaudeCode => self.message(agent, line)?,
             Agent::Codex => self.codex(line)?,
-            Agent::KimiCode => self.kimi(line)?,
+            Agent::KimiCode if kimi_wire => self.kimi_wire(line, index, time)?,
+            Agent::KimiCode => self.kimi_legacy(line)?,
             Agent::DeepSeekHarness => self.dsh(line)?,
         };
         let id = event.id.unwrap_or_else(|| index.to_string());
         let kind = match event.role {
-            "user" => "EVENT",
+            "user" | "turn_end" => "EVENT",
             "assistant" => "GENERATION",
             "tool" => "TOOL",
             "usage" => "GENERATION",
@@ -101,8 +112,12 @@ impl Session {
                     self.turn.clone()
                 }
             });
-        self.turn = turn.clone();
-        self.entry_turns.insert(id.clone(), turn.clone());
+        if agent != Agent::Codex || event.metadata["toolResult"] != true || self.turn.is_empty() {
+            self.turn = turn.clone();
+        }
+        if event.role != "turn_end" {
+            self.entry_turns.insert(id.clone(), turn.clone());
+        }
         if event.role == "user" {
             self.inputs
                 .insert(turn.clone(), (event.content.clone(), time));
@@ -111,25 +126,31 @@ impl Session {
             .inputs
             .get(&turn)
             .cloned()
-            .unwrap_or((Value::Null, time));
+            .unwrap_or((Value::Null, event.start_ns.unwrap_or(time)));
         let session = if self.id.is_empty() {
-            fallback_id
+            if kimi_wire {
+                kimi::session_id(fallback_id)
+            } else {
+                fallback_id
+            }
         } else {
             &self.id
         };
+        let scope = if kimi_wire { fallback_id } else { session };
         let session_id = format!("{}:{session}", agent.id());
-        let trace_id = stable_id(&[agent.id(), session, &turn], 16);
-        let observation_id = stable_id(&[agent.id(), session, &id], 8);
+        let trace_id = stable_id(&[agent.id(), scope, &turn], 16);
+        let observation_id = stable_id(&[agent.id(), scope, &id], 8);
         let parent = event
             .parent
-            .map(|value| stable_id(&[agent.id(), session, &value], 8));
+            .map(|value| stable_id(&[agent.id(), scope, &value], 8))
+            .or_else(|| (agent == Agent::Codex).then(|| super::codex::turn_span_id(&trace_id)));
         let label = event.label.unwrap_or_else(|| match event.role {
             "user" => "User message".to_owned(),
             "tool" => "Tool".to_owned(),
             "usage" => "Token usage".to_owned(),
             _ => "Model response".to_owned(),
         });
-        let output = if matches!(event.role, "user" | "usage") {
+        let output = if matches!(event.role, "user" | "usage" | "turn_end") {
             Value::Null
         } else {
             event.content
@@ -153,7 +174,7 @@ impl Session {
             received_ns: received,
             ..Default::default()
         };
-        let observation = Observation {
+        let observation = (event.role != "turn_end").then(|| Observation {
             id: observation_id,
             trace_id,
             parent_id: parent,
@@ -168,26 +189,28 @@ impl Session {
             .to_owned(),
             status_message: event.error,
             environment: "default".to_owned(),
-            input: if event.role == "assistant" || event.role == "user" {
-                input
-            } else {
-                Value::Null
-            },
+            input: event
+                .input
+                .unwrap_or(if matches!(event.role, "assistant" | "user") {
+                    input
+                } else {
+                    Value::Null
+                }),
             output,
             metadata: event.metadata,
             usage: event.usage,
             cost: event.cost,
-            start_ns: if event.role == "assistant" {
+            start_ns: event.start_ns.unwrap_or(if event.role == "assistant" {
                 start
             } else {
                 time
-            },
+            }),
             end_ns: time.max(start),
             ..Default::default()
-        };
+        });
         Some(Record {
             trace,
-            observation: Some(observation),
+            observation,
             root: matches!(event.role, "user" | "assistant"),
         })
     }
@@ -324,25 +347,41 @@ impl Session {
                         .get("content")
                         .or_else(|| payload.get("output"))
                         .or_else(|| payload.get("arguments"))
+                        .or_else(|| payload.get("input"))
                         .unwrap_or(&Value::Null),
                 );
-                let id = string(payload, "id")
-                    .or_else(|| string(payload, "call_id").map(|call| format!("{kind}:{call}")));
-                let parent = kind
-                    .ends_with("_output")
-                    .then(|| {
-                        string(payload, "call_id")
-                            .map(|id| format!("{}:{id}", kind.trim_end_matches("_output")))
-                    })
-                    .flatten();
+                let call_id = payload["call_id"].as_str().filter(|id| !id.is_empty());
+                let raw_id = string(payload, "id");
+                let id = raw_id
+                    .clone()
+                    .or_else(|| call_id.map(|call| format!("{kind}:{call}")));
+                let result_kind = kind.strip_suffix("_output");
+                let parent = result_kind.zip(call_id).map(|(kind, call)| {
+                    let key = format!("{kind}:{call}");
+                    self.codex_tool_ids.get(&key).cloned().unwrap_or(key)
+                });
+                if role == "tool"
+                    && result_kind.is_none()
+                    && let (Some(call), Some(raw_id)) = (call_id, raw_id)
+                {
+                    self.codex_tool_ids.insert(format!("{kind}:{call}"), raw_id);
+                }
+                let turn = parent
+                    .as_ref()
+                    .and_then(|id| self.entry_turns.get(id).cloned())
+                    .or_else(|| (!self.turn.is_empty()).then(|| self.turn.clone()));
+                let mut metadata = json!({"toolCallId":payload.get("call_id")});
+                if result_kind.is_some() {
+                    metadata["toolResult"] = json!(true);
+                }
                 Some(Event {
                     role,
                     id,
                     parent,
-                    turn: (!self.turn.is_empty()).then(|| self.turn.clone()),
+                    turn,
                     label: string(payload, "name"),
                     content,
-                    metadata: json!({"toolCallId":payload.get("call_id")}),
+                    metadata,
                     ..Default::default()
                 })
             }
@@ -350,7 +389,7 @@ impl Session {
         }
     }
 
-    fn kimi(&mut self, line: &Value) -> Option<Event> {
+    fn kimi_legacy(&mut self, line: &Value) -> Option<Event> {
         let wire = line
             .get("message")
             .filter(|v| v.get("type").is_some())

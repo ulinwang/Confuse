@@ -98,6 +98,13 @@ test("tRPC keeps query dates and refuses mutations over GET or a foreign origin"
   assert.equal(calls[1].value.procedure, "evalsV2.rules.listForExperimentDataset");
   assert.equal((await request("evalsV2.private.unregistered", { projectId: "local" })).status, 501);
   assert.equal(calls.length, 2);
+  assert.equal((await request("events.topicsTranscriptByTraceId", { projectId: "local", traceId: "fixture" })).status, 200);
+  assert.equal((await request("scores.upsertCorrection", { projectId: "local" })).status, 405);
+  assert.equal((await request("scores.upsertCorrection", null, {
+    method: "POST",
+    body: JSON.stringify({ json: { projectId: "local", traceId: "fixture", value: "corrected" } }),
+  })).status, 200);
+  assert.equal(calls[3].value.procedure, "scores.upsertCorrection");
 });
 
 test("prompt history retains both its comment-count Map and version dates", async () => {
@@ -115,5 +122,25 @@ test("prompt history retains both its comment-count Map and version dates", asyn
   assert.deepEqual((await response.json()).result.data, {
     json: data,
     meta: { v: 1, values: { "promptVersions.0.createdAt": ["Date"], commentCounts: ["map"] } },
+  });
+});
+
+test("session cost annotations use the upstream Decimal transformer alongside dates", async () => {
+  const data = [{ inputCost: "0.125", outputCost: "0", totalCost: "0.125", minTimestamp: "2026-11-25T01:00:00.000Z" }];
+  const handle = workspaceApi({ async request() {
+    return { data, dates: ["0.minTimestamp"], decimals: ["0.inputCost", "0.outputCost", "0.totalCost"] };
+  } }, {});
+  const url = new URL("confuse-ui://workspace/api/trpc/sessions.metricsFromEvents");
+  url.searchParams.set("input", JSON.stringify({ json: { projectId: "local", sessionIds: ["fixture"] } }));
+  const response = await handle(new Request(url), url);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).result.data, {
+    json: data,
+    meta: { v: 1, values: {
+      "0.minTimestamp": ["Date"],
+      "0.inputCost": [["custom", "decimal.js"]],
+      "0.outputCost": [["custom", "decimal.js"]],
+      "0.totalCost": [["custom", "decimal.js"]],
+    } },
   });
 });

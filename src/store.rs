@@ -65,7 +65,9 @@ impl Store {
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],
         )?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        let store = Self(Arc::new(Mutex::new(conn)));
+        crate::agents::codex::migrate_turn_spans(&store)?;
+        Ok(store)
     }
 
     pub(crate) fn access<T>(&self, action: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -340,15 +342,33 @@ impl Store {
                     trace.start_ns,trace.received_ns,serde_json::to_string(&trace)?],
             )?;
             if let Some(obs) = &record.observation {
-                tx.execute(
-                    "INSERT INTO observations(project, trace, id, parent, kind, start_ns, data)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7)
-                     ON CONFLICT(project,trace,id) DO UPDATE SET parent=excluded.parent,kind=excluded.kind,
-                     start_ns=excluded.start_ns,data=excluded.data",
-                    params![project,trace.id,obs.id,obs.parent_id,obs.kind,obs.start_ns,serde_json::to_string(obs)?],
-                )?;
+                Self::write_observation(tx, project, &trace.id, obs)?;
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn write_observation(
+        tx: &Transaction,
+        project: &str,
+        trace: &str,
+        obs: &Observation,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO observations(project, trace, id, parent, kind, start_ns, data)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(project,trace,id) DO UPDATE SET parent=excluded.parent,kind=excluded.kind,
+             start_ns=excluded.start_ns,data=excluded.data",
+            params![
+                project,
+                trace,
+                obs.id,
+                obs.parent_id,
+                obs.kind,
+                obs.start_ns,
+                serde_json::to_string(obs)?
+            ],
+        )?;
         Ok(())
     }
 
@@ -480,8 +500,7 @@ impl Store {
     }
 
     pub fn put_score(&self, project: &str, mut data: Value) -> Result<Value> {
-        let name = data
-            .get("name")
+        data.get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.trim().is_empty())
             .context("score requires name")?;
@@ -490,10 +509,6 @@ impl Store {
             .filter(|value| value.is_number() || value.is_string() || value.is_boolean())
             .context("score requires a score value")?
             .clone();
-        let trace = data
-            .get("traceId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let id = data
             .get("id")
             .and_then(Value::as_str)
@@ -511,7 +526,6 @@ impl Store {
                 "CATEGORICAL"
             })
             .to_owned();
-        let name = name.to_owned();
         let now = now_ns();
         data["id"] = json!(id);
         data["dataType"] = json!(kind);
@@ -522,12 +536,23 @@ impl Store {
         if (kind == "CATEGORICAL" || kind == "TEXT") && data["stringValue"].is_null() {
             data["stringValue"] = value;
         }
-        self.access(|conn| {
-            conn.execute("INSERT INTO scores(project,id,trace,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)
-                ON CONFLICT(project,id) DO UPDATE SET trace=excluded.trace,name=excluded.name,data=excluded.data",
-                params![project,id,trace,name,now,serde_json::to_string(&data)?])?;
-            Ok(data)
-        })
+        self.access(|conn| Self::write_score(conn, project, &data, now))?;
+        Ok(data)
+    }
+
+    pub(crate) fn write_score(
+        conn: &Connection,
+        project: &str,
+        data: &Value,
+        created_ns: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO scores(project,id,trace,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(project,id) DO UPDATE SET trace=excluded.trace,name=excluded.name,data=excluded.data",
+            params![project,data["id"].as_str(),data["traceId"].as_str(),data["name"].as_str(),
+                created_ns,serde_json::to_string(data)?],
+        )?;
+        Ok(())
     }
 
     pub fn scores(

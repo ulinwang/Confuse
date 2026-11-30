@@ -1,3 +1,4 @@
+pub(crate) mod codex;
 mod discover;
 mod normalize;
 
@@ -102,6 +103,8 @@ struct Cursor {
     snapshot_modified: i64,
     compressed: bool,
     caught_up: bool,
+    #[serde(default)]
+    kimi_wire_history: bool,
     session: Session,
 }
 
@@ -110,6 +113,7 @@ struct Counts {
     files: usize,
     records: usize,
     skipped: usize,
+    replayed: bool,
 }
 
 struct Candidate {
@@ -170,7 +174,7 @@ impl Collector {
     pub fn update(&self, project: &str) -> Result<()> {
         for source in self.sources(project)?.into_iter().filter(|s| s.active) {
             let result = self.collect_source(project, &source);
-            if source.pending {
+            if source.pending || result.as_ref().is_ok_and(|counts| counts.replayed) {
                 self.finish_initial(project, &source, result)?;
             } else if result.is_err() || result.as_ref().is_ok_and(|counts| counts.skipped > 0) {
                 self.store.notify(
@@ -268,6 +272,11 @@ impl Collector {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
+        let kimi_history = agent == Agent::KimiCode && source.selection.history;
+        let mut replay = kimi_history && persistent.is_some() && !cursor.kimi_wire_history;
+        if replay {
+            cursor = Cursor::default();
+        }
         let same_inode = cursor.device == metadata.dev() && cursor.inode == metadata.ino();
         if same_inode
             && cursor.caught_up
@@ -291,7 +300,7 @@ impl Collector {
         let mut observed_lines = if seekable { cursor.lines } else { 0 };
         let mut observed_bytes = if seekable { cursor.bytes } else { 0 };
         let prev_line = cursor.lines;
-        let mut position_is_prefix = !seekable && persistent.is_some();
+        let mut position_is_prefix = !seekable && persistent.is_some() && !replay;
         if !seekable && !file.compressed && same_inode && cursor.bytes > len {
             cursor = Cursor::default();
             position_is_prefix = false;
@@ -302,6 +311,7 @@ impl Collector {
         cursor.snapshot_len = len;
         cursor.snapshot_modified = modified;
         cursor.caught_up = false;
+        cursor.kimi_wire_history |= kimi_history;
         let mut records = Vec::new();
         let mut line = Vec::new();
         let mut processed = 0;
@@ -372,7 +382,8 @@ impl Collector {
             if processed >= ROWS_PER_TRANSACTION && !capture_baseline {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
-                self.commit(project, source, file, &cursor, &records)?;
+                self.commit(project, source, file, &cursor, &records, replay)?;
+                counts.replayed |= std::mem::take(&mut replay);
                 counts.records += records.len();
                 records.clear();
                 processed = 0;
@@ -384,8 +395,9 @@ impl Collector {
             // A rewrite with fewer complete rows is ambiguous. Retain the logical watermark.
             counts.skipped += 1;
         }
+        self.commit(project, source, file, &cursor, &records, replay)?;
         counts.records += records.len();
-        self.commit(project, source, file, &cursor, &records)?;
+        counts.replayed |= replay;
         Ok(())
     }
 
@@ -396,6 +408,7 @@ impl Collector {
         file: &Candidate,
         cursor: &Cursor,
         records: &[Record],
+        replay: bool,
     ) -> Result<()> {
         let agent = source.selection.agent.id();
         let root = source.selection.root.to_string_lossy();
@@ -411,7 +424,17 @@ impl Collector {
             if !active {
                 return Ok(());
             }
-            Store::write_records(tx, project, records)?;
+            if replay {
+                tx.execute(
+                    "UPDATE agent_sources SET pending=1 WHERE project=?1 AND agent=?2 AND root=?3",
+                    params![project, agent, root],
+                )?;
+            }
+            if source.selection.agent == Agent::Codex {
+                codex::write_records(tx, project, records)?;
+            } else {
+                Store::write_records(tx, project, records)?;
+            }
             tx.execute(
                 "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(project,agent,root,stream) DO UPDATE SET data=excluded.data",

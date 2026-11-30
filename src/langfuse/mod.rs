@@ -116,7 +116,7 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
     let input = &payload["input"];
     let result = execute(store, name, input).await;
     Ok(match result {
-        Ok(data) => {
+        Ok(mut data) => {
             let mut dates = Vec::new();
             // Agent graph consumers take the wire timestamps as ISO strings.
             if !matches!(
@@ -146,7 +146,12 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
             } else {
                 users::bigint_fields(name, &data)
             };
-            json!({ "bigints":bigints, "data": data, "dates": dates })
+            let decimals = if matches!(name, "sessions.metrics" | "sessions.metricsFromEvents") {
+                tracing::serialize_session_costs(&mut data)
+            } else {
+                Vec::new()
+            };
+            json!({ "bigints":bigints, "data": data, "dates": dates, "decimals": decimals })
         }
         Err(error) => {
             let code = error
