@@ -1,28 +1,22 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, createElement, Fragment, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { isWorkspaceLanguage, type Locale, localeStorageKey, systemLanguage } from "./locale.mjs";
+import { createLocaleHelpers } from "./i18n/messages.mjs";
 import { invoke } from "./native";
-import simplifiedChinese from "./messages.zh-CN.json";
 
-type Substitutions = Record<string, string | number>;
-type DesktopLocale = {
+type Message = string | { key?: string; one: string; other: string };
+type RichSubstitutions = Record<string, ReactNode>;
+type DesktopLocale = ReturnType<typeof createLocaleHelpers> & {
   locale: Locale;
   selectLanguage: (language: string) => void;
-  t: (text: string, substitutions?: Substitutions) => string;
+  rich: (message: Message, substitutions?: RichSubstitutions) => ReactNode[];
+  link: (href: string, label: ReactNode, props?: Record<string, unknown>) => ReactNode;
 };
+type LocaleContextValue = Pick<DesktopLocale, "locale" | "selectLanguage">;
 
-const chinese: Readonly<Record<string, string>> = simplifiedChinese;
-const LocaleContext = createContext<DesktopLocale>({
+const LocaleContext = createContext<LocaleContextValue>({
   locale: "en",
   selectLanguage: () => {},
-  t: (text, substitutions) => translate("en", text, substitutions),
 });
-
-function translate(locale: Locale, text: string, substitutions?: Substitutions) {
-  const message = locale === "zh-CN" && Object.hasOwn(chinese, text) ? chinese[text] : text;
-  return substitutions
-    ? message.replace(/\{(\w+)\}/g, (match, key: string) => String(substitutions[key] ?? match))
-    : message;
-}
 
 export function DesktopLocaleProvider({ children }: { children: ReactNode }) {
   const [stored, setStored] = useState<Locale>();
@@ -52,11 +46,18 @@ export function DesktopLocaleProvider({ children }: { children: ReactNode }) {
     setStored(language);
   }, []);
 
-  const t = useCallback((text: string, substitutions?: Substitutions) =>
-    translate(locale, text, substitutions), [locale]);
-  return <LocaleContext.Provider value={{ locale, selectLanguage, t }}>{children}</LocaleContext.Provider>;
+  return <LocaleContext.Provider value={{ locale, selectLanguage }}>{children}</LocaleContext.Provider>;
 }
 
-export function useDesktopLocale() {
-  return useContext(LocaleContext);
+export function useDesktopLocale(domain?: string): DesktopLocale {
+  const { locale, selectLanguage } = useContext(LocaleContext);
+  const helpers = useMemo(() => createLocaleHelpers(locale, { domain }), [locale, domain]);
+  const rich = useCallback((message: Message, substitutions?: RichSubstitutions) =>
+    helpers.rich(message, substitutions).map((part, index) =>
+      typeof part === "string" || typeof part === "number"
+        ? part
+        : createElement(Fragment, { key: index }, part)), [helpers]);
+  const link = useCallback((href: string, label: ReactNode, props: Record<string, unknown> = {}) =>
+    createElement("a", { ...props, href }, label), []);
+  return { locale, selectLanguage, ...helpers, rich, link };
 }

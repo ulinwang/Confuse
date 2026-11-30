@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { stageSource } from "./source.mjs";
 import { bundleTranscript } from "./transcript.mjs";
+import { runLocalizationAdapters } from "./localization/adapters.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const workspace = path.join(root, ".workspace");
@@ -203,14 +204,9 @@ replace(appShellUserMenu, '        onCloseAutoFocus={onCloseAutoFocus}', `      
         }}`);
 
 const authenticatedLayout = path.join(src, "components/layouts/app-layout/variants/AuthenticatedLayout.tsx");
-write(authenticatedLayout, 'import { useDesktopControls } from "@/src/confuse/DesktopControls";\nimport { useDesktopLocale } from "@/src/confuse/DesktopLocale";\nimport { languages } from "@/src/confuse/locale.mjs";\n' + read(authenticatedLayout));
-replace(authenticatedLayout, '  const userMenuItems: UserNavigationItem[] = [', `  const { locale, selectLanguage, t } = useDesktopLocale();
-  const { unread, requestAccountPanel } = useDesktopControls();
+write(authenticatedLayout, 'import { useDesktopControls } from "@/src/confuse/DesktopControls";\n' + read(authenticatedLayout));
+replace(authenticatedLayout, '  const userMenuItems: UserNavigationItem[] = [', `  const { unread, requestAccountPanel } = useDesktopControls();
   const userMenuItems: UserNavigationItem[] = [`);
-replace(authenticatedLayout, '      name: "Settings",\n      href:', '      name: "Settings",\n      content: t("Settings"),\n      href:');
-for (const [label, indent] of [["View mode", 12], ["Feature preview", 12], ["V4 migration", 12]]) {
-  replace(authenticatedLayout, `name: "${label}",`, `name: "${label}",\n${" ".repeat(indent)}content: t("${label}"),`);
-}
 replace(authenticatedLayout, '      content: <ThemeToggle />,\n    },', `      content: <ThemeToggle />,
     },
     {
@@ -242,11 +238,6 @@ replace(authenticatedLayout, '      content: <ThemeToggle />,\n    },', `      c
       content: t("Connect Agents"),
       onClick: () => requestAccountPanel("setup"),
     },`);
-replace(authenticatedLayout, '      onClick: () => {\n        capture("app_shell:variant_switched"', `      content: t(otherShellVariant === "classic" ? "Switch to classic navigation" : "Try the new navigation"),
-      onClick: () => {
-        capture("app_shell:variant_switched"`);
-replace(authenticatedLayout, '{ type: "action" as const, name: "Sign out", onClick: onSignOut }', '{ type: "action" as const, name: "Sign out", content: t("Sign out"), onClick: onSignOut }');
-
 const userMenu = path.join(src, "components/nav/UserMenuItems.tsx");
 replace(userMenu, '  DropdownMenuItem,\n', '  DropdownMenuItem,\n  DropdownMenuRadioGroup,\n  DropdownMenuRadioItem,\n');
 replace(userMenu, '      subItems: UserNavigationLeafItem[];\n    });', `      subItems: UserNavigationLeafItem[];
@@ -280,95 +271,10 @@ replace(dropdownMenu, '<span className="size-2 rounded-full bg-current" aria-hid
   '<span className="block size-2 rounded-full bg-current" aria-hidden />');
 
 const designsDialog = path.join(src, "components/design-system/Dialog/Dialog.tsx");
-localeHook(designsDialog);
 replace(designsDialog, '  closeLabel?: string;', '  closeLabel?: string;\n  onCloseAutoFocus?: (event: Event) => void;');
 replace(designsDialog, '  closeLabel,', '  closeLabel,\n  onCloseAutoFocus,');
-replace(designsDialog, '  const container = useLayerContainer("modal");', '  const { t } = useDesktopLocale();\n  const container = useLayerContainer("modal");');
 replace(designsDialog, '        onOpenAutoFocus={(event)', '        onCloseAutoFocus={onCloseAutoFocus}\n        onOpenAutoFocus={(event)');
-replace(designsDialog, '<span className="sr-only">Close</span>', '<span className="sr-only">{t("Close")}</span>');
-replace(designsDialog, 'text={closeLabel ?? "Cancel"}', 'text={closeLabel ?? t("Cancel")}');
-
-function localeHook(file) {
-  const code = read(file);
-  const firstImport = code.indexOf("import ");
-  if (firstImport === -1) throw new Error("Missing import in " + path.relative(src, file));
-  write(file, code.slice(0, firstImport) + 'import { useDesktopLocale } from "@/src/confuse/DesktopLocale";\n' + code.slice(firstImport));
-}
-
-const themeToggle = path.join(src, "features/theming/ThemeToggle.tsx");
-localeHook(themeToggle);
-replace(themeToggle, 'export function ThemeToggle() {', 'export function ThemeToggle() {\n  const { t } = useDesktopLocale();');
-replace(themeToggle, '>Theme</span>', '>{t("Theme")}</span>');
-for (const label of ["Light mode", "Dark mode", "System mode"]) {
-  replace(themeToggle, `title="${label}"`, `title={t("${label}")}`);
-}
-
-const classicNavigation = path.join(src, "components/nav/NavMain.tsx");
-localeHook(classicNavigation);
-replace(classicNavigation, '  const { state, isMobile } = useSidebar();', '  const { t } = useDesktopLocale();\n  const { state, isMobile } = useSidebar();');
-replace(classicNavigation, '              {group}', '              {t(group)}');
-replace(classicNavigation, '  if (item.menuNode)', '  const { t } = useDesktopLocale();\n  if (item.menuNode)');
-replace(classicNavigation, 'tooltip={item.title}', 'tooltip={t(item.title)}');
-replace(classicNavigation, 'function NavItemContent({ item }: { item: NavMainItem }) {', 'function NavItemContent({ item }: { item: NavMainItem }) {\n  const { t } = useDesktopLocale();');
-replace(classicNavigation, 'title={item.title}', 'title={t(item.title)}');
-replace(classicNavigation, '            {item.title}', '            {t(item.title)}');
-replace(classicNavigation, '<span>{item.title}</span>', '<span>{t(item.title)}</span>');
-
-const sidebarNavigation = path.join(src, "features/app-shell/components/SidebarNavigation.tsx");
-localeHook(sidebarNavigation);
-replace(sidebarNavigation, '  const headingId = useId();', '  const { t } = useDesktopLocale();\n  const headingId = useId();');
-replace(sidebarNavigation, '          {title}\n          {ROUTE_GROUP_BADGES', '          {t(title)}\n          {ROUTE_GROUP_BADGES');
-replace(sidebarNavigation, '  const { close } = useAppShellSidebarActions();', '  const { t } = useDesktopLocale();\n  const { close } = useAppShellSidebarActions();');
-replace(sidebarNavigation, 'aria-label={`${item.title}: ${item.disabledReason}`}', 'aria-label={`${t(item.title)}: ${item.disabledReason}`}');
-replace(sidebarNavigation, '              label={item.title}', '              label={t(item.title)}');
-replace(sidebarNavigation, '      label={item.title}', '      label={t(item.title)}');
-
-for (const file of ["SidebarExpansionToggle", "SidebarBorderToggle"]) {
-  const toggle = path.join(src, `features/app-shell/components/${file}.tsx`);
-  localeHook(toggle);
-  replace(toggle, '  const label = isExpanded ? "Collapse sidebar" : "Expand sidebar";',
-    '  const { t } = useDesktopLocale();\n  const label = t(isExpanded ? "Collapse sidebar" : "Expand sidebar");');
-}
-const classicToggle = path.join(src, "components/ui/sidebar.tsx");
-localeHook(classicToggle);
-const classicToggleContent = read(classicToggle).split('  const { toggleSidebar } = useSidebar();');
-if (classicToggleContent.length !== 3) throw new Error("Langfuse classic sidebar toggle entries changed");
-write(classicToggle, classicToggleContent.join('  const { t } = useDesktopLocale();\n  const { toggleSidebar } = useSidebar();'));
-replace(classicToggle, '<span className="sr-only">Toggle Sidebar</span>', '<span className="sr-only">{t("Toggle Sidebar")}</span>');
-replace(classicToggle, 'aria-label="Toggle Sidebar"', 'aria-label={t("Toggle Sidebar")}');
-replace(classicToggle, 'title="Toggle Sidebar"', 'title={t("Toggle Sidebar")}');
-
-// Mark the static section headings at their definitions so names of saved records stay intact.
-const pageHeader = path.join(src, "components/layouts/page-header.tsx");
-localeHook(pageHeader);
-replace(pageHeader, '  title: string;\n  breadcrumb?', '  title: string;\n  translateTitle?: boolean;\n  breadcrumb?');
-replace(pageHeader, '  title,\n  itemType,', '  title,\n  translateTitle,\n  itemType,');
-replace(pageHeader, '  const appNavigation = useAppNavigation();', '  const { t } = useDesktopLocale();\n  const appNavigation = useAppNavigation();');
-replace(pageHeader, '                    title={title}', '                    title={translateTitle ? t(title) : title}');
-const mobileTitle = path.join(src, "components/layouts/MobilePageTitle.tsx");
-localeHook(mobileTitle);
-replace(mobileTitle, '  const {\n    title,', '  const { t } = useDesktopLocale();\n  const {\n    title: sourceTitle,\n    translateTitle,');
-replace(mobileTitle, '  } = headerProps;', '  } = headerProps;\n  const title = translateTitle ? t(sourceTitle) : sourceTitle;');
-for (const [file, title] of [
-  ["dashboard/ProjectHomePage", "Home"], ["dashboard/DashboardsPage", "Dashboards"],
-  ["monitors/pages/ListMonitorsPage", "Alerts"], ["traces/TracesPage", "Tracing"],
-  ["tracing-tables/observations/ObservationsPage", "Tracing"], ["sessions/SessionsPage", "Sessions"],
-  ["users/UsersPage", "Users"], ["topics/TopicsPage", "Topics"], ["prompts/PromptsPage", "Prompts"],
-  ["skills/components/SkillsPage", "Skills"], ["datasets/DatasetsPage", "Datasets"],
-  ["experiments/ExperimentsPage", "Experiments"], ["evals/pages/EvaluatorsPage", "Evaluators"],
-  ["evals/pages/TemplatesPage", "Evaluators"], ["evals/v2/pages/EvaluatorsPage", "Evaluators"],
-  ["scores/ScoresPage", "Scores"], ["scores/ScoresAnalyticsPage", "Scores"],
-  ["playground/page/PlaygroundPage", "Playground"], ["settings/SettingsPage", "Settings"],
-]) {
-  const page = path.join(src, `features/${file}.tsx`);
-  const source = read(page);
-  const term = `title: "${title}"`;
-  if (!source.includes(term)) throw new Error("Missing section heading in " + path.relative(src, page));
-  write(page, source.replaceAll(term, `${term}, translateTitle: true`));
-}
-
 const accountSettings = path.join(src, "features/account/AccountSettingsPage.tsx");
-localeHook(accountSettings);
 removeBetween(accountSettings, 'import {\n  Dialog,\n', 'import { useSession }');
 for (const importName of ["SettingsDangerZone", "Link", "showErrorToast", "signOutCleanly", "ConfirmationDialogController", "classifyTrpcToastError"]) {
   const line = read(accountSettings).split("\n").find(line => line.startsWith(`import { ${importName} }`) || line.startsWith(`import ${importName} from`));
@@ -381,11 +287,6 @@ removeBetween(accountSettings, 'export function useAccountSettingsPages()', '  {
 replace(accountSettings, '  {\n    title: "General",', 'export function useAccountSettingsPages(): AccountSettingsPage[] {\n  return [{\n    title: "General",');
 removeBetween(accountSettings, '    content: (\n', '  },\n];');
 replace(accountSettings, '  },\n];', '    content: <UpdateDisplayName />,\n  }];\n}');
-replace(accountSettings, 'function UpdateDisplayName() {', 'function UpdateDisplayName() {\n  const { t } = useDesktopLocale();');
-replace(accountSettings, 'title: "Display Name Updated",', 'title: t("Display Name Updated"),');
-replace(accountSettings, 'description: "Your display name has been successfully updated.",', 'description: t("Your display name has been successfully updated."),');
-replace(accountSettings, '<Header title="Display Name" />', '<Header title={t("Display Name")} />');
-replace(accountSettings, '              Save\n', '              {t("Save")}\n');
 removeBetween(accountSettings, '        {form.getValues().name !== "" ? (', '        <Form {...form}>');
 replace(accountSettings, '  const updateDisplayName =', '  const name = form.watch("name");\n  const updateDisplayName =');
 replace(accountSettings, 'disabled={form.getValues().name === ""}', 'disabled={!name.trim()}');
@@ -393,73 +294,6 @@ const settingsPage = path.join(src, "features/settings/SettingsPage.tsx");
 replace(settingsPage, 'import { useOrganizationSettingsPages } from "@/src/features/organizations/OrganizationSettingsPage";\n', '');
 replace(settingsPage, '  const organizationPages = useOrganizationSettingsPages();\n', '');
 replace(settingsPage, '    organizationPages,\n  });', '    organizationPages: [],\n  });');
-
-const pageTabs = path.join(src, "components/layouts/PageTabs.tsx");
-localeHook(pageTabs);
-replace(pageTabs, '  const router = useRouter();', '  const { t } = useDesktopLocale();\n  const router = useRouter();');
-replace(pageTabs, 'label={tab.label}', 'label={t(tab.label)}');
-
-const home = path.join(src, "features/dashboard/ProjectHomePage.tsx");
-localeHook(home);
-replace(home, 'function HomeDashboard({ readPath }: { readPath: ResolvedReadPath }) {', 'function HomeDashboard({ readPath }: { readPath: ResolvedReadPath }) {\n  const { t } = useDesktopLocale();');
-replace(home, 'displayedDashboard?.name ?? "Langfuse Home"', 'displayedDashboard?.name ?? t("Langfuse Home")');
-replace(home, 'title="Edit this dashboard in Dashboards"', 'title={t("Edit this dashboard in Dashboards")}');
-replace(home, '                    Edit this dashboard in Dashboards', '                    {t("Edit this dashboard in Dashboards")}');
-replace(home, '<Button>Configure Tracing</Button>', '<Button>{t("Configure Tracing")}</Button>');
-replace(home, '                    Configure Tracing\n', '                    {t("Configure Tracing")}\n');
-replace(home, 'label="Env"', 'label={t("Env")}');
-replace(home, 'label="Environment"', 'label={t("Environment")}');
-for (const [card, signature, title, tabs = []] of [
-  ["TracesBarListCard", "}) => {", "Traces"],
-  ["ScoresCard", "}) {", "Scores"],
-  ["ModelCostTableCard", "}) => {", "Model costs"],
-  ["UserConsumptionCard", "}) => {", "User consumption", ["Token cost", "Count of Traces"]],
-  ["ModelUsageCard", "}) => {", "Model Usage", ["Cost by model", "Cost by type", "Usage by model", "Usage by type"]],
-]) {
-  const file = path.join(src, `features/dashboard/components/${card}.tsx`);
-  localeHook(file);
-  replace(file, `\n${signature}\n`, `\n${signature}\n  const { t } = useDesktopLocale();\n`);
-  replace(file, `title="${title}"`, `title={t("${title}")}`);
-  for (const tab of tabs) replace(file, `tabTitle: "${tab}"`, `tabTitle: t("${tab}")`);
-}
-const historyCard = path.join(src, "features/dashboard/components/TracesAndObservationsTimeSeriesCard.tsx");
-localeHook(historyCard);
-replace(historyCard, '\n}) => {\n', '\n}) => {\n  const { t } = useDesktopLocale();\n');
-replace(historyCard, 'title={isV2 ? "Observations by time" : "Traces by time"}', 'title={t(isV2 ? "Observations by time" : "Traces by time")}');
-replace(historyCard, 'tabTitle: "Traces"', 'tabTitle: t("Traces")');
-write(historyCard, read(historyCard).replaceAll('tabTitle: "Observations by Level"', 'tabTitle: t("Observations by Level")'));
-const chartStatus = path.join(src, "components/design-system/charts/internal/VisualizationFrame/VisualizationFrame.tsx");
-localeHook(chartStatus);
-replace(chartStatus, '  const layout = content.type === "error"', '  const { t } = useDesktopLocale();\n  const layout = content.type === "error"');
-replace(chartStatus, 'return "Query needs attention";', 'return t("Query needs attention");');
-replace(chartStatus, 'content.message ?? "No data"', 'content.message ?? t("No data")');
-replace(chartStatus, '{ label: "Retry",', '{ label: t("Retry"),');
-replace(chartStatus, '              Read docs', '              {t("Read docs")}');
-replace(chartStatus, '                {description}', '                {content.type === "empty" && typeof description === "string" ? t(description) : description}');
-
-const pagedSettings = path.join(src, "components/PagedSettingsContainer.tsx");
-localeHook(pagedSettings);
-replace(pagedSettings, '  const router = useRouter();', '  const { t } = useDesktopLocale();\n  const router = useRouter();');
-replace(pagedSettings, 'placeholder="Select a page"', 'placeholder={t("Select a page")}');
-replace(pagedSettings, '                      {page.title}', '                      {t(page.title)}');
-replace(pagedSettings, 'title={page.title}', 'title={t(page.title)}');
-replace(pagedSettings, '  if ("href" in page) {\n    return (\n      <Link', '  const { t } = useDesktopLocale();\n  if ("href" in page) {\n    return (\n      <Link');
-write(pagedSettings, read(pagedSettings).replaceAll('{page.title}', '{t(page.title)}').replaceAll('{group.section}', '{t(group.section)}'));
-
-const dataTable = path.join(src, "components/table/data-table.tsx");
-localeHook(dataTable);
-replace(dataTable, '}: TableBodyComponentProps<TData>) {', '}: TableBodyComponentProps<TData>) {\n  const { t } = useDesktopLocale();');
-replace(dataTable, 'No results.{" "}', '{t("No results.")}{" "}');
-const filterToggle = path.join(src, "components/table/FilterToggleButton.tsx");
-localeHook(filterToggle);
-replace(filterToggle, '  const { open, setOpen } = useDataTableControls();', '  const { t } = useDesktopLocale();\n  const { open, setOpen } = useDataTableControls();');
-replace(filterToggle, '<span>Filters</span>', '<span>{t("Filters")}</span>');
-const refreshButton = path.join(src, "components/table/DataTableRefreshButton.tsx");
-localeHook(refreshButton);
-replace(refreshButton, '  const activeInterval =', '  const { t } = useDesktopLocale();\n  const activeInterval =');
-replace(refreshButton, 'title="Refresh"', 'title={t("Refresh")}');
-replace(refreshButton, 'activeInterval?.label ?? "Off"', 'activeInterval?.label === "Off" || !activeInterval ? t("Off") : activeInterval.label');
-replace(refreshButton, '? "Auto-refresh off"\n                    : `Every ${option.label}`', '? t("Auto-refresh off")\n                    : t("Every {interval}", { interval: option.label })');
 
 const navigationFilters = path.join(src, "components/layouts/app-layout/utils/navigationFilters.ts");
 replace(navigationFilters, "      ctx.uiCustomization &&\n", "      ctx.uiCustomization?.visibleModules &&\n");
@@ -556,6 +390,9 @@ await build({
   outdir: path.join(icons, "dist"), format: "esm", jsx: "automatic",
 });
 execFileSync(process.execPath, [path.join(icons, "scripts/generate.cjs")], { stdio: "inherit" });
+
+const localization = await runLocalizationAdapters(src);
+write(path.join(web, "confuse-localization.json"), JSON.stringify(localization, null, 2) + "\n");
 
 const catalog = json(path.join(web, "confuse-upstream.json"));
 const sha = await import("node:crypto").then(({ createHash }) => filename => createHash("sha256").update(readFileSync(filename)).digest("hex"));

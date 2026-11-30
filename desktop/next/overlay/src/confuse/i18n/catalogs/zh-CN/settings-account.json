@@ -1,0 +1,22 @@
+{
+  "API Keys": "API 密钥",
+  "Account Settings": "账户设置",
+  "Batch Actions": "批量操作",
+  "Display Name": "显示名称",
+  "Display Name Updated": "显示名称已更新",
+  "Export": "导出",
+  "Export failed": "导出失败",
+  "Export format": "导出格式",
+  "Export ready": "导出完成",
+  "Export traces": "导出调用链",
+  "Exports": "导出",
+  "General": "常规",
+  "LLM Connections": "LLM 连接",
+  "Local export": "本地导出",
+  "Model Definitions": "模型定义",
+  "Organization Settings": "组织设置",
+  "Protected Labels": "受保护的标签",
+  "Scores Configs": "评分配置",
+  "Your display name has been successfully updated.": "已更新你的显示名称。",
+  "{count} traces saved to {path}": "已将 {count} 条调用链保存到 {path}"
+}

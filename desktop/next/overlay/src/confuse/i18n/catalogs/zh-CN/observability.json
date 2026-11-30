@@ -1,0 +1,6 @@
+{
+  "Observability": "可观测性",
+  "Observations": "观测记录",
+  "Tracing": "调用链追踪",
+  "Traces contain details about LLM applications and can be created using the SDK.": "调用链记录大语言模型应用的执行详情，可通过 SDK 创建。"
+}
