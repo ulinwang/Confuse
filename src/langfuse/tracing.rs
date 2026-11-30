@@ -8,7 +8,12 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+
+const MAX_SESSION_OBSERVATIONS: usize = 10_000;
 
 pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {
     let result = match name {
@@ -161,6 +166,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 "cutoffObservationsAfterMaxCount": total > LIMIT, "maxObservationsPerTrace": LIMIT,
             })
         }
+        "events.transcriptByTraceId" => transcript_rows(store, project, input)?,
         "events.getAgentGraphData" | "traces.getAgentGraphData" => {
             let id = required(input, "traceId")?;
             if store.trace(project, id)?.is_none() {
@@ -169,21 +175,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             let from = parse_time(&input["minStartTime"]);
             let to = parse_time(&input["maxStartTime"]);
             let (rows, _) = store.observations(project, Some(id), None, 10_000, 0)?;
-            json!(rows.into_iter().filter_map(|row| {
-                if from.is_some_and(|start| row.start_ns < start)
-                    || to.is_some_and(|end| row.start_ns.div_euclid(1_000_000) > end.div_euclid(1_000_000)) {
-                    return None;
-                }
-                let step = &row.metadata["langgraph_step"];
-                let step = step.as_i64().or_else(|| step.as_str()?.parse().ok());
-                let node = row.metadata["langgraph_node"].as_str().zip(step);
-                if node.is_none() && row.kind == "EVENT" {
-                    return None;
-                }
-                let (node, step) = node.unwrap_or((&row.name, 0));
-                Some(json!({"id":row.id,"node":node,"step":step,"parentObservationId":row.parent_id,
-                    "name":row.name,"startTime":iso(row.start_ns),"endTime":iso(row.end_ns),"observationType":row.kind}))
-            }).collect::<Vec<_>>())
+            json!(graph_nodes(&rows, from, to))
         }
         "events.scoresForTrace" => json!(
             store
@@ -272,6 +264,21 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 traces,
                 &input["filter"]
             )?)
+        }
+        "sessions.observationsForSessionFromEvents" => {
+            let session = required(input, "sessionId")?;
+            session_observations(store, project, session)?
+        }
+        "sessions.agentGraphDataForSessionFromEvents" => {
+            let session = required(input, "sessionId")?;
+            let from = parse_time(&input["minStartTime"]).context("Invalid graph start time")?;
+            let to = parse_time(&input["maxStartTime"]).context("Invalid graph end time")?;
+            let rows = session_event_rows(store, project, session)?;
+            json!(graph_nodes(
+                &rows[..rows.len().min(MAX_SESSION_OBSERVATIONS)],
+                Some(from),
+                Some(to)
+            ))
         }
         "sessions.byIdWithScores" | "sessions.byIdWithScoresFromEvents" => {
             let session = required(input, "sessionId")?;
@@ -526,6 +533,76 @@ pub(super) fn event_wire(item: &Observation, trace: &Trace, project: &str, with_
     event
 }
 
+fn transcript_rows(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    const STRUCTURE_LIMIT: usize = 10_000;
+    const CONTENT_LIMIT: usize = 1_000;
+    let trace_id = required(input, "traceId")?;
+    let context = required(input, "context")?;
+    if !matches!(context, "session" | "other")
+        || (!input["filter"].is_null() && (context == "other" || !input["filter"].is_array()))
+    {
+        return Err(fail("BAD_REQUEST", "Invalid transcript context"));
+    }
+    let trace = store
+        .trace(project, trace_id)?
+        .ok_or_else(|| fail("NOT_FOUND", "Trace not found"))?;
+    let (mut observations, total) =
+        store.observations(project, Some(trace_id), None, STRUCTURE_LIMIT, 0)?;
+    if observations.is_empty() {
+        observations.push(trace_observation(&trace));
+    }
+    let requested_filters = input["filter"]
+        .as_array()
+        .filter(|filters| !filters.is_empty());
+    let root = if input["fallbackToRootIO"] == true {
+        observations
+            .iter()
+            .find(|row| row.parent_id.is_none())
+            .map(|row| transcript_observation(row, true))
+    } else {
+        None
+    };
+    let (structure, content) = if let Some(filters) = requested_filters {
+        let filters = json!(
+            filters
+                .iter()
+                .filter(|filter| filter["column"] != "traceName")
+                .collect::<Vec<_>>()
+        );
+        let content = observations
+            .iter()
+            .filter(|row| includes(&event_wire(row, &trace, project, true), &filters))
+            .take(CONTENT_LIMIT + 1)
+            .map(|row| transcript_observation(row, true))
+            .collect::<Vec<_>>();
+        (Vec::new(), content)
+    } else {
+        let content = observations
+            .iter()
+            .filter(|row| matches!(row.kind.as_str(), "GENERATION" | "TOOL"))
+            .take(CONTENT_LIMIT + 1)
+            .map(|row| transcript_observation(row, true))
+            .collect::<Vec<_>>();
+        let structure = observations
+            .iter()
+            .map(|row| transcript_observation(row, false))
+            .collect::<Vec<_>>();
+        (structure, content)
+    };
+    let cutoff = total > STRUCTURE_LIMIT || content.len() > CONTENT_LIMIT;
+    Ok(
+        json!({"filtered":requested_filters.is_some(),"structure":structure,"root":root,
+        "content":content.into_iter().take(CONTENT_LIMIT).collect::<Vec<_>>(),"cutoff":cutoff}),
+    )
+}
+
+fn transcript_observation(row: &Observation, with_io: bool) -> Value {
+    json!({"id":row.id,"traceId":row.trace_id,"name":row.name,"parentObservationId":row.parent_id,
+        "type":row.kind,"startTime":iso(row.start_ns),"endTime":iso(row.end_ns),"level":row.level,
+        "statusMessage":row.status_message,"input":with_io.then_some(&row.input),
+        "output":with_io.then_some(&row.output),"metadata":with_io.then_some(&row.metadata)})
+}
+
 fn trace_observation(trace: &Trace) -> Observation {
     Observation {
         id: format!("t-{}", trace.id),
@@ -725,6 +802,118 @@ fn session_traces(store: &Store, project: &str, id: &str) -> Result<Vec<Trace>> 
             0,
         )?
         .0)
+}
+
+fn session_event_rows(store: &Store, project: &str, session: &str) -> Result<Vec<Observation>> {
+    let rows = store.access(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT true AS observed,o.data,o.start_ns,o.trace,o.id FROM traces t
+             JOIN observations o ON o.project=t.project AND o.trace=t.id
+             WHERE t.project=?1 AND t.session=?2
+             UNION ALL
+             SELECT false,t.data,t.start_ns,t.id,t.id FROM traces t
+             WHERE t.project=?1 AND t.session=?2 AND NOT EXISTS
+                 (SELECT 1 FROM observations o WHERE o.project=t.project AND o.trace=t.id)
+             ORDER BY 3,4,5 LIMIT ?3",
+        )?;
+        statement
+            .query_map(
+                params![
+                    project,
+                    session,
+                    i64::try_from(MAX_SESSION_OBSERVATIONS + 1)?
+                ],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .map(|row| {
+                let (observed, data) = row?;
+                if observed {
+                    decode(&data)
+                } else {
+                    Ok(trace_observation(&decode(&data)?))
+                }
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    if rows.is_empty() {
+        return Err(fail("NOT_FOUND", "Session not found"));
+    }
+    Ok(rows)
+}
+
+fn session_observations(store: &Store, project: &str, session: &str) -> Result<Value> {
+    let mut rows = session_event_rows(store, project, session)?;
+    let cutoff = rows.len() > MAX_SESSION_OBSERVATIONS;
+    rows.truncate(MAX_SESSION_OBSERVATIONS);
+    let active_ids: BTreeSet<_> = rows.iter().map(|row| row.trace_id.as_str()).collect();
+    let traces = store.access(|conn| {
+        let mut statement =
+            conn.prepare("SELECT id,data FROM traces WHERE project=?1 AND session=?2")?;
+        let mut rows = statement.query(params![project, session])?;
+        let mut traces = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let id = row.get_ref(0)?.as_str()?;
+            if active_ids.contains(id) {
+                traces.insert(id.to_owned(), decode::<Trace>(row.get_ref(1)?.as_str()?)?);
+            }
+        }
+        Ok(traces)
+    })?;
+    let observations = rows
+        .iter()
+        .filter_map(|row| {
+            let trace = traces.get(&row.trace_id)?;
+            Some(event_wire(row, trace, project, false))
+        })
+        .collect::<Vec<_>>();
+    let scores = store.access(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT s.trace,s.data FROM traces t JOIN scores s ON s.project=t.project AND s.trace=t.id
+             WHERE t.project=?1 AND t.session=?2 ORDER BY s.created_ns DESC,s.id",
+        )?;
+        let mut result = Vec::new();
+        for row in statement.query_map(params![project, session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (trace, raw) = row?;
+            if active_ids.contains(trace.as_str()) {
+                result.push(decode::<Value>(&raw)?);
+            }
+        }
+        Ok(result)
+    })?;
+    let (corrections, scores): (Vec<_>, Vec<_>) = scores
+        .into_iter()
+        .partition(|row| row["dataType"] == "CORRECTION");
+    Ok(
+        json!({"observations":observations,"scores":scores,"corrections":corrections,
+        "cutoffObservationsAfterMaxCount":cutoff,"maxObservationsPerSession":MAX_SESSION_OBSERVATIONS}),
+    )
+}
+
+fn graph_nodes(rows: &[Observation], from: Option<i64>, to: Option<i64>) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|row| {
+            let milliseconds = row.start_ns.div_euclid(1_000_000);
+            if from.is_some_and(|start| milliseconds < start.div_euclid(1_000_000))
+                || to.is_some_and(|end| milliseconds > end.div_euclid(1_000_000))
+            {
+                return None;
+            }
+            let step = &row.metadata["langgraph_step"];
+            let step = step.as_i64().or_else(|| step.as_str()?.parse().ok());
+            let node = row.metadata["langgraph_node"].as_str().zip(step);
+            if node.is_none() && row.kind == "EVENT" {
+                return None;
+            }
+            let (node, step) = node.unwrap_or((&row.name, 0));
+            Some(
+                json!({"id":row.id,"traceId":row.trace_id,"node":node,"step":step,
+                "parentObservationId":row.parent_id,"name":row.name,"startTime":iso(row.start_ns),
+                "endTime":iso(row.end_ns),"observationType":row.kind}),
+            )
+        })
+        .collect()
 }
 
 fn session_key(project: &str, id: &str) -> String {
@@ -1059,4 +1248,135 @@ pub(super) fn aggregate_scores(scores: Vec<Value>) -> Value {
             })
             .collect::<Map<String, Value>>()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Record;
+
+    #[tokio::test]
+    async fn session_detail_keeps_legacy_traces_graph_parents_and_project_scope() {
+        let store = Store::memory().unwrap();
+        let start = 1_765_000_000_000_000_000;
+        let first = Trace {
+            id: "one".to_owned(),
+            name: "First".to_owned(),
+            session_id: Some("same-session".to_owned()),
+            start_ns: start,
+            end_ns: start + 2_000_000,
+            ..Trace::default()
+        };
+        let legacy = Trace {
+            id: "two".to_owned(),
+            name: "Legacy".to_owned(),
+            start_ns: start + 2_000_000,
+            ..first.clone()
+        };
+        let parent = Observation {
+            id: "parent".to_owned(),
+            trace_id: first.id.clone(),
+            name: "Parent".to_owned(),
+            kind: "SPAN".to_owned(),
+            start_ns: start,
+            ..Observation::default()
+        };
+        let child = Observation {
+            id: "child".to_owned(),
+            parent_id: Some(parent.id.clone()),
+            name: "Child".to_owned(),
+            kind: "GENERATION".to_owned(),
+            start_ns: start + 1_000_000,
+            input: json!([{"role":"user","content":"Test input"}]),
+            output: json!([{"role":"assistant","content":"Test response"}]),
+            metadata: json!({"langgraph_node":"generate","langgraph_step":3}),
+            ..parent.clone()
+        };
+        let records = [
+            Record {
+                trace: first.clone(),
+                observation: Some(parent),
+                root: true,
+            },
+            Record {
+                trace: first.clone(),
+                observation: Some(child),
+                root: false,
+            },
+            Record {
+                trace: legacy,
+                observation: None,
+                root: true,
+            },
+        ];
+        store.ingest("local", &records).unwrap();
+        let other = store.create_project("Another project").unwrap();
+        store.ingest(&other.id, &records[..1]).unwrap();
+        store
+            .put_score(
+                "local",
+                json!({"id":"rating","traceId":"one","name":"quality","value":1}),
+            )
+            .unwrap();
+        store.put_score("local", json!({"id":"fix","traceId":"one","name":"fix","value":"replacement","dataType":"CORRECTION"})).unwrap();
+        store
+            .put_score(
+                &other.id,
+                json!({"id":"private","traceId":"one","name":"private","value":0}),
+            )
+            .unwrap();
+
+        let read = crate::langfuse::request(
+            &store,
+            &json!({
+                "procedure":"sessions.observationsForSessionFromEvents",
+                "input":{"projectId":"local","sessionId":"same-session"},
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["data"]["observations"][0]["id"], "parent");
+        assert_eq!(
+            read["data"]["observations"][1]["parentObservationId"],
+            "parent"
+        );
+        assert_eq!(read["data"]["observations"][2]["id"], "t-two");
+        assert_eq!(read["data"]["observations"][2]["traceName"], "Legacy");
+        assert_eq!(read["data"]["scores"].as_array().unwrap().len(), 1);
+        assert_eq!(read["data"]["corrections"][0]["id"], "fix");
+        assert!(
+            read["dates"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("observations.1.startTime"))
+        );
+
+        let graph = crate::langfuse::request(
+            &store,
+            &json!({
+                "procedure":"sessions.agentGraphDataForSessionFromEvents",
+                "input":{"projectId":"local","sessionId":"same-session",
+                    "minStartTime":iso(start),"maxStartTime":iso(start + 1_000_000)},
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(graph["data"].as_array().unwrap().len(), 2);
+        assert_eq!(graph["data"][1]["traceId"], "one");
+        assert_eq!(graph["data"][1]["node"], "generate");
+        assert_eq!(graph["data"][1]["step"], 3);
+        assert_eq!(graph["dates"], json!([]));
+
+        let transcript = crate::langfuse::request(&store, &json!({
+            "procedure":"events.transcriptByTraceId",
+            "input":{"projectId":"local","traceId":"one","context":"other","fallbackToRootIO":true},
+        })).await.unwrap();
+        assert_eq!(transcript["data"]["structure"].as_array().unwrap().len(), 2);
+        assert_eq!(transcript["data"]["root"]["id"], "parent");
+        assert_eq!(transcript["data"]["structure"][1]["input"], Value::Null);
+        assert_eq!(
+            transcript["data"]["content"][0]["output"][0]["content"],
+            "Test response"
+        );
+    }
 }

@@ -49,7 +49,7 @@ async function requestBody(request) {
 }
 
 function sessionData(state, access) {
-  const flags = { aiGateway: true, topics: true };
+  const flags = { aiGateway: true, topics: true, unifiedTraceSessionView: true };
   const tenantId = "organization/" + organization;
   const policy = (actions, resource) => ({
     tenantId, actions, resources: [resource], effect: "ALLOW", roleId: "system/OWNER",
@@ -84,7 +84,7 @@ function statusAndError(error, procedure) {
   };
 }
 
-async function execute(backend, name, method, payload) {
+async function execute(backend, name, method, payload, projectTranscript) {
   try {
     const procedure = Object.hasOwn(procedures, name) ? procedures[name] : null;
     if (!procedure) throw new ProcedureError("NOT_IMPLEMENTED", "Workspace procedure is unavailable: " + name);
@@ -117,6 +117,10 @@ async function execute(backend, name, method, payload) {
     const result = await backend.request("langfuse.request", { procedure: name, input });
     if (result.error) throw new ProcedureError(Object.hasOwn(trpcCodes, result.error.code) ? result.error.code : "INTERNAL_SERVER_ERROR", result.error.message);
     const { data, dates, bigints = [] } = result;
+    if (name === "events.transcriptByTraceId") {
+      const transcript = projectTranscript(data, input.traceId);
+      return { httpStatus: 200, body: { result: { data: transcript } } };
+    }
     const annotations = {
       ...Object.fromEntries(dates.map(key => [key, ["Date"]])),
       ...Object.fromEntries(bigints.map(key => [key, ["bigint"]])),
@@ -132,7 +136,7 @@ async function execute(backend, name, method, payload) {
   }
 }
 
-function workspaceApi(backend, access) {
+function workspaceApi(backend, access, projectTranscript) {
   const csrfToken = randomUUID();
   return async (request, url) => {
     const origin = request.headers.get("origin");
@@ -253,7 +257,8 @@ function workspaceApi(backend, access) {
     }
     try {
       const payload = request.method === "POST" ? await requestBody(request) : JSON.parse(url.searchParams.get("input") || "{}");
-      const results = await Promise.all(names.map((name, index) => execute(backend, name, request.method, batch ? payload[index] : payload)));
+      const results = await Promise.all(names.map((name, index) => execute(backend, name, request.method,
+        batch ? payload[index] : payload, projectTranscript)));
       const statuses = new Set(results.map(item => item.httpStatus));
       return Response.json(batch ? results.map(item => item.body) : results[0].body, {
         headers,

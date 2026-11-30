@@ -193,7 +193,7 @@ async function setup() {
   await Promise.all([backend.ready, workspaceRenderer.ready]);
   const state = await backend.request("langfuse.session", {});
   if (state.lastProjectId) lastProjectId = state.lastProjectId;
-  const api = workspaceApi(backend, workspaceRenderer.catalog.access);
+  const api = workspaceApi(backend, workspaceRenderer.catalog.access, workspaceRenderer.projectTranscript);
   protocol.handle("confuse-ui", request => {
     const route = appUrl(request.url);
     if (route?.pathname.startsWith("/api/")) return api(request, route);

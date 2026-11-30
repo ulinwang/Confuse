@@ -822,6 +822,10 @@
     "query",
     "project"
   ],
+  "events.transcriptByTraceId": [
+    "query",
+    "project"
+  ],
   "experiments.all": [
     "query",
     "project"
@@ -1323,6 +1327,10 @@
     "mutation",
     "project"
   ],
+  "sessions.agentGraphDataForSessionFromEvents": [
+    "query",
+    "project"
+  ],
   "sessions.all": [
     "query",
     "project"
@@ -1376,6 +1384,10 @@
     "project"
   ],
   "sessions.observationFullIOFromEvents": [
+    "query",
+    "project"
+  ],
+  "sessions.observationsForSessionFromEvents": [
     "query",
     "project"
   ],

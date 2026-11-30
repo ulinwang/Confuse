@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { stageSource } from "./source.mjs";
+import { bundleTranscript } from "./transcript.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const workspace = path.join(root, ".workspace");
@@ -578,6 +579,8 @@ if (!process.argv.includes("--stage")) {
   cpSync(path.join(web, "public"), path.join(runtime, "public"), { recursive: true });
   cpSync(path.join(dist, "static"), path.join(runtime, ".next", "static"), { recursive: true });
   cpSync(path.join(workspace, "LICENSE"), path.join(standalone, "LICENSE"));
+  await bundleTranscript(path.join(src, "features/events/server/loadTraceTranscript.ts"), shared,
+    path.join(standalone, "confuse-transcript.cjs"));
   for (const script of ["render-server.cjs", "paths.cjs"]) {
     cpSync(path.join(root, script), path.join(standalone, script));
   }

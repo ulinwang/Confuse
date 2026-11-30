@@ -121,7 +121,9 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
             // Agent graph consumers take the wire timestamps as ISO strings.
             if !matches!(
                 name,
-                "events.getAgentGraphData" | "traces.getAgentGraphData"
+                "events.getAgentGraphData"
+                    | "traces.getAgentGraphData"
+                    | "sessions.agentGraphDataForSessionFromEvents"
             ) {
                 mark_dates(&data, "", &mut dates, name.starts_with("topics."));
             }

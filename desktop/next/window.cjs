@@ -7,6 +7,7 @@ class WorkspaceRenderer {
   constructor({ utilityProcess, root, web }) {
     this.credential = randomBytes(32).toString("base64url");
     this.catalog = JSON.parse(readFileSync(path.join(web, "confuse-upstream.json"), "utf8"));
+    this.projectTranscript = require(path.join(root, "confuse-transcript.cjs")).projectTranscript;
     const buildId = readFileSync(path.join(web, ".next", "BUILD_ID"), "utf8").trim();
     this.paths = workspacePaths(this.catalog, buildId);
     this.running = false;
