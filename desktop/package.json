@@ -1,9 +1,10 @@
 {
-  "name": "@confuse/desktop",
-  "productName": "Confuse Zero",
+  "name": "confuse",
+  "productName": "Confuse",
+  "appBundleId": "io.github.ulinwang.confuse",
   "version": "0.2.0",
   "description": "Confuse desktop workspace",
-  "author": "Confuse-Zero contributors",
+  "author": "Confuse contributors",
   "private": true,
   "license": "MIT",
   "main": "main.cjs",

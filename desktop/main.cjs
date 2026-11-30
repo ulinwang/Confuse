@@ -7,14 +7,15 @@ const { Backend } = require("./backend.cjs");
 const { WorkspaceRenderer } = require("./next/window.cjs");
 const { appUrl, exportGrant, mediaGrant } = require("./next/paths.cjs");
 const { workspaceApi } = require("./next/rpc.cjs");
-const { verifyBundle, removeInstallation } = require("./uninstall.cjs");
+const { resolveDataDirectory, verifyBundle, removeInstallation } = require("./installation.cjs");
+const { productName } = require("./package.json");
 const channels = require("./channels.cjs");
 
 const ui = "confuse-ui://workspace";
-const data = path.resolve(process.env.CONFUSE_DATA_DIR || path.join(app.getPath("appData"), "Confuse-Zero"));
+const data = resolveDataDirectory(app.getPath("appData"), process.env.CONFUSE_DATA_DIR);
 const userData = path.join(data, "Desktop");
 mkdirSync(userData, { recursive: true, mode: 0o700 });
-app.setName("Confuse");
+app.setName(productName);
 app.setPath("userData", userData);
 protocol.registerSchemesAsPrivileged([{ scheme: "confuse-ui", privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
 

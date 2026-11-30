@@ -9,12 +9,13 @@ const stage = await mkdtemp(path.join(tmpdir(), "confuse-dmg-"));
 const backend = path.resolve("..", "target", "release", "confuse");
 const workspace = path.resolve("next", ".workspace", "web", ".next", "standalone");
 const manifest = JSON.parse(await readFile("package.json", "utf8"));
-const version = manifest.version;
-const destination = path.join(out, "Confuse-Zero-" + version + "-arm64.dmg");
+const { productName, appBundleId, version } = manifest;
+const bundleName = productName + ".app";
+const destination = path.join(out, productName + "-" + version + "-arm64.dmg");
 const signIdentity = process.env.CONFUSE_SIGN_IDENTITY || "-";
 const signing = signIdentity === "-" ? ["--sign", "-"] : ["--sign", signIdentity, "--options", "runtime", "--timestamp"];
 const applicationFiles = new Set([
-  "", "/main.cjs", "/preload.cjs", "/backend.cjs", "/channels.cjs", "/uninstall.cjs",
+  "", "/main.cjs", "/preload.cjs", "/backend.cjs", "/channels.cjs", "/installation.cjs",
   "/package.json", "/next", "/next/window.cjs", "/next/paths.cjs", "/next/rpc.cjs",
   "/next/procedures.json",
 ]);
@@ -31,8 +32,8 @@ try {
   const [packagePath] = await packager({
     dir: ".",
     out: path.join(stage, "package"),
-    name: "Confuse Zero",
-    appBundleId: "io.github.ulinwang.confuse-zero",
+    name: productName,
+    appBundleId,
     appVersion: version,
     electronVersion: manifest.devDependencies.electron,
     platform: "darwin",
@@ -42,19 +43,18 @@ try {
     ignore: file => !applicationFiles.has(file),
     extraResource: [backend]
   });
-  const bundle = path.join(packagePath, "Confuse Zero.app");
+  const bundle = path.join(packagePath, bundleName);
   const resources = path.join(bundle, "Contents", "Resources");
   await cp(workspace, path.join(resources, "standalone"), { recursive: true, verbatimSymlinks: true });
   await cp(path.resolve("..", "LICENSE"), path.join(resources, "LICENSE"));
   await rename(path.join(resources, "confuse"), path.join(resources, "confuse-backend"));
-  run("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleDisplayName Confuse", path.join(bundle, "Contents", "Info.plist")]);
   run("/usr/bin/codesign", ["--force", "--deep", ...signing, bundle]);
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle]);
   const volume = path.join(stage, "volume");
   await mkdir(volume);
-  await rename(bundle, path.join(volume, "Confuse Zero.app"));
+  await rename(bundle, path.join(volume, bundleName));
   await symlink("/Applications", path.join(volume, "Applications"));
-  run("/usr/bin/hdiutil", ["create", "-ov", "-format", "UDZO", "-volname", "Confuse", "-srcfolder", volume, destination]);
+  run("/usr/bin/hdiutil", ["create", "-ov", "-format", "UDZO", "-volname", productName, "-srcfolder", volume, destination]);
   run("/usr/bin/hdiutil", ["verify", destination]);
   if (process.env.CONFUSE_NOTARY_PROFILE && signIdentity !== "-") {
     run("/usr/bin/xcrun", ["notarytool", "submit", destination, "--keychain-profile", process.env.CONFUSE_NOTARY_PROFILE, "--wait"]);

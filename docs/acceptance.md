@@ -1,4 +1,4 @@
-# Confuse-Zero acceptance rules
+# Confuse acceptance rules
 
 Confuse is an Apple Silicon macOS application for one macOS user and multiple isolated projects. Electron launches the Langfuse Next.js renderer and the Rust backend. The release candidate is a local-install DMG. Langfuse v4.88.0 at commit `9eea2e60a1222936d78a28a0f0b2cafe690fc2a5` is the source, visual, behavior and API baseline. The earlier Confuse desktop at commit `043c7f90338654a14d7bb81e9cf4101c48e5851a` is the Agent behavior reference.
 
