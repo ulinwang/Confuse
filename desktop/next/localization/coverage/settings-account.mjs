@@ -1,0 +1,1 @@
+export const coverage = { pending: true, status: "pending", notes: "Existing account and settings navigation migrated; all settings bodies, model details, exports, batch actions and redirects remain assigned to the domain mission." };

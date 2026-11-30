@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { auditLocalization, formatLocalizationReport } from "./localization/audit.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const web = path.join(root, ".workspace/web");
@@ -98,11 +99,17 @@ const report = Object.fromEntries(routes.map(file => {
 }));
 const shellUnregistered = shell.filter(name => !Object.hasOwn(implemented, name));
 const missing = [...new Set([...shellUnregistered, ...Object.values(report).flatMap(route => route.unregistered)])].sort();
+const localization = auditLocalization({
+  root,
+  requireComplete: process.argv.includes("--require-complete"),
+});
 if (process.argv.includes("--json")) {
-  console.log(JSON.stringify({ revision: catalog.revision, shell, shellUnregistered, routes: report, unregistered: missing }, null, 2));
+  console.log(JSON.stringify({ revision: catalog.revision, shell, shellUnregistered, routes: report, unregistered: missing, localization }, null, 2));
 } else {
   console.log(`${routes.length} upstream workspace routes found in the production build.`);
   console.log(`${Object.keys(implemented).length} Rust procedures registered. ${missing.length} statically referenced procedures need review.`);
   for (const name of missing) console.log(name);
+  console.log(formatLocalizationReport(localization));
 }
 if (process.argv.includes("--require-coverage") && missing.length) process.exitCode = 1;
+if (!localization.ok) process.exitCode = 1;

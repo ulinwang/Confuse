@@ -1,0 +1,18 @@
+{
+  "Configure Tracing": "配置调用链追踪",
+  "Cost by model": "按模型统计费用",
+  "Cost by type": "按类型统计费用",
+  "Count of Traces": "调用链数量",
+  "Edit this dashboard in Dashboards": "在仪表盘中编辑",
+  "Home": "首页",
+  "Langfuse Home": "Langfuse 首页",
+  "Model Usage": "模型用量",
+  "Model costs": "模型费用",
+  "Observations by Level": "按级别统计观测记录",
+  "Observations by time": "观测记录趋势",
+  "Token cost": "Token 费用",
+  "Traces by time": "调用链趋势",
+  "Usage by model": "按模型统计用量",
+  "Usage by type": "按类型统计用量",
+  "User consumption": "用户用量"
+}
