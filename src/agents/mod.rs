@@ -305,6 +305,11 @@ impl Collector {
             cursor = Cursor::default();
             position_is_prefix = false;
         }
+        if agent == Agent::Codex {
+            cursor
+                .session
+                .restore_codex_tool_ids(&self.store, project, &file.key)?;
+        }
         cursor.device = metadata.dev();
         cursor.inode = metadata.ino();
         cursor.compressed = file.compressed;

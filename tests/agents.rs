@@ -495,6 +495,15 @@ fn kimi_wire_history_replays_exhausted_cursors_and_resumes_an_open_step() {
 
 #[test]
 fn codex_turn_spans_link_tools_across_cursor_commits_and_turn_changes() {
+    check_codex_tool_results_across_turns(false);
+}
+
+#[test]
+fn codex_legacy_cursor_links_late_results_to_the_previous_turn() {
+    check_codex_tool_results_across_turns(true);
+}
+
+fn check_codex_tool_results_across_turns(legacy_cursor: bool) {
     let temp = tempdir().unwrap();
     let db = temp.path().join("confuse.sqlite");
     let root = temp.path().join("codex");
@@ -529,6 +538,17 @@ fn codex_turn_spans_link_tools_across_cursor_commits_and_turn_changes() {
             )
             .unwrap();
         collector.update(DEFAULT_PROJECT).unwrap();
+    }
+    if legacy_cursor {
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE agent_cursors
+             SET data=json_remove(data,'$.session.codex_tool_ids','$.session.codex_legacy_tool_ids')
+             WHERE project=?1 AND agent='codex'",
+                [DEFAULT_PROJECT],
+            )
+            .unwrap();
     }
     lines(
         &wire,

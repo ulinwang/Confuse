@@ -1,7 +1,10 @@
 mod kimi;
 
 use super::Agent;
-use crate::model::{Observation, Record, Trace, parse_time, stable_id};
+use crate::{
+    model::{Observation, Record, Trace, parse_time, stable_id},
+    store::Store,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -21,6 +24,8 @@ pub struct Session {
     codex_usage_total: Value,
     #[serde(default)]
     codex_tool_ids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_legacy_tool_ids: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Default)]
@@ -41,6 +46,28 @@ struct Event {
 }
 
 impl Session {
+    pub(super) fn restore_codex_tool_ids(
+        &mut self,
+        store: &Store,
+        project: &str,
+        fallback_id: &str,
+    ) -> anyhow::Result<()> {
+        if self.codex_legacy_tool_ids.is_none() {
+            let session = if self.id.is_empty() {
+                fallback_id
+            } else {
+                &self.id
+            };
+            self.codex_legacy_tool_ids = Some(super::codex::restore_tool_ids(
+                store,
+                project,
+                session,
+                &self.entry_turns,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn learn_header(&mut self, line: &Value) {
         match line.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
@@ -358,7 +385,12 @@ impl Session {
                 let result_kind = kind.strip_suffix("_output");
                 let parent = result_kind.zip(call_id).map(|(kind, call)| {
                     let key = format!("{kind}:{call}");
-                    self.codex_tool_ids.get(&key).cloned().unwrap_or(key)
+                    self.codex_tool_ids
+                        .get(&key)
+                        .or_else(|| self.entry_turns.contains_key(&key).then_some(&key))
+                        .or_else(|| self.codex_legacy_tool_ids.as_ref()?.get(call))
+                        .cloned()
+                        .unwrap_or(key)
                 });
                 if role == "tool"
                     && result_kind.is_none()

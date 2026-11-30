@@ -5,12 +5,58 @@ use crate::{
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MIGRATION: &str = "agent:codex:turn-spans";
 
 pub(super) fn turn_span_id(trace_id: &str) -> String {
     stable_id(&["codex", trace_id, "turn"], 8)
+}
+
+pub(super) fn restore_tool_ids(
+    store: &Store,
+    project: &str,
+    session: &str,
+    entry_turns: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    if entry_turns.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let calls = store.access(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(o.data,'$.metadata.toolCallId'), o.id, o.trace
+             FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
+             WHERE t.project=?1 AND t.session=?2 AND t.source='Codex' AND o.kind='TOOL'
+               AND json_type(o.data,'$.metadata.toolCallId')='text'
+               AND json_extract(o.data,'$.metadata.toolResult') IS NOT 1
+             ORDER BY o.start_ns,o.id",
+        )?;
+        Ok(stmt
+            .query_map(params![project, format!("codex:{session}")], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    if calls.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // The cursor has raw entry IDs and turns. SQLite has hashed observation
+    // IDs and the call ID carried by the rollout.
+    let entries: BTreeMap<_, _> = entry_turns
+        .iter()
+        .map(|(id, turn)| (stable_id(&["codex", session, id], 8), (id, turn)))
+        .collect();
+    Ok(calls
+        .into_iter()
+        .filter_map(|(call, observation, trace)| {
+            let (id, turn) = entries.get(&observation)?;
+            (stable_id(&["codex", session, turn], 16) == trace).then(|| (call, (*id).clone()))
+        })
+        .collect())
 }
 
 pub(super) fn write_records(tx: &Transaction, project: &str, records: &[Record]) -> Result<()> {
