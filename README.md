@@ -1,6 +1,6 @@
 # Confuse
 
-Confuse runs on Apple Silicon macOS. Electron runs the Langfuse v4.88.0 Next.js workspace and starts a Rust backend that stores Agent and Langfuse SDK telemetry in SQLite. Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi from the first-run dialog or the notification center. [Langfuse source and license](https://github.com/langfuse/langfuse/tree/v4.88.0)
+Confuse runs on Apple Silicon macOS. Electron runs the Langfuse v4.88.0 Next.js workspace and starts a Rust backend that stores Agent and Langfuse SDK telemetry in SQLite. Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi during first-run setup or through **Connect Agents** in the account menu. [Langfuse source and license](https://github.com/langfuse/langfuse/tree/v4.88.0)
 
 ## Install
 

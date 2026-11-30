@@ -33,10 +33,12 @@ Use separate synthetic cohorts for all four built-in facets, a fixed clock, and 
 
 - Project overview, dashboards and widgets, alerts, traces and trace detail, observations, sessions and session detail, Topics, prompts and versions, skills and files, datasets and items, experiments and results, evaluations and annotation, scores, Playground, AI Gateway and project settings.
 - Topics includes the map selector, filters, facet and display switches, run history and trace preview. Playground includes streamed deltas, successful completion and cancellation against a deterministic local provider.
-- The desktop additions include Agent selection and optional history, the lower-left account menu with language and notification controls, failed-import retry, local exports and uninstall. Test the account menu with both sidebar variants expanded and collapsed. Use an existing database copy to exercise project IDs, data and SDK keys across upgrade. Use a fresh database to exercise both completing and skipping Agent setup.
+- The lower-left account menu contains language preferences, notifications and Agent setup. The notification dialog retains failed-import retry. Test the account menu with both sidebar variants expanded and collapsed. Use an existing database copy to exercise project IDs, data and SDK keys across upgrade. Use a fresh database to exercise both completing and skipping Agent setup.
 - Capture paired upstream and installed-app screenshots using the same synthetic data, at 1280 × 840 and 960 × 640 in both themes. Check navigation groups, toolbars, filters, table density, detail panes and overlay stacking. Record desktop-only differences with the screenshot pair.
 
 ## Release procedure
+
+Use Conventional Commits for commit subjects and pull request titles with the format `type(scope): summary`.
 
 Merge this specification before application changes. Every implementation PR runs the relevant matrix cases and the repository checks. Each PR references matrix IDs. Complete and verify the page and action inventory before packaging the Next.js replacement as a release candidate. Record real-device outcomes, installation and removal evidence, fixture/SDK test output, screenshots, installer size, startup time and idle memory against the candidate SHA. Update matrix evidence with failed or unverified rows explicitly. Declare the first release accepted after every row passes.
 

@@ -1,5 +1,5 @@
 import { Root as DialogState } from "@radix-ui/react-dialog";
-import { Plug, RefreshCw } from "@langfuse/icons";
+import { RefreshCw } from "@langfuse/icons";
 import { useQuery } from "@tanstack/react-query";
 import { useRouter } from "next/router";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
@@ -25,13 +25,14 @@ type Notice = {
   id: string | number; title: string; message: string; source: string | null;
   level: string; createdAt: string; read: boolean;
 };
-type Panel = "setup" | "notifications" | "uninstall";
+type AccountPanel = "setup" | "notifications";
+type Panel = AccountPanel | "uninstall";
 
 const DesktopControlsContext = createContext<{
   unread: number;
-  requestNotifications: () => void;
+  requestAccountPanel: (panel: AccountPanel) => void;
   onAccountMenuClosed: (event: Event) => boolean;
-}>({ unread: 0, requestNotifications: () => {}, onAccountMenuClosed: () => false });
+}>({ unread: 0, requestAccountPanel: () => {}, onAccountMenuClosed: () => false });
 
 export function useDesktopControls() {
   return useContext(DesktopControlsContext);
@@ -59,7 +60,7 @@ export function DesktopControlsProvider({ children }: { children: ReactNode }) {
   const { locale, t } = useDesktopLocale();
   const [panel, setPanel] = useState<Panel | null>(null);
   const currentPanel = useRef<Panel | null>(null);
-  const notificationsRequested = useRef(false);
+  const requestedAccountPanel = useRef<AccountPanel | null>(null);
   const restoreAccountFocus = useRef(false);
   const [firstLaunch, setFirstLaunch] = useState(false);
   const [error, setError] = useState("");
@@ -83,11 +84,12 @@ export function DesktopControlsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   function onAccountMenuClosed(event: Event) {
-    if (!notificationsRequested.current) return false;
-    notificationsRequested.current = false;
+    const next = requestedAccountPanel.current;
+    if (next === null) return false;
+    requestedAccountPanel.current = null;
     restoreAccountFocus.current = true;
     event.preventDefault();
-    showPanel("notifications");
+    showPanel(next);
     return true;
   }
 
@@ -131,7 +133,7 @@ export function DesktopControlsProvider({ children }: { children: ReactNode }) {
   return (
     <DesktopControlsContext.Provider value={{
       unread,
-      requestNotifications: () => { notificationsRequested.current = true; },
+      requestAccountPanel: (panel) => { requestedAccountPanel.current = panel; },
       onAccountMenuClosed,
     }}>
       {children}
@@ -169,9 +171,6 @@ export function DesktopControlsProvider({ children }: { children: ReactNode }) {
                   </li>
                 ))}
               </ul>
-              <Button variant="ghost" className="self-start" onClick={() => showPanel("setup")}>
-                <Plug size="base" /> {t("Connect Agents")}
-              </Button>
             </Dialog.Body>
           </Dialog>
         </DialogState>

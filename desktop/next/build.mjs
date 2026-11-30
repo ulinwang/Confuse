@@ -205,7 +205,7 @@ replace(appShellUserMenu, '        onCloseAutoFocus={onCloseAutoFocus}', `      
 const authenticatedLayout = path.join(src, "components/layouts/app-layout/variants/AuthenticatedLayout.tsx");
 write(authenticatedLayout, 'import { useDesktopControls } from "@/src/confuse/DesktopControls";\nimport { useDesktopLocale } from "@/src/confuse/DesktopLocale";\nimport { languages } from "@/src/confuse/locale.mjs";\n' + read(authenticatedLayout));
 replace(authenticatedLayout, '  const userMenuItems: UserNavigationItem[] = [', `  const { locale, selectLanguage, t } = useDesktopLocale();
-  const { unread, requestNotifications } = useDesktopControls();
+  const { unread, requestAccountPanel } = useDesktopControls();
   const userMenuItems: UserNavigationItem[] = [`);
 replace(authenticatedLayout, '      name: "Settings",\n      href:', '      name: "Settings",\n      content: t("Settings"),\n      href:');
 for (const [label, indent] of [["View mode", 12], ["Feature preview", 12], ["V4 migration", 12]]) {
@@ -234,7 +234,13 @@ replace(authenticatedLayout, '      content: <ThemeToggle />,\n    },', `      c
           )}
         </>
       ),
-      onClick: requestNotifications,
+      onClick: () => requestAccountPanel("notifications"),
+    },
+    {
+      type: "action",
+      name: "Connect Agents",
+      content: t("Connect Agents"),
+      onClick: () => requestAccountPanel("setup"),
     },`);
 replace(authenticatedLayout, '      onClick: () => {\n        capture("app_shell:variant_switched"', `      content: t(otherShellVariant === "classic" ? "Switch to classic navigation" : "Try the new navigation"),
       onClick: () => {
