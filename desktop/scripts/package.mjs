@@ -26,6 +26,7 @@ try {
   await access(backend);
   await access(path.join(workspace, ".workspace", "web", "confuse-upstream.json"));
   await access(path.join(workspace, "render-server.cjs"));
+  await access(path.join(workspace, "LICENSE"));
   await mkdir(out, { recursive: true });
   const [packagePath] = await packager({
     dir: ".",
@@ -44,6 +45,7 @@ try {
   const bundle = path.join(packagePath, "Confuse Zero.app");
   const resources = path.join(bundle, "Contents", "Resources");
   await cp(workspace, path.join(resources, "standalone"), { recursive: true, verbatimSymlinks: true });
+  await cp(path.resolve("..", "LICENSE"), path.join(resources, "LICENSE"));
   await rename(path.join(resources, "confuse"), path.join(resources, "confuse-backend"));
   run("/usr/libexec/PlistBuddy", ["-c", "Set :CFBundleDisplayName Confuse", path.join(bundle, "Contents", "Info.plist")]);
   run("/usr/bin/codesign", ["--force", "--deep", ...signing, bundle]);
