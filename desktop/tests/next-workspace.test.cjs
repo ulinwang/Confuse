@@ -23,6 +23,7 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
       "_app.tsx": "hash",
       "project/[projectId]/index.tsx": "hash",
       "project/[projectId]/prompts/[[...folder]].tsx": "hash",
+      "project/[projectId]/sessions/[sessionId].tsx": "hash",
     },
     publicAssets: ["fonts/IBMPlexMono-Regular.woff2"],
   }, "test-build");
@@ -30,6 +31,9 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
   assert(routes.page("/project/local"));
   assert(routes.page("/project/local/prompts/folder/nested"));
   assert(routes.page("/project/local/prompts/folder%2Fnested"));
+  const session = "project/local/sessions/kimi-code%3Asessions%2Fwm_fixture%2Fsession_fixture";
+  assert(routes.page("/" + session));
+  assert(routes.render("/_next/data/test-build/" + session + ".json"));
   assert(routes.render("/_next/data/test-build/project/local/prompts/folder%2Fnested.json"));
   assert(routes.render("/fonts/IBMPlexMono-Regular.woff2"));
   assert(routes.render("/_next/static/chunks/pages/project/%5BprojectId%5D/index.js"));
@@ -40,6 +44,9 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
     "/project/local/private",
     "/project/%2e%2e",
     "/project/local/prompts/%2fetc",
+    "/project/local/sessions/session%2f..%2fother",
+    "/project/local/sessions/session%2f%2fother",
+    "/project/local/sessions/session%5cother",
     "/project/local/prompts/folder%2f..%2fetc",
     "/project%2flocal/prompts/a",
     "/_next/data/unknown/project/local.json",

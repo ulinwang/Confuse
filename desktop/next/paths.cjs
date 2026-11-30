@@ -31,9 +31,9 @@ function workspacePaths(catalog, buildId) {
   const pages = Object.keys(catalog.entries).filter(entry => !entry.startsWith("_")).map(pageMatcher);
   const publicAssets = new Set(catalog.publicAssets);
   function matchesPage(parts) {
-    // Next encodes a versioned resource's qualified name as one route parameter.
+    // Next encodes qualified names and session IDs as one route parameter.
     const validNames = parts.every((part, index) => !part.includes("/") ||
-      (index === 3 && parts[0] === "project" && ["prompts", "skills"].includes(parts[2])));
+      (index === 3 && parts[0] === "project" && ["prompts", "sessions", "skills"].includes(parts[2])));
     return validNames && pages.some(match => match(parts));
   }
   return {
