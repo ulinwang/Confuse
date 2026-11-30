@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
@@ -15,6 +15,48 @@ test("domain lookup falls back to common and exact English without leaking domai
   assert.equal(translateMessage("zh-CN", "Unreviewed English", { domain: "home", collectMissing: false }), "Unreviewed English");
   assert.equal(translateMessage("en", "Home", { domain: "home", collectMissing: false }), "Home");
   assert.equal(translateMessage("en", "Unreviewed English", { collectMissing: false }), "Unreviewed English");
+});
+
+test("domain overrides cannot change the legacy unscoped catalog", async () => {
+  const { catalogs } = await import("../next/overlay/src/confuse/i18n/catalog.mjs");
+  const { translateMessage } = await import(messages);
+  catalogs.evaluators.Disconnect = "解除关联";
+  try {
+    assert.equal(translateMessage("zh-CN", "Disconnect", { domain: "evaluators", collectMissing: false }), "解除关联");
+    assert.equal(translateMessage("zh-CN", "Disconnect", { domain: "shell", collectMissing: false }), "断开连接");
+    assert.equal(translateMessage("zh-CN", "Disconnect", { collectMissing: false }), "断开连接");
+    assert.equal(translateMessage("en", "Disconnect", { domain: "evaluators", collectMissing: false }), "Disconnect");
+  } finally {
+    delete catalogs.evaluators.Disconnect;
+  }
+});
+
+test("audit permits domain overrides while enforcing the legacy owner", async () => {
+  const { auditLocalization } = await import(`${localization}/audit.mjs`);
+  const directory = mkdtempSync(path.join(tmpdir(), "confuse-i18n-override-"));
+  const source = path.join(__dirname, "../next");
+  try {
+    for (const relative of ["localization/glossary.json", "localization/legacy-owners.json", "localization/adapters", "overlay/src/confuse/i18n/catalogs", "overlay/src/confuse/messages.zh-CN.json", "overlay/src/confuse/DesktopControls.tsx", "overlay/src/confuse/Unavailable.tsx", "overlay/src/confuse/local-deployment.ts"]) {
+      cpSync(path.join(source, relative), path.join(directory, relative), { recursive: true });
+    }
+    const evaluatorFile = path.join(directory, "overlay/src/confuse/i18n/catalogs/zh-CN/evaluators.json");
+    const evaluator = JSON.parse(readFileSync(evaluatorFile, "utf8"));
+    evaluator.Disconnect = "解除关联";
+    writeFileSync(evaluatorFile, JSON.stringify(evaluator, null, 2) + "\n");
+    const overridden = auditLocalization({ root: directory });
+    assert.equal(overridden.ok, true, overridden.errors.join("\n"));
+    assert.equal(overridden.catalogKeyCount, 152);
+
+    const shellFile = path.join(directory, "overlay/src/confuse/i18n/catalogs/zh-CN/shell.json");
+    const shell = JSON.parse(readFileSync(shellFile, "utf8"));
+    delete shell.Disconnect;
+    writeFileSync(shellFile, JSON.stringify(shell, null, 2) + "\n");
+    const missingOwner = auditLocalization({ root: directory });
+    assert.equal(missingOwner.ok, false);
+    assert(missingOwner.errors.some((error) => error.includes("Legacy owner migration mismatch: shell/Disconnect")));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("named interpolation preserves zero, empty, Chinese and brace-containing values", async () => {
@@ -102,6 +144,20 @@ test("all 72 routes, shared surfaces and explicit redirect destinations have one
   assert(routeAliases.every((alias) => alias.destination));
 });
 
+test("surveyed shared files have one owner and evaluator aliases are explicit", async () => {
+  const { ownersForStagedFile, requiredSharedTargets } = await import(`${localization}/ownership.mjs`);
+  const { routeAliases } = await import(`${localization}/manifest.mjs`);
+  for (const [file, expected] of requiredSharedTargets) {
+    assert.deepEqual(ownersForStagedFile(file), [expected], file);
+  }
+  assert.deepEqual(ownersForStagedFile("packages/shared/src/env.ts"), ["common"]);
+  assert.deepEqual(ownersForStagedFile("server/auth.ts"), ["common"]);
+  assert.deepEqual(ownersForStagedFile("features/monitors/components/MonitorForm.tsx"), ["alerts"]);
+  for (const route of ["evals/new.tsx", "evals/[evaluatorId].tsx", "evals/rules.tsx", "evals/v2/new.tsx", "evals/v2/[evaluatorId].tsx", "evals/v2/rules.tsx"]) {
+    assert(routeAliases.some((alias) => alias.route.endsWith(route) && alias.destination.includes("features/evals/v2/pages/")), route);
+  }
+});
+
 test("catalog migration preserves every legacy entry exactly once", async () => {
   const { catalogs } = await import("../next/overlay/src/confuse/i18n/catalog.mjs");
   const legacy = JSON.parse(readFileSync(path.join(__dirname, "../next/overlay/src/confuse/messages.zh-CN.json"), "utf8"));
@@ -144,7 +200,7 @@ test("glossary contains canonical concepts and source-identical content rules", 
   assert(glossary.sourceIdentical.managedTemplateContent.length >= 4);
 });
 
-test("baseline audit passes while require-complete rejects pending domains", async () => {
+test("151-key baseline cannot pass strict by flipping pending and dynamic declarations", async () => {
   const { auditLocalization } = await import(`${localization}/audit.mjs`);
   const baseline = auditLocalization();
   assert.equal(baseline.ok, true, baseline.errors.join("\n"));
@@ -153,9 +209,37 @@ test("baseline audit passes while require-complete rejects pending domains", asy
   assert.equal(baseline.pendingDomains.length, 17);
   assert.equal(baseline.dynamicKeys.length, 3);
   assert(baseline.resolvedDynamicKeys.length >= 9);
-  const strict = auditLocalization({ requireComplete: true });
-  assert.equal(strict.ok, false);
-  assert(strict.errors.some((error) => error.startsWith("Pending localization coverage:")));
+
+  const { localizationDomains } = await import(`${localization}/manifest.mjs`);
+  const previous = localizationDomains.map((entry) => ({ coverage: entry.coverage, pending: entry.coverage.pending, dynamicKeys: entry.coverage.dynamicKeys }));
+  try {
+    for (const entry of localizationDomains) {
+      entry.coverage.pending = false;
+      entry.coverage.dynamicKeys = [
+        ...(entry.coverage.dynamicKeys ?? []),
+        { domain: "*", expression: "description", catalogs: "all" },
+        { domain: "*", expression: "notice.title", catalogs: "all" },
+        { domain: "*", expression: "notice.message", catalogs: "all" },
+      ];
+    }
+    const strict = auditLocalization({ requireComplete: true });
+    assert.equal(strict.ok, false);
+    assert.equal(strict.catalogKeyCount, 151);
+    assert.deepEqual(strict.pendingDomains, []);
+    assert.deepEqual(strict.dynamicKeys, []);
+    assert.equal(strict.routeCoverage.routeCount, 72);
+    assert.equal(strict.routeCoverage.surfaceCount, 2);
+    assert.equal(strict.routeCoverage.unresolvedDynamicCount, 0);
+    assert(strict.routeCoverage.fileCount > 1000);
+    assert(strict.routeCoverage.unreviewedCount > 0);
+    assert(strict.errors.some((error) => error.startsWith("Unreviewed UI candidates in ")));
+  } finally {
+    for (const { coverage, pending, dynamicKeys } of previous) {
+      coverage.pending = pending;
+      if (dynamicKeys === undefined) delete coverage.dynamicKeys;
+      else coverage.dynamicKeys = dynamicKeys;
+    }
+  }
 });
 
 test("staged-source replacement is exact-once and target constrained", async () => {
@@ -170,6 +254,8 @@ test("staged-source replacement is exact-once and target constrained", async () 
     assert.equal(readFileSync(file, "utf8"), 'const title = t("Home");\n');
     assert.throws(() => context.replace("feature/page.tsx", 'const title = "Home";', 'const title = "Again";'), /did not match once/);
     assert.throws(() => context.replace("other/page.tsx", "x", "y"), /outside its registry ownership/);
+    writeFileSync(file, 'const title = "Langfuse Home";\n');
+    assert.throws(() => context.replace("feature/page.tsx", 'const title = "Langfuse Home";', 'const title = t("Home");'), /absent from its source/);
     assert.equal(matchesTarget("feature/page.tsx", ["feature/**"]), true);
     assert.equal(matchesTarget("feature-other/page.tsx", ["feature/**"]), false);
   } finally {

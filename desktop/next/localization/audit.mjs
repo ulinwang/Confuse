@@ -3,6 +3,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCoverageManifest } from "./coverage-manifest.mjs";
 import { localizationDomains, routeAliases, routeRedirects, routeOwners } from "./manifest.mjs";
+import { ownersForStagedFile, requiredSharedTargets } from "./ownership.mjs";
+import { collectRouteCoverage, evaluateRouteCoverage } from "./route-coverage.mjs";
 
 const expectedOwnerCounts = {
   home: 1,
@@ -177,6 +179,12 @@ export function auditLocalization(options = {}) {
     }
     if (!redirect.destination) errors.push(`Redirect/alias destination is not explicit: ${redirect.route}`);
   }
+  for (const [file, expectedOwner] of requiredSharedTargets) {
+    const owners = ownersForStagedFile(file);
+    if (owners.length !== 1 || owners[0] !== expectedOwner) {
+      errors.push(`Required shared target must have only ${expectedOwner} ownership: ${file} (${owners.join(", ") || "unowned"})`);
+    }
+  }
   for (const [index, entry] of localizationDomains.entries()) {
     const seen = new Set();
     for (const target of entry.targets) {
@@ -232,27 +240,29 @@ export function auditLocalization(options = {}) {
       }
     }
   }
-  for (const [key, owners] of keyOwners) {
-    if (owners.length > 1 && new Set(owners.map((owner) => owner.translation)).size > 1) {
-      errors.push(`Conflicting domain translations for ${key}: ${owners.map((owner) => owner.domain).join(", ")}`);
-    }
-  }
-
   const source = extractSourceKeys(root);
   const legacyFile = path.join(root, "overlay/src/confuse/messages.zh-CN.json");
   const legacy = existsSync(legacyFile)
     ? parseJsonWithDuplicates(readFileSync(legacyFile, "utf8")).value
     : {};
-  for (const [key, translation] of Object.entries(legacy)) {
-    const owners = keyOwners.get(key) ?? [];
-    if (owners.length !== 1 || owners[0].translation !== translation) {
-      errors.push(`Legacy migration mismatch: ${key}`);
+  const legacyOwners = parseJsonWithDuplicates(readFileSync(path.join(root, "localization/legacy-owners.json"), "utf8")).value;
+  const legacyOwnerEntries = Object.entries(legacyOwners).flatMap(([domain, keys]) => keys.map((key) => ({ domain, key })));
+  if (legacyOwnerEntries.length !== Object.keys(legacy).length ||
+      new Set(legacyOwnerEntries.map((entry) => entry.key)).size !== legacyOwnerEntries.length) {
+    errors.push("Legacy owner manifest must assign every legacy key exactly once");
+  }
+  for (const { domain, key } of legacyOwnerEntries) {
+    if (!Object.hasOwn(legacy, key) || catalogs[domain]?.[key] !== legacy[key]) {
+      errors.push(`Legacy owner migration mismatch: ${domain}/${key}`);
     }
+  }
+  for (const key of Object.keys(legacy)) {
+    if (!legacyOwnerEntries.some((entry) => entry.key === key)) errors.push(`Legacy key has no declared owner: ${key}`);
   }
   for (const item of source.literal) {
     const chain = item.scoped && item.domain !== "*"
       ? [catalogs[item.domain], catalogs.common].filter(Boolean)
-      : Object.values(catalogs);
+      : [legacy];
     if (!chain.some((catalog) => Object.hasOwn(catalog, item.key))) {
       errors.push(`Missing catalog key for ${item.domain}: ${item.key}`);
     }
@@ -274,13 +284,13 @@ export function auditLocalization(options = {}) {
   const unresolvedDynamicKeys = [];
   for (const dynamic of source.dynamic) {
     const rule = dynamicRules.find((candidate) =>
-      candidate.domain === dynamic.domain && candidate.expression === dynamic.expression);
+      (candidate.domain === dynamic.domain || candidate.domain === "*") && candidate.expression === dynamic.expression);
     if (!rule) {
       unresolvedDynamicKeys.push(dynamic);
       warnings.push(`Unresolved dynamic-key set: ${dynamic.domain}/${dynamic.expression} (${dynamic.file})`);
       continue;
     }
-    const keys = rule.catalogs === "all" ? [...keyOwners.keys()] : rule.keys;
+    const keys = rule.catalogs === "all" ? [...keyOwners.keys()] : rule.catalogs === "legacy" ? Object.keys(legacy) : rule.keys;
     for (const key of keys ?? []) {
       if (!keyOwners.has(key)) errors.push(`Dynamic key is absent from catalogs: ${dynamic.domain}/${key}`);
     }
@@ -315,6 +325,56 @@ export function auditLocalization(options = {}) {
     }
   }
 
+  let routeCoverage = null;
+  if (requireComplete) {
+    const web = options.web ?? path.join(root, ".workspace/web");
+    if (!existsSync(path.join(web, "confuse-upstream.json")) || !existsSync(path.join(web, "confuse-aliases.json"))) {
+      errors.push("Require-complete needs a staged build with route and alias manifests");
+    } else {
+      const closures = collectRouteCoverage(web);
+      const evaluated = evaluateRouteCoverage(closures, { catalogs, legacy });
+      errors.push(...evaluated.errors);
+      for (const dynamic of evaluated.dynamicCalls) {
+        errors.push(`Unresolved route dynamic-key set: ${dynamic.owner ?? "unowned"}/${dynamic.expression} (${dynamic.file}:${dynamic.line})`);
+      }
+      const byFile = new Map();
+      for (const candidate of evaluated.unreviewed) {
+        if (!byFile.has(candidate.file)) byFile.set(candidate.file, []);
+        byFile.get(candidate.file).push(candidate);
+      }
+      const groups = [...byFile.entries()];
+      for (const [file, candidates] of groups.slice(0, 250)) {
+        const owner = candidates[0].owner ?? "unowned";
+        const examples = candidates.slice(0, 3).map((candidate) => candidate.text).join(" | ");
+        errors.push(`Unreviewed UI candidates in ${file} (${owner}, ${candidates.length}): ${examples}`);
+      }
+      if (groups.length > 250) errors.push(`Additional files with unreviewed UI candidates: ${groups.length - 250}`);
+      routeCoverage = {
+        revision: closures.revision,
+        routeCount: Object.keys(closures.routes).length,
+        surfaceCount: Object.keys(closures.surfaces).length,
+        fileCount: closures.files.length,
+        candidateCount: closures.files.reduce((sum, file) => sum + file.candidates.length, 0),
+        translationCallCount: closures.files.reduce((sum, file) => sum + file.calls.length, 0),
+        unreviewedCount: evaluated.unreviewed.length,
+        unownedCount: evaluated.unowned.length,
+        unresolvedDynamicCount: evaluated.dynamicCalls.length,
+        routes: Object.fromEntries(Object.entries(closures.routes).map(([route, files]) => [route, files.length])),
+        surfaces: Object.fromEntries(Object.entries(closures.surfaces).map(([surface, files]) => [surface, files.length])),
+        unreviewed: evaluated.unreviewed,
+      };
+      if (routeCoverage.routeCount !== 72 || routeCoverage.surfaceCount !== 2) {
+        errors.push(`Route closure coverage mismatch: ${routeCoverage.routeCount} routes and ${routeCoverage.surfaceCount} surfaces`);
+      }
+      for (const [route, files] of Object.entries(closures.routes)) {
+        if (files.length === 0) errors.push(`Route import closure is empty: ${route}`);
+      }
+      for (const [surface, files] of Object.entries(closures.surfaces)) {
+        if (files.length === 0) errors.push(`Shared surface import closure is empty: ${surface}`);
+      }
+    }
+  }
+
   const pendingDomains = coverage.domains.filter((domain) => domain.pending).map((domain) => domain.domain);
   if (requireComplete) {
     if (pendingDomains.length) errors.push(`Pending localization coverage: ${pendingDomains.join(", ")}`);
@@ -333,6 +393,7 @@ export function auditLocalization(options = {}) {
     aliases: routeAliases,
     dynamicKeys: unresolvedDynamicKeys,
     resolvedDynamicKeys,
+    routeCoverage,
     warnings,
     errors,
   };
@@ -345,6 +406,9 @@ export function formatLocalizationReport(report) {
     `Pending coverage (${report.pendingDomains.length}): ${report.pendingDomains.join(", ") || "none"}.`,
     `Unresolved dynamic-key sets: ${report.dynamicKeys.length}.`,
   ];
+  if (report.routeCoverage) {
+    lines.push(`Route closures: ${report.routeCoverage.routeCount} routes, ${report.routeCoverage.surfaceCount} surfaces, ${report.routeCoverage.fileCount} files, ${report.routeCoverage.candidateCount} candidates, ${report.routeCoverage.unreviewedCount} unreviewed.`);
+  }
   for (const warning of report.warnings) lines.push(`WARN ${warning}`);
   for (const error of report.errors) lines.push(`ERROR ${error}`);
   lines.push(report.ok

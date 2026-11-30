@@ -10,17 +10,20 @@ export function matchesTarget(file, targets) {
   return targets.some((pattern) => patternRegex(pattern).test(file));
 }
 
-export function createAdapterContext({ src, domain, targets }) {
+export function createAdapterContext({ src, domain, targets, fallbackTargets = [], exclusiveTargets = [] }) {
   const files = new Set();
   const sourceKeys = new Set();
   let replacements = 0;
 
   function resolve(file) {
     const normalized = path.posix.normalize(file);
-    if (normalized.startsWith("../") || path.posix.isAbsolute(normalized) || !matchesTarget(normalized, targets)) {
+    const owned = matchesTarget(normalized, targets) ||
+      (matchesTarget(normalized, fallbackTargets) && !matchesTarget(normalized, exclusiveTargets));
+    if (normalized.startsWith("../") || path.posix.isAbsolute(normalized) || !owned) {
       throw new Error(`${domain} adapter target is outside its registry ownership: ${file}`);
     }
-    const absolute = path.join(src, ...normalized.split("/"));
+    const base = normalized.startsWith("packages/") ? path.resolve(src, "../..") : src;
+    const absolute = path.join(base, ...normalized.split("/"));
     files.add(normalized);
     return absolute;
   }
@@ -29,9 +32,15 @@ export function createAdapterContext({ src, domain, targets }) {
     return readFileSync(resolve(file), "utf8");
   }
 
+  function hasExactSourceKey(source, key) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return source.includes(JSON.stringify(key)) || source.includes(`'${key}'`) ||
+      source.trim() === key || new RegExp(`(?:^|>)\\s*${escaped}\\s*(?=<|\\{|$)`).test(source);
+  }
+
   function recordSourceKeys(before, after, allowedSourceKeys = []) {
     for (const match of after.matchAll(/\bt\(\s*["']([^"']+)["']/g)) {
-      if (!before.includes(match[1]) && !allowedSourceKeys.includes(match[1])) {
+      if (!hasExactSourceKey(before, match[1]) && !allowedSourceKeys.includes(match[1])) {
         throw new Error(`${domain} adaptation introduced a translation key absent from its source: ${match[1]}`);
       }
       sourceKeys.add(match[1]);

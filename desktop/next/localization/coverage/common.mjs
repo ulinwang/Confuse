@@ -5,8 +5,8 @@ export const coverage = {
   dynamicKeys: [
     { domain: "common", expression: "title", keys: ["Home", "Dashboards", "Alerts", "Tracing", "Sessions", "Users", "Topics", "Prompts", "Skills", "Datasets", "Experiments", "Evaluators", "Scores", "Playground", "Settings"] },
     { domain: "common", expression: "sourceTitle", keys: ["Home", "Dashboards", "Alerts", "Tracing", "Sessions", "Users", "Topics", "Prompts", "Skills", "Datasets", "Experiments", "Evaluators", "Scores", "Playground", "Settings"] },
-    { domain: "common", expression: "tab.label", catalogs: "all" },
-    { domain: "common", expression: "page.title", catalogs: "all" },
-    { domain: "common", expression: "group.section", catalogs: "all" },
+    { domain: "common", expression: "tab.label", catalogs: "legacy" },
+    { domain: "common", expression: "page.title", catalogs: "legacy" },
+    { domain: "common", expression: "group.section", catalogs: "legacy" },
   ],
 };

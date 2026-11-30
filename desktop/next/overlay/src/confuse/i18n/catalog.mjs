@@ -15,6 +15,7 @@ import settingsAccount from "./catalogs/zh-CN/settings-account.json" with { type
 import shell from "./catalogs/zh-CN/shell.json" with { type: "json" };
 import skills from "./catalogs/zh-CN/skills.json" with { type: "json" };
 import topics from "./catalogs/zh-CN/topics.json" with { type: "json" };
+import legacy from "../messages.zh-CN.json" with { type: "json" };
 
 export const catalogs = Object.freeze({
   annotation,
@@ -36,4 +37,5 @@ export const catalogs = Object.freeze({
   topics,
 });
 
+export const legacyCatalog = Object.freeze(legacy);
 export const catalogDomains = Object.freeze(Object.keys(catalogs));

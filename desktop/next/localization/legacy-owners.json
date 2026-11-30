@@ -1,0 +1,19 @@
+{
+  "common": ["Add filter", "Add to dataset", "Apply", "Archive", "Auto-refresh off", "Back", "Cancel", "Clear filters", "Close", "Close filters", "Column visibility", "Copy", "Create", "Delete", "Description", "Edit", "Env", "Environment", "Every {interval}", "Filters", "Loading…", "Name", "No data", "No results.", "Off", "Organization", "Project", "Query needs attention", "Read docs", "Refresh", "Reset", "Retry", "Row height", "Save", "Scores", "Search", "Select a page", "Sessions", "Settings", "Show/hide columns", "Skip", "Traces", "Users"],
+  "shell": ["Account", "Account menu for {name}", "Choose folder", "Choose session folder", "Collapse sidebar", "Connect", "Connect Agents", "Connected", "Connected · {files} files · {records} records imported", "Connected · {records} records imported · {skipped} skipped", "Context management", "Dark mode", "Detected", "Disconnect", "Expand sidebar", "Feature preview", "Import history", "Importing…", "Infrastructure", "Integrations", "Language", "Light mode", "Mark all read", "Move Confuse to Trash and delete its local workspace and credentials?", "No notifications", "Notifications", "Personal", "Profile", "Rescan", "Scanning…", "Session directory unavailable. Check access and retry.", "Sign out", "Some Agent records could not be read", "Support", "Switch to classic navigation", "System mode", "Theme", "Toggle Sidebar", "Try the new navigation", "Undetected", "Uninstall", "Uninstall Confuse", "V4 migration", "View mode", "{account}, {count} unread notifications", "{count} unread"],
+  "home": ["Configure Tracing", "Cost by model", "Cost by type", "Count of Traces", "Edit this dashboard in Dashboards", "Home", "Langfuse Home", "Model Usage", "Model costs", "Observations by Level", "Observations by time", "Token cost", "Traces by time", "Usage by model", "Usage by type", "User consumption"],
+  "dashboards-widgets": ["Dashboards"],
+  "alerts": ["Alerts"],
+  "observability": ["Observability", "Observations", "Tracing", "Traces contain details about LLM applications and can be created using the SDK."],
+  "topics": ["Topics"],
+  "prompts": ["Prompts"],
+  "skills": ["Skills"],
+  "datasets": ["Datasets"],
+  "experiments": ["Experiments"],
+  "evaluators": ["Evaluation", "Evaluators"],
+  "annotation": ["Human annotation"],
+  "scores": ["Scores evaluate LLM quality and can be created manually or using the SDK."],
+  "playground": ["Playground"],
+  "gateway": ["AI Gateway", "Budgets", "Connections & Models", "Gateway keys", "Guardrails", "Overview", "Projects"],
+  "settings-account": ["API Keys", "Account Settings", "Batch Actions", "Display Name", "Display Name Updated", "Export", "Export failed", "Export format", "Export ready", "Export traces", "Exports", "General", "LLM Connections", "Local export", "Model Definitions", "Organization Settings", "Protected Labels", "Scores Configs", "Your display name has been successfully updated.", "{count} traces saved to {path}"]
+}

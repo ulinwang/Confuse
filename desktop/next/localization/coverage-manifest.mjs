@@ -8,14 +8,16 @@ export function createCoverageManifest() {
     redirects: routeRedirects,
     aliases: routeAliases,
     surfaces: shellSurfaces,
-    domains: localizationDomains.map(({ domain, coverage, routes, targets }) => ({
+    domains: localizationDomains.map(({ domain, coverage, routes, targets, fallbackTargets }) => ({
       domain,
       pending: coverage.pending,
       status: coverage.status,
       notes: coverage.notes,
       dynamicKeys: coverage.dynamicKeys ?? [],
+      reviewedIgnores: coverage.reviewedIgnores ?? [],
       routes,
       targets,
+      fallbackTargets: fallbackTargets ?? [],
     })),
   };
 }

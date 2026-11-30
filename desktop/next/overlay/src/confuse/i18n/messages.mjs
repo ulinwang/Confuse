@@ -1,4 +1,4 @@
-import { catalogDomains, catalogs } from "./catalog.mjs";
+import { catalogs, legacyCatalog } from "./catalog.mjs";
 
 const placeholderPattern = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const missing = new Map();
@@ -16,7 +16,7 @@ function descriptor(message) {
 }
 
 function catalogChain(domain) {
-  if (domain === undefined) return catalogDomains.map((name) => catalogs[name]);
+  if (domain === undefined) return [legacyCatalog];
   return [catalogs[domain], catalogs.common].filter(Boolean);
 }
 
