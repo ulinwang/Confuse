@@ -11,6 +11,7 @@ const workspace = path.resolve("next", ".workspace", "web", ".next", "standalone
 const manifest = JSON.parse(await readFile("package.json", "utf8"));
 const { productName, appBundleId, version } = manifest;
 const bundleName = productName + ".app";
+const installGuide = "Install.txt";
 const destination = path.join(out, productName + "-" + version + "-arm64.dmg");
 const signIdentity = process.env.CONFUSE_SIGN_IDENTITY || "-";
 const signing = signIdentity === "-" ? ["--sign", "-"] : ["--sign", signIdentity, "--options", "runtime", "--timestamp"];
@@ -28,6 +29,7 @@ try {
   await access(path.join(workspace, ".workspace", "web", "confuse-upstream.json"));
   await access(path.join(workspace, "render-server.cjs"));
   await access(path.join(workspace, "LICENSE"));
+  await access(installGuide);
   await mkdir(out, { recursive: true });
   const [packagePath] = await packager({
     dir: ".",
@@ -54,6 +56,7 @@ try {
   await mkdir(volume);
   await rename(bundle, path.join(volume, bundleName));
   await symlink("/Applications", path.join(volume, "Applications"));
+  await cp(installGuide, path.join(volume, installGuide));
   run("/usr/bin/hdiutil", ["create", "-ov", "-format", "UDZO", "-volname", productName, "-srcfolder", volume, destination]);
   run("/usr/bin/hdiutil", ["verify", destination]);
   if (process.env.CONFUSE_NOTARY_PROFILE && signIdentity !== "-") {

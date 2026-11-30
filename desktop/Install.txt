@@ -1,0 +1,18 @@
+Confuse 安装说明 / Install Confuse
+
+1. 将 Confuse 拖入「应用程序」文件夹。
+   Drag Confuse into Applications.
+
+2. 如果 macOS 因无法验证开发者而阻止首次打开，请确认 DMG 下载自
+   Confuse 的 GitHub Releases，并核对随附的 SHA-256。然后打开
+   「终端」，运行下面的命令。
+   If macOS blocks the first launch because it cannot verify the developer,
+   confirm you downloaded the DMG from Confuse's GitHub Releases and verify
+   its SHA-256. Then open Terminal and run the following command.
+
+   /usr/bin/xattr -rd com.apple.quarantine "/Applications/Confuse.app"
+
+3. 再从「应用程序」打开 Confuse。
+   Open Confuse again from Applications.
+
+https://github.com/ulinwang/Confuse/releases
