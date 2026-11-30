@@ -570,11 +570,79 @@
     "mutation",
     "project"
   ],
+  "evals.allConfigs": [
+    "query",
+    "project"
+  ],
+  "evals.allTemplates": [
+    "query",
+    "project"
+  ],
+  "evals.allTemplatesForName": [
+    "query",
+    "project"
+  ],
+  "evals.avgCostByEvaluatorIds": [
+    "query",
+    "project"
+  ],
   "evals.codeEvalCapabilities": [
     "query",
     "application"
   ],
+  "evals.configById": [
+    "query",
+    "project"
+  ],
+  "evals.costByEvaluatorIds": [
+    "query",
+    "project"
+  ],
+  "evals.counts": [
+    "query",
+    "project"
+  ],
+  "evals.evalTemplateUsage": [
+    "query",
+    "project"
+  ],
+  "evals.evaluatorsByTemplateName": [
+    "query",
+    "project"
+  ],
+  "evals.getLogs": [
+    "query",
+    "project"
+  ],
   "evals.globalJobConfigs": [
+    "query",
+    "project"
+  ],
+  "evals.jobConfigsByDatasetId": [
+    "query",
+    "project"
+  ],
+  "evals.jobConfigsByTarget": [
+    "query",
+    "project"
+  ],
+  "evals.jobConfigsByTemplateName": [
+    "query",
+    "project"
+  ],
+  "evals.jobExecutionCountsByEvaluatorIds": [
+    "query",
+    "project"
+  ],
+  "evals.latestTemplates": [
+    "query",
+    "project"
+  ],
+  "evals.templateById": [
+    "query",
+    "project"
+  ],
+  "evals.templateNames": [
     "query",
     "project"
   ],

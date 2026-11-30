@@ -786,9 +786,14 @@ pub(super) fn record_run(
     target: &str,
     result: &Value,
 ) -> Result<Value> {
-    store.put_resource(project,RUNS,json!({"id":stable_id(&[rule,evaluator,target],16),"evaluatorId":evaluator,
+    store.put_resource(
+        project,
+        RUNS,
+        json!({"id":stable_id(&[rule,evaluator,target],16),"evaluatorId":evaluator,
         "ruleId":rule,"targetId":target,"success":result["success"],"error":result["error"],
-        "executionTraceId":result["executionTraceId"],"estimatedCostUsd":result["estimatedCostUsd"]}))
+        "executionTraceId":result["executionTraceId"],"estimatedCostUsd":result["estimatedCostUsd"],
+        "targetTraceId":result["targetTraceId"],"evaluatorVersionId":result["evaluatorVersionId"]}),
+    )
 }
 
 pub(super) fn has_run(

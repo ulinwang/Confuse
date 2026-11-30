@@ -548,7 +548,7 @@ async fn evaluate_sample(store: &Store, project: &str, job: &Value, sample: &Val
         } else {
             &assignment["variableMapping"]
         };
-        let result = evaluators::evaluate(
+        let mut result = evaluators::evaluate(
             store,
             project,
             Some(evaluator_id),
@@ -558,6 +558,8 @@ async fn evaluate_sample(store: &Store, project: &str, job: &Value, sample: &Val
         )
         .await
         .unwrap_or_else(|error| json!({"success":false,"error":error.to_string()}));
+        result["targetTraceId"] = json!(trace_id);
+        result["evaluatorVersionId"] = evaluator["latestVersion"]["id"].clone();
         if result["success"] == true {
             for mut score in evaluation_scores(&evaluator, &result) {
                 let mut metadata = score["metadata"].as_object().cloned().unwrap_or_default();

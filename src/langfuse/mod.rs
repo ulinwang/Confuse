@@ -24,6 +24,7 @@ mod experiment_items;
 pub(crate) mod gateway;
 pub(crate) mod gateway_budgets;
 pub(crate) mod gateway_connections;
+mod legacy_evaluators;
 pub(crate) mod model_pricing;
 pub(crate) mod monitors;
 pub(crate) mod playground;
@@ -195,6 +196,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
             json!({ "enabled": true, "supportedSourceCodeLanguages": ["TYPESCRIPT"] })
         }
         "evals.globalJobConfigs" => json!(evaluation_rules::MAX_BACKFILL_ITEMS),
+        _ if name.starts_with("evals.") => legacy_evaluators::request(store, project, name, input)?,
         "batchAction.runEvaluation.create" => evaluation_rules::queue_batch(store, project, input)?,
         "batchAction.addToDataset.create" => dataset_batch::queue(store, project, input)?,
         "batchAction.all" | "batchAction.byId" | "table.getIsBatchActionInProgress" => {
@@ -488,6 +490,7 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
                     }
                     "timestamp"
                     | "createdAt"
+                    | "latestCreatedAt"
                     | "validFrom"
                     | "validTo"
                     | "datasetVersion"
