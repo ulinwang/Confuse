@@ -8,6 +8,8 @@ const MAX_OUTPUT: usize = 512_000;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct Wire {
     turn: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
     step: Option<Step>,
 }
 
@@ -37,8 +39,10 @@ impl Session {
     pub(super) fn kimi_wire(&mut self, line: &Value, index: u64, time: i64) -> Option<Event> {
         match line["type"].as_str()? {
             "agent.turn.started" => {
-                self.kimi_wire.turn = string(line, "turnId");
-                self.kimi_wire.step = None;
+                self.kimi_wire = Wire {
+                    turn: string(line, "turnId"),
+                    ..Default::default()
+                };
                 None
             }
             "turn.prompt" => {
@@ -46,21 +50,26 @@ impl Session {
                 let turn = string(line, "turnId")
                     .or_else(|| self.kimi_wire.turn.clone())
                     .unwrap_or_else(|| format!("prompt:{prompt}"));
+                let prompt = format!("prompt:{prompt}");
                 self.kimi_wire.turn = Some(turn.clone());
+                self.kimi_wire.prompt = Some(prompt.clone());
                 self.kimi_wire.step = None;
                 Some(Event {
                     role: "user",
-                    id: Some(format!("prompt:{prompt}")),
+                    id: Some(prompt),
                     turn: Some(turn),
                     content: text_content(&line["input"]),
                     ..Default::default()
                 })
             }
-            "turn.ended" | "agent.turn.ended" => Some(Event {
-                role: "turn_end",
-                turn: Some(self.kimi_wire.turn.take()?),
-                ..Default::default()
-            }),
+            "turn.ended" | "agent.turn.ended" => {
+                self.kimi_wire.prompt = None;
+                Some(Event {
+                    role: "turn_end",
+                    turn: Some(self.kimi_wire.turn.take()?),
+                    ..Default::default()
+                })
+            }
             "llm.request" if line["kind"] == "loop" => {
                 self.model = string(line, "model").or_else(|| self.model.clone());
                 None
@@ -120,10 +129,15 @@ impl Session {
             }
             "tool.call" => {
                 let id = string(event, "toolCallId")?;
+                let parent = string(event, "stepUuid")
+                    .map(|uuid| format!("step:{uuid}"))
+                    .filter(|id| self.entry_turns.contains_key(id))
+                    .or_else(|| self.kimi_wire.prompt.clone());
                 Some(Event {
                     role: "tool",
                     id: Some(format!("tool-call:{id}")),
                     turn,
+                    parent,
                     label: string(event, "name"),
                     input: event.get("args").or_else(|| event.get("argsRaw")).cloned(),
                     metadata: json!({"toolCallId":id}),

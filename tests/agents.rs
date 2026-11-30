@@ -474,6 +474,7 @@ fn kimi_wire_history_replays_exhausted_cursors_and_resumes_an_open_step() {
         14
     );
     let call = rows.iter().find(|row| row.name == "read").unwrap();
+    assert_eq!(call.parent_id.as_ref(), Some(&generation.id));
     let result = rows
         .iter()
         .find(|row| row.parent_id.as_ref() == Some(&call.id))
