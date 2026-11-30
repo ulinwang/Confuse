@@ -14,6 +14,8 @@ const agents = {
   "claude-code": "Claude Code",
   "deepseek-harness": "DeepSeek Harness",
   pi: "Pi",
+  antigravity: "Antigravity",
+  "antigravity-ide": "Antigravity IDE",
 } as const;
 type Agent = keyof typeof agents;
 type Selection = { agent: Agent; root: string; history: boolean };

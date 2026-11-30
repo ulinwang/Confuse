@@ -60,22 +60,27 @@ impl Session {
         fallback_id: &str,
         received: i64,
     ) -> Option<Record> {
-        self.learn_header(line);
-        let time = line
-            .get("timestamp")
-            .or_else(|| line.get("time"))
-            .or_else(|| line["message"].get("timestamp"))
-            .and_then(parse_time)
-            .unwrap_or(received);
+        let antigravity = agent.is_antigravity();
+        let time = if antigravity {
+            line.get("created_at")
+        } else {
+            self.learn_header(line);
+            line.get("timestamp")
+                .or_else(|| line.get("time"))
+                .or_else(|| line["message"].get("timestamp"))
+        }
+        .and_then(parse_time)
+        .unwrap_or(received);
         let event = match agent {
             Agent::Pi | Agent::ClaudeCode => self.message(agent, line)?,
             Agent::Codex => self.codex(line)?,
             Agent::KimiCode => self.kimi(line)?,
             Agent::DeepSeekHarness => self.dsh(line)?,
+            Agent::Antigravity | Agent::AntigravityIde => self.antigravity(line)?,
         };
         let id = event.id.unwrap_or_else(|| index.to_string());
         let kind = match event.role {
-            "user" => "EVENT",
+            "user" | "error" => "EVENT",
             "assistant" => "GENERATION",
             "tool" => "TOOL",
             "usage" => "GENERATION",
@@ -112,7 +117,7 @@ impl Session {
             .get(&turn)
             .cloned()
             .unwrap_or((Value::Null, time));
-        let session = if self.id.is_empty() {
+        let session = if antigravity || self.id.is_empty() {
             fallback_id
         } else {
             &self.id
@@ -189,6 +194,48 @@ impl Session {
             trace,
             observation: Some(observation),
             root: matches!(event.role, "user" | "assistant"),
+        })
+    }
+
+    fn antigravity(&self, line: &Value) -> Option<Event> {
+        let status = line["status"].as_str()?;
+        if !matches!(status, "DONE" | "ERROR") {
+            return None;
+        }
+        let kind = line["type"].as_str()?;
+        let (role, label) = match kind {
+            "USER_INPUT" if !line["content"].is_null() => ("user", None),
+            "PLANNER_RESPONSE" => ("assistant", None),
+            "ERROR_MESSAGE" => ("error", Some("Agent error".to_owned())),
+            "SYSTEM_MESSAGE" | "USER_INPUT" | "CONVERSATION_HISTORY" | "CHECKPOINT" => return None,
+            "GENERIC" if line["source"] == "MODEL" => ("tool", Some("Tool result".to_owned())),
+            _ if line["source"] == "MODEL" => ("tool", Some(kind.to_owned())),
+            _ => return None,
+        };
+        let id = identifier(line, "step_index")?;
+        let mut metadata = json!({"stepIndex": line["step_index"], "type": kind});
+        for (field, key) in [
+            ("tool_calls", "toolCalls"),
+            ("truncated_fields", "truncatedFields"),
+        ] {
+            if let Some(value) = line.get(field).and_then(Value::as_array) {
+                metadata[key] = json!(value);
+            }
+        }
+        Some(Event {
+            role,
+            turn: self.entry_turns.get(&id).cloned(),
+            id: Some(id),
+            label,
+            model: string(line, "model"),
+            content: visible_content(&line["content"]),
+            usage: usage(line),
+            metadata,
+            error: string(line, "error").or_else(|| {
+                (status == "ERROR" || kind == "ERROR_MESSAGE")
+                    .then(|| "Antigravity step failed".to_owned())
+            }),
+            ..Default::default()
         })
     }
 
@@ -568,6 +615,7 @@ fn usage(value: &Value) -> Value {
                 "cached_input_tokens",
                 "cachedInputTokens",
                 "input_cache_read",
+                "cache_read_tokens",
             ][..],
         ),
         (

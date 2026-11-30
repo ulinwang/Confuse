@@ -1,6 +1,6 @@
 use confuse::{
     agents::{Agent, Collector, Discovery, Selection},
-    model::{TraceFilter, usage_total},
+    model::{TraceFilter, iso, now_ns, parse_time, usage_total},
     store::{DEFAULT_PROJECT, Store},
 };
 use serde_json::{Value, json};
@@ -8,7 +8,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::tempdir;
 
@@ -299,4 +299,324 @@ fn current_agent_records_use_the_shared_trace_model() {
         );
     }
     assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 4);
+}
+
+fn app_fixture(
+    directory: &Path,
+    agent: Agent,
+    identifier: &str,
+    binary: &str,
+    version: &str,
+) -> PathBuf {
+    let contents = directory.join(format!("{}.app/Contents", agent.label()));
+    let executable = contents.join("MacOS").join(binary);
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    plist::to_file_xml(
+        contents.join("Info.plist"),
+        &[
+            ("CFBundleIdentifier", identifier),
+            ("CFBundleExecutable", binary),
+            ("CFBundleShortVersionString", version),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>(),
+    )
+    .unwrap();
+    fs::write(&executable, "fixture, not executed").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    executable
+}
+
+#[test]
+fn antigravity_discovers_separate_bundles_and_history_roots() {
+    let temp = tempdir().unwrap();
+    let home = temp.path();
+    let applications = home.join("Applications");
+    let antigravity_root = home.join(".gemini/antigravity");
+    let ide_root = home.join(".gemini/antigravity-ide");
+    let cli = home.join(".local/bin/agy");
+    fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    fs::write(&cli, "CLI fixture").unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(&antigravity_root).unwrap();
+    let discovery = Discovery {
+        home: home.to_owned(),
+        bin_dirs: vec![home.join(".local/bin")],
+        applications: vec![applications.clone()],
+    };
+    app_fixture(
+        &applications,
+        Agent::Antigravity,
+        "com.google.antigravity",
+        "Electron",
+        "1.20.5",
+    );
+    assert!(discovery.find(Agent::Antigravity).executable.is_none());
+    app_fixture(
+        &applications,
+        Agent::AntigravityIde,
+        "com.example.other",
+        "Electron",
+        "2.8.0",
+    );
+    assert!(discovery.find(Agent::AntigravityIde).executable.is_none());
+    let app = app_fixture(
+        &applications,
+        Agent::Antigravity,
+        "com.google.antigravity",
+        "Antigravity",
+        "2.0.6",
+    );
+    let ide = app_fixture(
+        &applications,
+        Agent::AntigravityIde,
+        "com.google.antigravity-ide",
+        "Electron",
+        "2.8.0",
+    );
+    let app_result = discovery.find(Agent::Antigravity);
+    assert_eq!(app_result.executable, Some(app));
+    assert_eq!(app_result.version.as_deref(), Some("2.0.6"));
+    assert_eq!(app_result.root, antigravity_root);
+    assert!(app_result.root_readable);
+    let ide_result = discovery.find(Agent::AntigravityIde);
+    assert_eq!(ide_result.executable, Some(ide));
+    assert_eq!(ide_result.version.as_deref(), Some("2.8.0"));
+    assert_eq!(ide_result.root, ide_root);
+    assert!(!ide_result.root_readable);
+    assert_eq!(discovery.scan().len(), 7);
+}
+
+const CONVERSATION: &str = "17f87502-25e7-4055-88a3-1e702490aca7";
+
+fn antigravity_log(brain: &Path, name: &str) -> PathBuf {
+    brain
+        .join(CONVERSATION)
+        .join(".system_generated/logs")
+        .join(name)
+}
+
+fn antigravity_step(index: u64, kind: &str, time: &str, text: &str) -> Value {
+    json!({
+        "step_index":index,
+        "source":if kind == "USER_INPUT" { "USER_EXPLICIT" } else { "MODEL" },
+        "type":kind,
+        "status":"DONE",
+        "created_at":time,
+        "content":text
+    })
+}
+
+#[test]
+fn antigravity_imports_both_sources_with_the_same_conversation_id() {
+    let temp = tempdir().unwrap();
+    let app = temp.path().join("antigravity");
+    let ide_brain = temp.path().join("custom-ide-brain");
+    let full = antigravity_log(&app.join("brain"), "transcript_full.jsonl");
+    let compact = antigravity_log(&app.join("brain"), "transcript.jsonl");
+    let ide_log = antigravity_log(&ide_brain, "transcript.jsonl");
+    lines(
+        &compact,
+        &[antigravity_step(0, "USER_INPUT", TIME, "truncated copy")],
+    );
+    lines(
+        &antigravity_log(&app.join("brain"), "debug.jsonl"),
+        &[antigravity_step(99, "USER_INPUT", TIME, "unrelated JSONL")],
+    );
+    let mut reply = antigravity_step(1, "PLANNER_RESPONSE", TIME, "full reply");
+    reply["model"] = json!("gemini-fixture");
+    reply["input_tokens"] = json!(12);
+    reply["output_tokens"] = json!(4);
+    reply["cache_read_tokens"] = json!(30);
+    reply["tool_calls"] = json!([{"name":"list_directory","args":{"path":"fixture"}}]);
+    reply["thinking"] = json!("private fixture reasoning");
+    lines(
+        &full,
+        &[
+            antigravity_step(0, "USER_INPUT", TIME, "app prompt"),
+            reply,
+            antigravity_step(2, "GENERIC", TIME, "listed files"),
+            antigravity_step(3, "SYSTEM_MESSAGE", TIME, "system fixture"),
+        ],
+    );
+    lines(
+        &ide_log,
+        &[
+            antigravity_step(0, "USER_INPUT", TIME, "IDE prompt"),
+            antigravity_step(1, "PLANNER_RESPONSE", TIME, "IDE reply"),
+        ],
+    );
+    let store = Store::memory().unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(
+            DEFAULT_PROJECT,
+            &[
+                Selection {
+                    agent: Agent::Antigravity,
+                    root: app,
+                    history: true,
+                },
+                Selection {
+                    agent: Agent::AntigravityIde,
+                    root: ide_brain,
+                    history: true,
+                },
+            ],
+        )
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (traces, count) = store
+        .traces(DEFAULT_PROJECT, &TraceFilter::default(), 20, 0)
+        .unwrap();
+    assert_eq!(count, 2);
+    for (agent, input, reply) in [
+        (Agent::Antigravity, "app prompt", "full reply"),
+        (Agent::AntigravityIde, "IDE prompt", "IDE reply"),
+    ] {
+        let trace = traces
+            .iter()
+            .find(|trace| trace.source == agent.label())
+            .unwrap();
+        assert_eq!(
+            trace.session_id,
+            Some(format!("{}:{CONVERSATION}", agent.id()))
+        );
+        assert_eq!(trace.input, input);
+        assert_eq!(trace.output, reply);
+        assert_eq!(Some(trace.start_ns), parse_time(&json!(TIME)));
+    }
+    let (observations, count) = store
+        .observations(DEFAULT_PROJECT, None, None, 20, 0)
+        .unwrap();
+    assert_eq!(count, 5);
+    let model = observations
+        .iter()
+        .find(|row| row.model.as_deref() == Some("gemini-fixture"))
+        .unwrap();
+    assert_eq!(usage_total(&model.usage), Some(16));
+    assert_eq!(model.usage["input_cached"], 30);
+    assert_eq!(model.metadata["toolCalls"][0]["name"], "list_directory");
+    assert!(
+        !model
+            .metadata
+            .to_string()
+            .contains("private fixture reasoning")
+    );
+    assert!(
+        observations
+            .iter()
+            .any(|row| row.kind == "TOOL" && row.output == "listed files")
+    );
+    assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 2);
+    let other = store.create_project("Other").unwrap();
+    collector.update(&other.id).unwrap();
+    assert_eq!(
+        store
+            .traces(&other.id, &TraceFilter::default(), 20, 0)
+            .unwrap()
+            .1,
+        0
+    );
+}
+
+#[test]
+fn antigravity_history_opt_out_survives_transcript_rewrites_and_restart() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity");
+    let transcript = antigravity_log(&root.join("brain"), "transcript.jsonl");
+    let old = antigravity_step(0, "USER_INPUT", TIME, "old prompt");
+    lines(&transcript, std::slice::from_ref(&old));
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(
+            DEFAULT_PROJECT,
+            &[Selection {
+                agent: Agent::Antigravity,
+                root,
+                history: false,
+            }],
+        )
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(
+        store
+            .observations(DEFAULT_PROJECT, None, None, 20, 0)
+            .unwrap()
+            .1,
+        0
+    );
+
+    let new_time = iso(now_ns() + 1_000_000_000);
+    let prompt = antigravity_step(10, "USER_INPUT", &new_time, "new prompt");
+    let mut reply = antigravity_step(11, "PLANNER_RESPONSE", &new_time, "original reply");
+    reply["input_tokens"] = json!(8);
+    reply["output_tokens"] = json!(2);
+    let mut tool = antigravity_step(12, "GENERIC", &new_time, "running tool");
+    tool["status"] = json!("RUNNING");
+    lines(&transcript, &[prompt, reply.clone(), tool.clone()]);
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (before, count) = store
+        .observations(DEFAULT_PROJECT, None, None, 20, 0)
+        .unwrap();
+    assert_eq!(count, 2);
+    let original_id = before
+        .iter()
+        .find(|row| row.kind == "GENERATION")
+        .unwrap()
+        .id
+        .clone();
+    drop(collector);
+    drop(store);
+
+    reply["content"] = json!("updated reply");
+    tool["content"] = json!("completed tool");
+    tool["status"] = json!("DONE");
+    fs::write(&transcript, format!("{old}\n{reply}\n{tool}\n")).unwrap();
+    let mut file = OpenOptions::new().append(true).open(&transcript).unwrap();
+    let later = antigravity_step(13, "PLANNER_RESPONSE", &new_time, "later reply").to_string();
+    let split = later.len() / 2;
+    file.write_all(&later.as_bytes()[..split]).unwrap();
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(
+        store
+            .observations(DEFAULT_PROJECT, None, None, 20, 0)
+            .unwrap()
+            .1,
+        3
+    );
+
+    file.write_all(&later.as_bytes()[split..]).unwrap();
+    file.write_all(b"\n").unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (observations, count) = store
+        .observations(DEFAULT_PROJECT, None, None, 20, 0)
+        .unwrap();
+    assert_eq!(count, 4);
+    let updated = observations
+        .iter()
+        .find(|row| row.id == original_id)
+        .unwrap();
+    assert_eq!(updated.input, "new prompt");
+    assert_eq!(updated.output, "updated reply");
+    assert_eq!(
+        observations
+            .iter()
+            .filter_map(|row| usage_total(&row.usage))
+            .sum::<i64>(),
+        10
+    );
+    assert_eq!(
+        store
+            .traces(DEFAULT_PROJECT, &TraceFilter::default(), 20, 0)
+            .unwrap()
+            .1,
+        1
+    );
 }

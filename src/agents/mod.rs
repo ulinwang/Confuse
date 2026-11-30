@@ -4,7 +4,7 @@ mod normalize;
 pub use discover::{Discovery, Installation};
 
 use crate::{
-    model::{Record, iso, now_ns},
+    model::{Record, iso, now_ns, parse_time, stable_id},
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
@@ -34,15 +34,19 @@ pub enum Agent {
     #[serde(rename = "deepseek-harness")]
     DeepSeekHarness,
     Pi,
+    Antigravity,
+    AntigravityIde,
 }
 
 impl Agent {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::KimiCode,
         Self::Codex,
         Self::ClaudeCode,
         Self::DeepSeekHarness,
         Self::Pi,
+        Self::Antigravity,
+        Self::AntigravityIde,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -52,6 +56,8 @@ impl Agent {
             Self::ClaudeCode => "claude-code",
             Self::DeepSeekHarness => "deepseek-harness",
             Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
+            Self::AntigravityIde => "antigravity-ide",
         }
     }
 
@@ -62,6 +68,8 @@ impl Agent {
             Self::ClaudeCode => "Claude Code",
             Self::DeepSeekHarness => "DeepSeek Harness",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
+            Self::AntigravityIde => "Antigravity IDE",
         }
     }
 
@@ -70,8 +78,12 @@ impl Agent {
             Self::KimiCode | Self::DeepSeekHarness => &["sessions"],
             Self::Codex => &["sessions", "archived_sessions"],
             Self::ClaudeCode => &["projects"],
-            Self::Pi => &[],
+            Self::Pi | Self::Antigravity | Self::AntigravityIde => &[],
         }
+    }
+
+    fn is_antigravity(self) -> bool {
+        matches!(self, Self::Antigravity | Self::AntigravityIde)
     }
 }
 
@@ -103,6 +115,25 @@ struct Cursor {
     compressed: bool,
     caught_up: bool,
     session: Session,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    transcript_steps: BTreeMap<String, String>,
+}
+
+impl Cursor {
+    fn is_changed_transcript_step(&mut self, line: &[u8], record: &Record) -> Result<bool> {
+        let Some(observation) = &record.observation else {
+            return Ok(true);
+        };
+        let turn_context =
+            serde_json::to_string(&(&record.trace.id, record.trace.start_ns, &observation.input))?;
+        let revision = stable_id(&[std::str::from_utf8(line)?, &turn_context], 16);
+        if self.transcript_steps.get(&observation.id) == Some(&revision) {
+            return Ok(false);
+        }
+        self.transcript_steps
+            .insert(observation.id.clone(), revision);
+        Ok(true)
+    }
 }
 
 #[derive(Default)]
@@ -245,6 +276,7 @@ impl Collector {
         counts: &mut Counts,
     ) -> Result<()> {
         let agent = source.selection.agent;
+        let snapshot = agent.is_antigravity();
         let root = source.selection.root.to_string_lossy();
         let canonical = file.path.canonicalize()?;
         if !canonical.starts_with(source.selection.root.canonicalize()?) {
@@ -273,13 +305,21 @@ impl Collector {
             && cursor.caught_up
             && cursor.snapshot_len == len
             && cursor.snapshot_modified == modified
+            && !(snapshot && source.pending)
         {
             return Ok(());
         }
-        let capture_baseline =
-            persistent.is_none() && !source.selection.history && modified <= source.initial_ns;
+        let capture_baseline = !snapshot
+            && persistent.is_none()
+            && !source.selection.history
+            && modified <= source.initial_ns;
         let mut handle = handle;
-        let seekable = same_inode && !file.compressed && !cursor.compressed && cursor.bytes <= len;
+        // Antigravity rewrites step snapshots. A byte offset can miss changes to earlier steps.
+        let seekable = !snapshot
+            && same_inode
+            && !file.compressed
+            && !cursor.compressed
+            && cursor.bytes <= len;
         let mut reader: Box<dyn BufRead> = if file.compressed {
             Box::new(BufReader::new(zstd::stream::read::Decoder::new(handle)?))
         } else {
@@ -291,8 +331,8 @@ impl Collector {
         let mut observed_lines = if seekable { cursor.lines } else { 0 };
         let mut observed_bytes = if seekable { cursor.bytes } else { 0 };
         let prev_line = cursor.lines;
-        let mut position_is_prefix = !seekable && persistent.is_some();
-        if !seekable && !file.compressed && same_inode && cursor.bytes > len {
+        let mut position_is_prefix = !snapshot && !seekable && persistent.is_some();
+        if !snapshot && !seekable && !file.compressed && same_inode && cursor.bytes > len {
             cursor = Cursor::default();
             position_is_prefix = false;
         }
@@ -349,19 +389,27 @@ impl Collector {
             }
             match serde_json::from_slice::<Value>(&line) {
                 Ok(event) => {
-                    let old_event = persistent.is_none()
-                        && !source.selection.history
-                        && event
-                            .get("timestamp")
-                            .or_else(|| event.get("time"))
-                            .and_then(crate::model::parse_time)
-                            .is_some_and(|time| time < source.initial_ns);
+                    let old_event = !source.selection.history
+                        && if snapshot {
+                            event
+                                .get("created_at")
+                                .and_then(parse_time)
+                                .is_none_or(|time| time < source.initial_ns)
+                        } else {
+                            persistent.is_none()
+                                && event
+                                    .get("timestamp")
+                                    .or_else(|| event.get("time"))
+                                    .and_then(parse_time)
+                                    .is_some_and(|time| time < source.initial_ns)
+                        };
                     if capture_baseline || old_event {
                         cursor.session.learn_header(&event);
                     } else if let Some(record) =
                         cursor
                             .session
                             .normalize(agent, &event, observed_lines, &file.key, now_ns())
+                        && (!snapshot || cursor.is_changed_transcript_step(&line, &record)?)
                     {
                         records.push(record);
                     }
@@ -369,7 +417,10 @@ impl Collector {
                 Err(_) => counts.skipped += 1,
             }
             processed += 1;
-            if processed >= ROWS_PER_TRANSACTION && !capture_baseline {
+            if processed >= ROWS_PER_TRANSACTION
+                && !capture_baseline
+                && (!snapshot || !records.is_empty())
+            {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
                 self.commit(project, source, file, &cursor, &records)?;
@@ -429,6 +480,9 @@ impl Collector {
 }
 
 fn find_sessions(agent: Agent, root: &Path) -> Result<Vec<Candidate>> {
+    if agent.is_antigravity() {
+        return find_antigravity_sessions(root);
+    }
     let configured = agent.directories();
     let mut files = Vec::new();
     if configured.is_empty() {
@@ -507,6 +561,49 @@ fn find_sessions(agent: Agent, root: &Path) -> Result<Vec<Candidate>> {
         candidates.insert(key, candidate);
     }
     Ok(candidates.into_values().collect())
+}
+
+fn find_antigravity_sessions(root: &Path) -> Result<Vec<Candidate>> {
+    let brain = root.join("brain");
+    let root = if brain.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        &brain
+    } else {
+        root
+    };
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(key) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let generated = entry.path().join(".system_generated");
+        let logs = generated.join("logs");
+        if ![&generated, &logs]
+            .into_iter()
+            .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        {
+            continue;
+        }
+        if let Some(path) = ["transcript_full.jsonl", "transcript.jsonl"]
+            .into_iter()
+            .map(|name| logs.join(name))
+            .find(|path| {
+                path.symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            })
+        {
+            candidates.push(Candidate {
+                key,
+                path,
+                version: 0,
+                compressed: false,
+            });
+        }
+    }
+    Ok(candidates)
 }
 
 fn visit(root: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<()> {
