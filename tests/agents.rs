@@ -1,6 +1,6 @@
 use confuse::{
     agents::{Agent, Collector, Discovery, Selection},
-    model::{Observation, Record, Trace, TraceFilter, parse_time, usage_total},
+    model::{Observation, Record, Trace, TraceFilter, parse_time, stable_id, usage_total},
     store::{DEFAULT_PROJECT, Store},
 };
 use rusqlite::Connection;
@@ -693,5 +693,175 @@ fn codex_upgrade_repairs_observations_without_original_rollouts() {
         assert_eq!(count, 1);
         assert_eq!(sdk[0].id, "sdk-root");
         assert!(sdk[0].parent_id.is_none());
+    }
+}
+
+#[test]
+fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
+    for migrated in [false, true] {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("confuse.sqlite");
+        let original = Trace {
+            id: "z-original-turn".to_owned(),
+            session_id: Some("codex:fixture".to_owned()),
+            source: "Codex".to_owned(),
+            start_ns: 100,
+            end_ns: 200,
+            ..Default::default()
+        };
+        let next = Trace {
+            id: "a-next-turn".to_owned(),
+            start_ns: 210,
+            end_ns: 350,
+            ..original.clone()
+        };
+        let span = |trace: &Trace| stable_id(&["codex", &trace.id, "turn"], 8);
+        let entry = |trace: &Trace, id: &str, kind: &str, parent_id, end_ns, metadata| Record {
+            trace: trace.clone(),
+            observation: Some(Observation {
+                id: id.to_owned(),
+                trace_id: trace.id.clone(),
+                kind: kind.to_owned(),
+                parent_id,
+                start_ns: end_ns - 1,
+                end_ns,
+                metadata,
+                ..Default::default()
+            }),
+            root: false,
+        };
+        {
+            let store = Store::open(&db).unwrap();
+            let mut records = vec![
+                entry(
+                    &original,
+                    "call",
+                    "TOOL",
+                    migrated.then(|| span(&original)),
+                    200,
+                    json!({"toolCallId":"fixture-call"}),
+                ),
+                entry(
+                    &next,
+                    "next-message",
+                    "EVENT",
+                    migrated.then(|| span(&next)),
+                    240,
+                    Value::Null,
+                ),
+                entry(
+                    &next,
+                    "saved-result",
+                    "TOOL",
+                    Some(if migrated {
+                        span(&next)
+                    } else {
+                        "wrong-parent".to_owned()
+                    }),
+                    350,
+                    if migrated {
+                        json!({"toolCallId":"fixture-call","toolResult":true})
+                    } else {
+                        json!({"toolCallId":"fixture-call"})
+                    },
+                ),
+            ];
+            if migrated {
+                for trace in [&original, &next] {
+                    records.push(entry(
+                        trace,
+                        &span(trace),
+                        "SPAN",
+                        None,
+                        trace.end_ns,
+                        Value::Null,
+                    ));
+                }
+            }
+            let other = Trace {
+                id: "decoy".to_owned(),
+                session_id: Some("codex:unrelated".to_owned()),
+                ..next.clone()
+            };
+            records.push(entry(
+                &other,
+                "wrong-parent",
+                "TOOL",
+                migrated.then(|| span(&other)),
+                205,
+                json!({"toolCallId":"fixture-call"}),
+            ));
+            if migrated {
+                records.push(entry(
+                    &other,
+                    &span(&other),
+                    "SPAN",
+                    None,
+                    other.end_ns,
+                    Value::Null,
+                ));
+            }
+            store.ingest(DEFAULT_PROJECT, &records).unwrap();
+            store.put_score(DEFAULT_PROJECT, json!({
+                "id":"result-score","name":"test","value":1,"traceId":next.id,"observationId":"saved-result",
+            })).unwrap();
+        }
+        let conn = Connection::open(&db).unwrap();
+        if migrated {
+            conn.execute(
+                "UPDATE settings SET value=1 WHERE key='agent:codex:turn-spans'",
+                [],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "DELETE FROM settings WHERE key='agent:codex:turn-spans'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        for _ in 0..2 {
+            let store = Store::open(&db).unwrap();
+            let (previous_rows, count) = store
+                .observations(DEFAULT_PROJECT, Some(&original.id), None, 10, 0)
+                .unwrap();
+            assert_eq!(count, 3, "previous migration applied: {migrated}");
+            let result = previous_rows
+                .iter()
+                .find(|row| row.id == "saved-result")
+                .unwrap();
+            assert_eq!(result.trace_id, original.id);
+            assert_eq!(result.parent_id.as_deref(), Some("call"));
+            assert_eq!(result.end_ns, 350);
+            assert_eq!(
+                previous_rows
+                    .iter()
+                    .find(|row| row.kind == "SPAN")
+                    .unwrap()
+                    .end_ns,
+                350
+            );
+            let (next_rows, count) = store
+                .observations(DEFAULT_PROJECT, Some(&next.id), None, 10, 0)
+                .unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(
+                next_rows
+                    .iter()
+                    .find(|row| row.kind == "SPAN")
+                    .unwrap()
+                    .end_ns,
+                240
+            );
+            assert_eq!(
+                store
+                    .score(DEFAULT_PROJECT, "result-score")
+                    .unwrap()
+                    .unwrap()["traceId"],
+                original.id
+            );
+        }
     }
 }

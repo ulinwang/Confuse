@@ -3,11 +3,19 @@ use crate::{
     store::{Store, decode},
 };
 use anyhow::Result;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MIGRATION: &str = "agent:codex:turn-spans";
+const MIGRATION_VERSION: i64 = 2;
+
+struct StoredTool {
+    trace: String,
+    id: String,
+    parent: Option<String>,
+    call_id: Option<String>,
+}
 
 pub(super) fn turn_span_id(trace_id: &str) -> String {
     stable_id(&["codex", trace_id, "turn"], 8)
@@ -22,25 +30,8 @@ pub(super) fn restore_tool_ids(
     if entry_turns.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let calls = store.access(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT json_extract(o.data,'$.metadata.toolCallId'), o.id, o.trace
-             FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
-             WHERE t.project=?1 AND t.session=?2 AND t.source='Codex' AND o.kind='TOOL'
-               AND json_type(o.data,'$.metadata.toolCallId')='text'
-               AND json_extract(o.data,'$.metadata.toolResult') IS NOT 1
-             ORDER BY o.start_ns,o.id",
-        )?;
-        Ok(stmt
-            .query_map(params![project, format!("codex:{session}")], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    })?;
+    let calls =
+        store.access(|conn| stored_tools(conn, project, &format!("codex:{session}"), false))?;
     if calls.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -52,11 +43,41 @@ pub(super) fn restore_tool_ids(
         .collect();
     Ok(calls
         .into_iter()
-        .filter_map(|(call, observation, trace)| {
-            let (id, turn) = entries.get(&observation)?;
-            (stable_id(&["codex", session, turn], 16) == trace).then(|| (call, (*id).clone()))
+        .filter_map(|call| {
+            let (id, turn) = entries.get(&call.id)?;
+            let call_id = call.call_id?;
+            (stable_id(&["codex", session, turn], 16) == call.trace)
+                .then(|| (call_id, (*id).clone()))
         })
         .collect())
+}
+
+fn stored_tools(
+    conn: &Connection,
+    project: &str,
+    session: &str,
+    results: bool,
+) -> Result<Vec<StoredTool>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.trace,o.id,o.parent,
+            CASE WHEN json_type(o.data,'$.metadata.toolCallId')='text'
+                 THEN json_extract(o.data,'$.metadata.toolCallId') END
+         FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
+         WHERE t.project=?1 AND t.session=?2 AND t.source='Codex' AND o.kind='TOOL'
+           AND (json_extract(o.data,'$.metadata.toolResult') IS 1)=?3
+           AND (?3 OR json_type(o.data,'$.metadata.toolCallId')='text')
+         ORDER BY o.start_ns,o.id,o.trace",
+    )?;
+    Ok(stmt
+        .query_map(params![project, session, results], |row| {
+            Ok(StoredTool {
+                trace: row.get(0)?,
+                id: row.get(1)?,
+                parent: row.get(2)?,
+                call_id: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn write_records(tx: &Transaction, project: &str, records: &[Record]) -> Result<()> {
@@ -83,49 +104,185 @@ pub(super) fn write_records(tx: &Transaction, project: &str, records: &[Record])
 
 pub(crate) fn migrate_turn_spans(store: &Store) -> Result<()> {
     store.transaction(|tx| {
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)",
-            [MIGRATION],
-            |row| row.get::<_, bool>(0),
-        )? {
+        let version: i64 = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                [MIGRATION],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if version >= MIGRATION_VERSION {
             return Ok(());
         }
+        if version == 0 {
+            migrate_roots(tx)?;
+        }
         let mut stmt = tx.prepare(
-            "SELECT project,id FROM traces WHERE source='Codex' AND substr(session,1,6)='codex:'",
+            "SELECT DISTINCT project,session FROM traces
+             WHERE source='Codex' AND substr(session,1,6)='codex:'",
         )?;
-        let traces = stmt
+        let sessions = stmt
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (project, trace_id) in traces {
-            let span = turn_span_id(&trace_id);
-            let mut stmt =
-                tx.prepare("SELECT data FROM observations WHERE project=?1 AND trace=?2")?;
-            let observations = stmt
-                .query_map(params![project, trace_id], |row| row.get::<_, String>(0))?
-                .map(|row| decode::<Observation>(&row?))
-                .collect::<Result<Vec<_>>>()?;
-            let (results, other): (Vec<_>, Vec<_>) = observations
-                .into_iter()
-                .filter(|obs| obs.id != span)
-                .partition(|obs| obs.kind == "TOOL" && obs.parent_id.is_some());
-            for mut obs in other {
-                obs.parent_id = Some(span.clone());
-                Store::write_observation(tx, &project, &trace_id, &obs)?;
-            }
-            for mut result in results {
-                result.parent_id = Some(tool_parent(tx, &project, &span, &result)?);
-                if let Some(metadata) = result.metadata.as_object_mut() {
-                    metadata.insert("toolResult".to_owned(), json!(true));
-                }
-                Store::write_observation(tx, &project, &trace_id, &result)?;
-            }
-            write_turn_span(tx, &project, &trace_id)?;
+        for (project, session) in sessions {
+            repair_tool_results(tx, &project, &session)?;
         }
-        tx.execute("INSERT INTO settings(key,value) VALUES(?1,1)", [MIGRATION])?;
+        tx.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![MIGRATION, MIGRATION_VERSION],
+        )?;
         Ok(())
     })
+}
+
+fn migrate_roots(tx: &Transaction) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT project,id FROM traces WHERE source='Codex' AND substr(session,1,6)='codex:'",
+    )?;
+    let traces = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (project, trace_id) in traces {
+        let span = turn_span_id(&trace_id);
+        let mut stmt =
+            tx.prepare("SELECT data FROM observations WHERE project=?1 AND trace=?2 AND id<>?3")?;
+        let observations = stmt
+            .query_map(params![project, trace_id, span], |row| {
+                row.get::<_, String>(0)
+            })?
+            .map(|row| decode::<Observation>(&row?))
+            .collect::<Result<Vec<_>>>()?;
+        for mut obs in observations {
+            if obs.kind == "TOOL"
+                && obs.parent_id.is_some()
+                && let Some(metadata) = obs.metadata.as_object_mut()
+            {
+                // Preserve the old parent ID until calls from all turns are available.
+                metadata.insert("toolResult".to_owned(), json!(true));
+            } else {
+                obs.parent_id = Some(span.clone());
+            }
+            Store::write_observation(tx, &project, &trace_id, &obs)?;
+        }
+        write_turn_span(tx, &project, &trace_id)?;
+    }
+    Ok(())
+}
+
+fn repair_tool_results(tx: &Transaction, project: &str, session: &str) -> Result<()> {
+    let results = stored_tools(tx, project, session, true)?;
+    if results.is_empty() {
+        return Ok(());
+    }
+    let mut calls = BTreeMap::<String, Vec<StoredTool>>::new();
+    for mut call in stored_tools(tx, project, session, false)? {
+        if let Some(call_id) = call.call_id.take() {
+            calls.entry(call_id).or_default().push(call);
+        }
+    }
+    let mut touched = BTreeSet::new();
+    for result in results {
+        let call = result
+            .call_id
+            .as_deref()
+            .and_then(|call_id| calls.get(call_id))
+            .and_then(|matches| match_tool_call(matches, &result));
+        let trace = call.map_or(result.trace.as_str(), |call| call.trace.as_str());
+        let parent = call.map_or_else(|| turn_span_id(trace), |call| call.id.clone());
+        if trace == result.trace && result.parent.as_deref() == Some(&parent) {
+            continue;
+        }
+        let raw: String = tx.query_row(
+            "SELECT data FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+            params![project, result.trace, result.id],
+            |row| row.get(0),
+        )?;
+        let mut obs: Observation = decode(&raw)?;
+        obs.trace_id = trace.to_owned();
+        obs.parent_id = Some(parent);
+        if trace == result.trace {
+            Store::write_observation(tx, project, trace, &obs)?;
+        } else if move_tool_result(tx, project, &result.trace, &obs)? {
+            touched.insert(result.trace);
+            touched.insert(obs.trace_id);
+        } else {
+            obs.trace_id = result.trace;
+            obs.parent_id = Some(turn_span_id(&obs.trace_id));
+            Store::write_observation(tx, project, &obs.trace_id, &obs)?;
+        }
+    }
+    for trace in touched {
+        tx.execute(
+            "UPDATE traces SET data=json_set(data,'$.end_ns',MAX(start_ns,COALESCE((
+                SELECT MAX(json_extract(data,'$.end_ns')) FROM observations
+                WHERE project=?1 AND trace=?2 AND id<>?3
+             ),json_extract(traces.data,'$.end_ns'))))
+             WHERE project=?1 AND id=?2",
+            params![project, trace, turn_span_id(&trace)],
+        )?;
+        write_turn_span(tx, project, &trace)?;
+    }
+    Ok(())
+}
+
+fn match_tool_call<'a>(calls: &'a [StoredTool], result: &StoredTool) -> Option<&'a StoredTool> {
+    // A cross-turn match needs an unambiguous call ID or an exact parent.
+    let exact = |call: &&StoredTool| result.parent.as_deref() == Some(&call.id);
+    let mut local = calls.iter().rev().filter(|call| call.trace == result.trace);
+    local
+        .clone()
+        .find(exact)
+        .or_else(|| {
+            let mut exact = calls.iter().filter(exact);
+            exact.next().filter(|_| exact.next().is_none())
+        })
+        .or_else(|| local.next())
+        .or(match calls {
+            [call] => Some(call),
+            _ => None,
+        })
+}
+
+fn move_tool_result(
+    tx: &Transaction,
+    project: &str,
+    old_trace: &str,
+    obs: &Observation,
+) -> Result<bool> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT data FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+            params![project, obs.trace_id, obs.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = existing {
+        let existing: Observation = decode(&raw)?;
+        if existing.kind != "TOOL"
+            || existing.metadata["toolResult"] != true
+            || existing.metadata["toolCallId"] != obs.metadata["toolCallId"]
+        {
+            return Ok(false);
+        }
+    } else {
+        Store::write_observation(tx, project, &obs.trace_id, obs)?;
+    }
+    tx.execute(
+        "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4)
+         WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
+        params![project, old_trace, obs.id, obs.trace_id],
+    )?;
+    tx.execute(
+        "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+        params![project, old_trace, obs.id],
+    )?;
+    Ok(true)
 }
 
 fn tool_parent(
