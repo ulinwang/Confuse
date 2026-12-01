@@ -379,14 +379,53 @@ impl Store {
         old_id: &str,
         obs: &Observation,
     ) -> Result<()> {
+        if old_trace == obs.trace_id && old_id == obs.id {
+            return Ok(());
+        }
         tx.execute(
             "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4,'$.observationId',?5)
              WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
             params![project, old_trace, old_id, obs.trace_id, obs.id],
         )?;
         tx.execute(
+            "INSERT INTO media_trace_links(project,media_id,trace,observation,field)
+             SELECT project,media_id,?4,?5,field FROM media_trace_links
+             WHERE project=?1 AND trace=?2 AND observation=?3
+             ON CONFLICT(project,media_id,trace,observation,field) DO NOTHING",
+            params![project, old_trace, old_id, obs.trace_id, obs.id],
+        )?;
+        tx.execute(
+            "DELETE FROM media_trace_links WHERE project=?1 AND trace=?2 AND observation=?3",
+            params![project, old_trace, old_id],
+        )?;
+        tx.execute(
             "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
             params![project, old_trace, old_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn prune_empty_agent_trace(
+        tx: &Transaction,
+        project: &str,
+        trace: &str,
+        synthetic_span: Option<&str>,
+    ) -> Result<()> {
+        tx.execute(
+            "DELETE FROM traces WHERE project=?1 AND id=?2
+             AND (?3 IS NULL OR (
+                 json_extract(data,'$.input') IS NULL AND json_extract(data,'$.output') IS NULL
+                 AND EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id=?3
+                             AND kind='SPAN' AND parent IS NULL)))
+             AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2
+                             AND (?3 IS NULL OR id<>?3))
+             AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='comments'
+                             AND json_extract(data,'$.objectType')='TRACE'
+                             AND json_extract(data,'$.objectId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM media WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS (SELECT 1 FROM media_trace_links WHERE project=?1 AND trace=?2)",
+            params![project, trace, synthetic_span],
         )?;
         Ok(())
     }

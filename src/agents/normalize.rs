@@ -60,7 +60,7 @@ struct Event {
 
 pub(super) struct NormalizedRecord {
     pub record: Record,
-    pub kimi_wire: bool,
+    pub identified_kimi_generation: bool,
     pub observation_alias: Option<String>,
 }
 
@@ -148,6 +148,8 @@ impl Session {
             Agent::KimiCode => self.kimi_legacy(line)?,
             Agent::DeepSeekHarness => self.dsh(line)?,
         };
+        let identified_kimi_generation =
+            kimi_wire && event.role == "assistant" && event.id.is_some();
         let id = event.id.unwrap_or_else(|| index.to_string());
         let kind = match event.role {
             "user" | "turn_end" => "EVENT",
@@ -281,7 +283,7 @@ impl Session {
                 observation,
                 root: matches!(event.role, "user" | "assistant"),
             },
-            kimi_wire,
+            identified_kimi_generation,
             observation_alias,
         })
     }

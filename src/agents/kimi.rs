@@ -7,21 +7,24 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{collections::BTreeSet, fs::Metadata, path::Path};
 
-pub(super) fn reconcile_observations<'a>(
+pub(super) fn reconcile_generations<'a>(
     tx: &Transaction,
     project: &str,
-    replacements: impl Iterator<Item = (&'a str, Option<i64>, &'a Record)>,
+    replacements: impl Iterator<Item = (&'a str, &'a Record)>,
 ) -> Result<()> {
     let mut duplicates = tx.prepare(
         "SELECT o.trace FROM observations o JOIN traces t ON t.project=o.project AND t.id=o.trace
-         WHERE o.project=?1 AND o.id=?2 AND (o.trace<>?3 OR o.id<>?7) AND o.kind=?4
-           AND t.source='Kimi Code' AND t.session=?5
-           AND (?6 IS NULL OR o.start_ns=?6)",
+         WHERE o.project=?1 AND o.id=?2 AND (o.trace<>?3 OR o.id<>?5) AND o.kind='GENERATION'
+           AND t.source='Kimi Code' AND t.session=?4",
     )?;
     let mut old_traces = BTreeSet::new();
     // A live-only cursor may have used the internal turn or saved a step's mirrored message.
-    for (old_id, start, record) in replacements {
-        let Some(obs) = &record.observation else {
+    for (old_id, record) in replacements {
+        let Some(obs) = record
+            .observation
+            .as_ref()
+            .filter(|obs| obs.kind == "GENERATION")
+        else {
             continue;
         };
         let traces = duplicates
@@ -30,9 +33,7 @@ pub(super) fn reconcile_observations<'a>(
                     project,
                     old_id,
                     obs.trace_id,
-                    obs.kind,
                     record.trace.session_id,
-                    start,
                     obs.id,
                 ],
                 |row| row.get::<_, String>(0),
@@ -44,15 +45,7 @@ pub(super) fn reconcile_observations<'a>(
         }
     }
     for trace in old_traces {
-        tx.execute(
-            "DELETE FROM traces WHERE project=?1 AND id=?2
-             AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2)
-             AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
-             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='comments'
-                             AND json_extract(data,'$.objectType')='TRACE'
-                             AND json_extract(data,'$.objectId')=?2)",
-            params![project, trace],
-        )?;
+        Store::prune_empty_agent_trace(tx, project, &trace, None)?;
     }
     Ok(())
 }

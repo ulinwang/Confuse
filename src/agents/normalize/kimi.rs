@@ -239,14 +239,28 @@ impl Session {
             }
             "tool" => {
                 let id = string(message, "toolCallId")?;
-                if self.entry_turns.contains_key(&format!("tool-result:{id}")) {
+                let turn = self
+                    .kimi_wire
+                    .turn
+                    .as_ref()
+                    .or_else(|| (!self.turn.is_empty()).then_some(&self.turn));
+                if turn.is_some_and(|turn| {
+                    self.entry_turns.get(&format!("tool-result:{id}")) == Some(turn)
+                }) {
                     return None;
                 }
-                Some(self.kimi_tool_result(
+                let mut result = self.kimi_tool_result(
                     &id,
                     text_content(&message["content"]),
                     message["isError"] == true,
-                ))
+                );
+                if let Some(turn) = turn {
+                    result.parent = result
+                        .parent
+                        .filter(|parent| self.entry_turns.get(parent) == Some(turn));
+                    result.turn = Some(turn.clone());
+                }
+                Some(result)
             }
             _ => None,
         }

@@ -26,7 +26,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
-const KIMI_HISTORY_VERSION: u8 = 1;
+const KIMI_HISTORY_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -137,7 +137,7 @@ struct Counts {
 #[derive(Default)]
 struct Batch {
     records: Vec<Record>,
-    kimi_replacements: BTreeMap<(String, Option<i64>), usize>,
+    kimi_replacements: BTreeMap<String, usize>,
 }
 
 struct Candidate {
@@ -459,19 +459,15 @@ impl Collector {
                         kimi_history,
                     ) {
                         let record = normalized.record;
-                        if normalized.kimi_wire
+                        if normalized.identified_kimi_generation
                             && let Some(obs) = &record.observation
                         {
                             let index = batch.records.len();
                             if kimi_history {
-                                // Generation deltas share a step ID. Other Wire events can reuse IDs.
-                                let start = (obs.kind != "GENERATION").then_some(obs.start_ns);
-                                batch
-                                    .kimi_replacements
-                                    .insert((obs.id.clone(), start), index);
+                                batch.kimi_replacements.insert(obs.id.clone(), index);
                             }
                             if let Some(alias) = normalized.observation_alias {
-                                batch.kimi_replacements.insert((alias, None), index);
+                                batch.kimi_replacements.insert(alias, index);
                             }
                         }
                         batch.records.push(record);
@@ -541,8 +537,8 @@ impl Collector {
                     let replacements = batch
                         .kimi_replacements
                         .iter()
-                        .map(|((id, start), &i)| (id.as_str(), *start, &batch.records[i]));
-                    kimi::reconcile_observations(tx, project, replacements)?;
+                        .map(|(id, &i)| (id.as_str(), &batch.records[i]));
+                    kimi::reconcile_generations(tx, project, replacements)?;
                 }
             }
             tx.execute(

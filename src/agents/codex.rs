@@ -137,7 +137,12 @@ pub(crate) fn migrate_turn_spans(store: &Store) -> Result<()> {
                     // Version 2 moved results without updating the start of either turn.
                     refresh_turn_bounds(tx, &project, &trace)?;
                 } else {
-                    remove_empty_turn(tx, &project, &trace)?;
+                    Store::prune_empty_agent_trace(
+                        tx,
+                        &project,
+                        &trace,
+                        Some(&turn_span_id(&trace)),
+                    )?;
                 }
             }
         }
@@ -238,14 +243,15 @@ fn repair_tool_results(tx: &Transaction, project: &str, session: &str) -> Result
 }
 
 fn refresh_turn_bounds(tx: &Transaction, project: &str, trace: &str) -> Result<()> {
+    let span = turn_span_id(trace);
     let (start, end): (Option<i64>, Option<i64>) = tx.query_row(
         "SELECT MIN(start_ns),MAX(json_extract(data,'$.end_ns')) FROM observations
          WHERE project=?1 AND trace=?2 AND id<>?3",
-        params![project, trace, turn_span_id(trace)],
+        params![project, trace, span],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let Some(start) = start else {
-        return remove_empty_turn(tx, project, trace);
+        return Store::prune_empty_agent_trace(tx, project, trace, Some(&span));
     };
     let end = end.unwrap_or(start).max(start);
     let changed = tx.execute(
@@ -257,22 +263,6 @@ fn refresh_turn_bounds(tx: &Transaction, project: &str, trace: &str) -> Result<(
     if changed > 0 {
         write_turn_span(tx, project, trace)?;
     }
-    Ok(())
-}
-
-fn remove_empty_turn(tx: &Transaction, project: &str, trace: &str) -> Result<()> {
-    tx.execute(
-        "DELETE FROM traces WHERE project=?1 AND id=?2
-         AND json_extract(data,'$.input') IS NULL AND json_extract(data,'$.output') IS NULL
-         AND EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id=?3
-                     AND kind='SPAN' AND parent IS NULL)
-         AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id<>?3)
-         AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
-         AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='comments'
-                         AND json_extract(data,'$.objectType')='TRACE'
-                         AND json_extract(data,'$.objectId')=?2)",
-        params![project, trace, turn_span_id(trace)],
-    )?;
     Ok(())
 }
 

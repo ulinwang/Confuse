@@ -1,5 +1,10 @@
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
 use confuse::{
     agents::{Agent, Collector, Discovery, Selection},
+    api,
     model::{Observation, Record, Trace, TraceFilter, parse_time, stable_id, usage_total},
     store::{DEFAULT_PROJECT, Store},
 };
@@ -12,8 +17,80 @@ use std::{
     path::Path,
 };
 use tempfile::tempdir;
+use tower::ServiceExt;
 
 const TIME: &str = "2026-09-01T12:00:00Z";
+const MEDIA_BYTES: &[u8] = b"agent media fixture";
+
+fn seed_media(db: &Connection, id: &str, owner: Option<&str>, links: &[(&str, &str, &str)]) {
+    db.execute(
+        "INSERT INTO media(project,id,trace,mime,size,digest,grant,expires_ns,bytes)
+         VALUES(?1,?2,?3,'image/png',?4,'fixture-digest',?5,?6,?7)",
+        (
+            DEFAULT_PROJECT,
+            id,
+            owner,
+            MEDIA_BYTES.len() as i64,
+            format!("upload-{id}"),
+            i64::MAX,
+            MEDIA_BYTES,
+        ),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO media_read_grants(grant,project,media_id,expires_ns) VALUES(?1,?2,?3,?4)",
+        (format!("read-{id}"), DEFAULT_PROJECT, id, i64::MAX),
+    )
+    .unwrap();
+    for (trace, observation, field) in links {
+        db.execute(
+            "INSERT INTO media_trace_links VALUES(?1,?2,?3,?4,?5)",
+            (DEFAULT_PROJECT, id, trace, observation, field),
+        )
+        .unwrap();
+    }
+}
+
+fn assert_media_links(db: &Connection, id: &str, expected: &[(&str, &str, &str)]) {
+    let mut stmt = db
+        .prepare(
+            "SELECT trace,observation,field FROM media_trace_links
+         WHERE project=?1 AND media_id=?2 ORDER BY trace,observation,field",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map((DEFAULT_PROJECT, id), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let links: Vec<_> = rows
+        .iter()
+        .map(|(trace, observation, field)| (trace.as_str(), observation.as_str(), field.as_str()))
+        .collect();
+    assert_eq!(links, expected);
+}
+
+async fn assert_media_read(store: &Store, id: &str) {
+    let response = api::router(store.clone())
+        .oneshot(
+            Request::get(format!("/media-object/read-{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "media {id}");
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+        MEDIA_BYTES
+    );
+}
 
 fn lines(path: &Path, data: &[Value]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -522,8 +599,8 @@ fn kimi_wire_history_replays_exhausted_cursors_and_resumes_an_open_step() {
     }
 }
 
-#[test]
-fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
+#[tokio::test]
+async fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
     let temp = tempdir().unwrap();
     let db = temp.path().join("confuse.sqlite");
     let root = temp.path().join("kimi");
@@ -670,10 +747,26 @@ fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
     }
     drop(collector);
     drop(store);
-    Connection::open(&db).unwrap().execute(
+    let conn = Connection::open(&db).unwrap();
+    let internal_trace = stable_id(&["kimi-code", scope, "internal"], 16);
+    let mirror_trace = stable_id(&["kimi-code", scope, "message:reply"], 16);
+    let mirror_id = stable_id(&["kimi-code", scope, "message:reply"], 8);
+    seed_media(&conn, "kimi-owner", Some(&internal_trace), &[]);
+    seed_media(&conn, "kimi-link", None, &[(&mirror_trace, "", "input")]);
+    seed_media(
+        &conn,
+        "kimi-moved",
+        None,
+        &[
+            (&mirror_trace, &mirror_id, "output"),
+            (&generation.trace_id, &generation.id, "output"),
+        ],
+    );
+    conn.execute(
         "UPDATE agent_cursors SET data=json_set(json_remove(data,'$.kimi_history_version'),'$.kimi_wire_history',1)",
         [],
     ).unwrap();
+    drop(conn);
 
     for _ in 0..2 {
         let store = Store::open(&db).unwrap();
@@ -688,39 +781,186 @@ fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
         assert_eq!(usage_total(&rows[0].usage), Some(9));
         assert_eq!(
             store.sessions(DEFAULT_PROJECT, 10, 0).unwrap().0[0]["traceCount"],
-            1
+            3
         );
+        for trace in [&internal_trace, &mirror_trace] {
+            assert!(store.trace(DEFAULT_PROJECT, trace).unwrap().is_some());
+        }
         for id in ["internal", "message:reply"] {
             let score = store.score(DEFAULT_PROJECT, id).unwrap().unwrap();
             assert_eq!(score["traceId"], generation.trace_id);
             assert_eq!(score["observationId"], generation.id);
         }
+        let conn = Connection::open(&db).unwrap();
+        assert_media_links(&conn, "kimi-owner", &[]);
+        assert_media_links(&conn, "kimi-link", &[(&mirror_trace, "", "input")]);
+        assert_media_links(
+            &conn,
+            "kimi-moved",
+            &[(&generation.trace_id, &generation.id, "output")],
+        );
+        for id in ["kimi-owner", "kimi-link", "kimi-moved"] {
+            assert_media_read(&store, id).await;
+        }
     }
+}
 
-    // Tool call IDs can repeat across turns without identifying the same observation.
-    for (turn, time) in [
-        ("tools-1", "2026-09-01T12:01:00Z"),
-        ("tools-2", "2026-09-01T12:02:00Z"),
-    ] {
+#[test]
+fn kimi_history_keeps_tools_with_reused_ids_and_timestamps_in_each_turn() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("confuse.sqlite");
+    let root = temp.path().join("kimi");
+    let scope = "sessions/wm_fixture/session_fixture/agents/main/wire";
+    let wire = root.join(format!("{scope}.jsonl"));
+    lines(
+        &wire,
+        &[json!({"type":"metadata","protocol_version":"1.5"})],
+    );
+    let selection = |history| Selection {
+        agent: Agent::KimiCode,
+        root: root.clone(),
+        history,
+    };
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(DEFAULT_PROJECT, &[selection(false)])
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let cases = [("first", "first output"), ("second", "second output")];
+    for (turn, output) in cases {
         lines(
             &wire,
             &[
-                json!({"type":"turn.prompt","time":time,"turnId":turn,"promptId":turn,"input":"run a tool"}),
-                json!({"type":"context.append_loop_event","time":time,"event":{
-                "type":"tool.call","turnId":turn,"toolCallId":"reused","name":"read"}}),
+                json!({"type":"turn.prompt","time":TIME,"turnId":turn,"promptId":turn,"input":turn}),
+                json!({"type":"context.append_loop_event","time":TIME,"event":{
+                    "type":"tool.call","turnId":turn,"toolCallId":"reused","name":"read","args":{"turn":turn}}}),
+                json!({"type":"context.append_loop_event","time":TIME,"event":{
+                    "type":"tool.result","turnId":turn,"toolCallId":"reused","result":{"output":output}}}),
             ],
         );
     }
-    let store = Store::open(&db).unwrap();
-    Collector::new(store.clone())
-        .update(DEFAULT_PROJECT)
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let call_id = stable_id(&["kimi-code", scope, "tool-call:reused"], 8);
+    let result_id = stable_id(&["kimi-code", scope, "tool-result:reused"], 8);
+    let turn_id = |turn| stable_id(&["kimi-code", scope, turn], 16);
+    for (turn, _) in cases {
+        for id in [&call_id, &result_id] {
+            store.put_score(DEFAULT_PROJECT, json!({
+                "id":format!("{turn}-{id}"),"name":"tool score","value":1,"traceId":turn_id(turn),"observationId":id,
+            })).unwrap();
+        }
+    }
+    let check = |store: &Store| {
+        for (turn, output) in cases {
+            let trace_id = turn_id(turn);
+            let (tools, count) = store
+                .observations(DEFAULT_PROJECT, Some(&trace_id), Some("TOOL"), 10, 0)
+                .unwrap();
+            assert_eq!(count, 2, "tools in turn {turn}");
+            let call = tools.iter().find(|obs| obs.id == call_id).unwrap();
+            assert_eq!(call.input["turn"], turn);
+            let result = tools.iter().find(|obs| obs.id == result_id).unwrap();
+            assert_eq!(result.output, output);
+            assert_eq!(result.parent_id.as_deref(), Some(call_id.as_str()));
+            for id in [&call_id, &result_id] {
+                let score = store
+                    .score(DEFAULT_PROJECT, &format!("{turn}-{id}"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(score["traceId"], trace_id);
+                assert_eq!(score["observationId"], *id);
+            }
+        }
+    };
+    check(&store);
+    collector
+        .select(DEFAULT_PROJECT, &[selection(true)])
         .unwrap();
-    let (tools, count) = store
+    collector.update(DEFAULT_PROJECT).unwrap();
+    check(&store);
+    drop(collector);
+    drop(store);
+
+    // A v1 replay may already have lost the first turn's call and result.
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "DELETE FROM observations WHERE project=?1 AND trace=?2 AND kind='TOOL'",
+        (DEFAULT_PROJECT, turn_id("first")),
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE agent_cursors SET data=json_set(data,'$.kimi_history_version',1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        let store = Store::open(&db).unwrap();
+        Collector::new(store.clone())
+            .update(DEFAULT_PROJECT)
+            .unwrap();
+        check(&store);
+    }
+    let conn = Connection::open(&db).unwrap();
+    let version: u8 = conn
+        .query_row(
+            "SELECT json_extract(data,'$.kimi_history_version') FROM agent_cursors",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn kimi_tool_mirrors_are_scoped_to_their_turn() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("kimi");
+    let wire = root.join("sessions/wm_fixture/session_fixture/agents/main/wire.jsonl");
+    for (turn, output) in [("first", "first output"), ("second", "second output")] {
+        lines(
+            &wire,
+            &[
+                json!({"type":"turn.prompt","time":TIME,"turnId":turn,"promptId":turn,"input":turn}),
+                json!({"type":"context.append_loop_event","time":TIME,"event":{
+                "type":"tool.call","turnId":turn,"toolCallId":"reused","name":"read"}}),
+                json!({"type":"agent.message.appended","time":TIME,"message":{
+                "message":{"role":"tool","toolCallId":"reused","content":output}}}),
+                json!({"type":"agent.message.appended","time":TIME,"message":{
+                "message":{"role":"tool","toolCallId":"reused","content":"duplicate"}}}),
+            ],
+        );
+    }
+    let store = Store::memory().unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(
+            DEFAULT_PROJECT,
+            &[Selection {
+                agent: Agent::KimiCode,
+                root,
+                history: true,
+            }],
+        )
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (rows, count) = store
         .observations(DEFAULT_PROJECT, None, Some("TOOL"), 10, 0)
         .unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(tools[0].id, tools[1].id);
-    assert_ne!(tools[0].trace_id, tools[1].trace_id);
+    assert_eq!(count, 4);
+    let results: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter_map(|item| item.output.as_str())
+        .collect();
+    assert_eq!(
+        results,
+        ["first output", "second output"].into_iter().collect()
+    );
+    for result in rows.iter().filter(|item| !item.output.is_null()) {
+        assert!(rows.iter().any(|call| call.trace_id == result.trace_id
+            && result.parent_id.as_deref() == Some(call.id.as_str())));
+    }
 }
 
 #[test]
@@ -1362,9 +1602,17 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
     }
 }
 
-#[test]
-fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
-    for (version, commented) in [(0, false), (3, false), (0, true), (3, true)] {
+#[tokio::test]
+async fn codex_upgrade_prunes_only_unreferenced_empty_turns() {
+    for (version, commented, owner, observation_link) in [
+        (0, false, None, None),
+        (3, false, None, None),
+        (0, true, None, None),
+        (3, true, None, None),
+        (3, false, Some("empty"), None),
+        (3, false, None, Some("")),
+        (0, false, Some("empty"), Some("result")),
+    ] {
         let temp = tempdir().unwrap();
         let db = temp.path().join("confuse.sqlite");
         let first = Trace {
@@ -1462,13 +1710,22 @@ fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
                 )
                 .unwrap();
         }
-        Connection::open(&db)
-            .unwrap()
-            .execute(
-                "UPDATE settings SET value=?1 WHERE key='agent:codex:turn-spans'",
-                [version],
-            )
-            .unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let has_media = owner.is_some() || observation_link.is_some();
+        if has_media {
+            let links: Vec<_> = observation_link
+                .into_iter()
+                .map(|id| (empty.id.as_str(), id, "output"))
+                .collect();
+            seed_media(&conn, "codex-media", owner, &links);
+        }
+        conn.execute(
+            "UPDATE settings SET value=?1 WHERE key='agent:codex:turn-spans'",
+            [version],
+        )
+        .unwrap();
+        drop(conn);
+        let keep = commented || has_media;
         for _ in 0..2 {
             let store = Store::open(&db).unwrap();
             let (sessions, _) = store.sessions(DEFAULT_PROJECT, 10, 0).unwrap();
@@ -1478,12 +1735,12 @@ fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
                 .unwrap();
             assert_eq!(
                 session["traceCount"],
-                if commented { 2 } else { 1 },
-                "previous migration {version}"
+                if keep { 2 } else { 1 },
+                "previous migration {version}, owner {owner:?}, link {observation_link:?}"
             );
             assert_eq!(
                 store.trace(DEFAULT_PROJECT, &empty.id).unwrap().is_some(),
-                commented
+                keep
             );
             assert!(
                 store
@@ -1502,7 +1759,7 @@ fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
                     .observation(DEFAULT_PROJECT, &root_id(&empty))
                     .unwrap()
                     .is_some(),
-                commented
+                keep
             );
             let saved = store
                 .observation(DEFAULT_PROJECT, "result")
@@ -1517,6 +1774,16 @@ fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
                     .unwrap()["traceId"],
                 first.id
             );
+            if has_media {
+                let conn = Connection::open(&db).unwrap();
+                let links = match observation_link {
+                    Some("result") => vec![(first.id.as_str(), "result", "output")],
+                    Some(id) => vec![(empty.id.as_str(), id, "output")],
+                    None => Vec::new(),
+                };
+                assert_media_links(&conn, "codex-media", &links);
+                assert_media_read(&store, "codex-media").await;
+            }
         }
     }
 }
