@@ -69,6 +69,7 @@ export function adapt({ localeHook, replace, replaceAll }) {
   localeHook(historyCard);
   replace(historyCard, '\n}) => {\n', '\n}) => {\n  const { t } = useDesktopLocale("home");\n');
   replace(historyCard, '            dimension: "Traces",', '            dimension: t("Traces"),');
+  replace(historyCard, '    [traces.data],', '    [traces.data, t],');
   replace(historyCard, 'title={isV2 ? "Observations by time" : "Traces by time"}', 'title={isV2 ? t("Observations by time") : t("Traces by time")}');
   replace(historyCard, 'tabTitle: "Traces"', 'tabTitle: t("Traces")');
   replaceAll(historyCard, 'tabTitle: "Observations by Level"', 'tabTitle: t("Observations by Level")');
@@ -113,6 +114,7 @@ export function adapt({ localeHook, replace, replaceAll }) {
   replace(generationLatency, 'tabTitle: "90th Percentile"', 'tabTitle: t("90th Percentile")');
   replace(generationLatency, 'tabTitle: "95th Percentile"', 'tabTitle: t("95th Percentile")');
   replace(generationLatency, 'tabTitle: "99th Percentile"', 'tabTitle: t("99th Percentile")');
+  replace(generationLatency, '  }, [latencies.data, selectedModels]);', '  }, [latencies.data, selectedModels, t]);');
   replace(generationLatency, '        title="Model latencies"', '        title={t("Model latencies")}');
   replace(generationLatency, '        description="Latencies (seconds) per LLM generation"', '        description={t("Latencies (seconds) per LLM generation")}');
   replace(generationLatency, '        label="Latency"', '        label={t("Latency")}');

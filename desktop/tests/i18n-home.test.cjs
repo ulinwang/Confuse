@@ -187,6 +187,57 @@ test("Home adapter preserves custom names, IDs, model values, enums and formatte
   assert(!adapter.includes("VisualizationFrame.tsx"));
 });
 
+test("memoized trace dimensions and percentile tabs react to locale-only rerenders", async () => {
+  const { createLocaleHelpers } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
+  const adapter = readFileSync(path.join(nextRoot, "localization/adapters/home.mjs"), "utf8");
+  assert(adapter.includes("[traces.data, t]"));
+  assert(adapter.includes("[latencies.data, selectedModels, t]"));
+
+  function memo(compute) {
+    let dependencies;
+    let value;
+    return (nextDependencies) => {
+      const changed = !dependencies || nextDependencies.some((dependency, index) =>
+        !Object.is(dependency, dependencies[index]));
+      if (changed) {
+        value = compute();
+        dependencies = nextDependencies;
+      }
+      return value;
+    };
+  }
+
+  const traceData = [{ count: 1 }];
+  const latencyData = [{ p50_latency: 10 }];
+  const selectedModels = ["custom-model"];
+  const traceDimension = memo(() => currentTranslator("Traces"));
+  const percentileTabs = memo(() => [
+    "50th Percentile", "75th Percentile", "90th Percentile", "95th Percentile", "99th Percentile",
+  ].map((key) => currentTranslator(key)));
+  let currentTranslator;
+
+  function render(locale) {
+    currentTranslator = createLocaleHelpers(locale, { domain }).t;
+    return {
+      dimension: traceDimension([traceData, currentTranslator]),
+      tabs: percentileTabs([latencyData, selectedModels, currentTranslator]),
+    };
+  }
+
+  assert.deepEqual(render("en"), {
+    dimension: "Traces",
+    tabs: ["50th Percentile", "75th Percentile", "90th Percentile", "95th Percentile", "99th Percentile"],
+  });
+  assert.deepEqual(render("zh-CN"), {
+    dimension: "调用链",
+    tabs: ["第 50 百分位", "第 75 百分位", "第 90 百分位", "第 95 百分位", "第 99 百分位"],
+  });
+  assert.deepEqual(render("en"), {
+    dimension: "Traces",
+    tabs: ["50th Percentile", "75th Percentile", "90th Percentile", "95th Percentile", "99th Percentile"],
+  });
+});
+
 test("staged Home adaptation indexes every catalog key and keeps saved data source-identical", { skip: !staged }, async () => {
   const { catalogs } = await import("../next/overlay/src/confuse/i18n/catalog.mjs");
   const report = JSON.parse(readFileSync(path.join(stagedWeb, "confuse-localization.json"), "utf8"));
@@ -205,10 +256,12 @@ test("staged Home adaptation indexes every catalog key and keeps saved data sour
   assert(modelUsage.includes('chartUnit: "tokens"'));
   const history = readFileSync(path.join(stagedWeb, "src/features/dashboard/components/TracesAndObservationsTimeSeriesCard.tsx"), "utf8");
   assert(history.includes("dimension: item.level as string"));
+  assert(history.includes("[traces.data, t]"));
   const users = readFileSync(path.join(stagedWeb, "src/features/dashboard/components/UserConsumptionCard.tsx"), "utf8");
   assert(users.includes("dimension: item.userId as string"));
   const latency = readFileSync(path.join(stagedWeb, "src/features/dashboard/components/GenerationLatencyCard.tsx"), "utf8");
   assert(latency.includes('unit="milliseconds"'));
+  assert(latency.includes("[latencies.data, selectedModels, t]"));
   const managed = readFileSync(path.join(nextRoot, ".workspace/packages/shared/src/domain/home-dashboard.ts"), "utf8");
   assert(managed.includes('name: "Langfuse Home"'));
   assert(managed.includes("Overview of traces, costs, scores, usage, and latencies in this project. Shown on the project home page."));
