@@ -38,17 +38,21 @@ pub(super) fn request(store: &Store, project: &str, input: &Value, name: &str) -
         let Some(trace) = store.trace(project, trace_id)? else {
             continue;
         };
-        let Some(observation) =
-            result_observation(store, project, trace_id, item["observationId"].as_str())?
-        else {
+        let pinned = item["observationId"].as_str();
+        let Some(observation) = result_observation(store, project, trace_id, pinned)? else {
             continue;
         };
         if io {
+            let output = if pinned == Some(observation.id.as_str()) {
+                &observation.output
+            } else {
+                &trace.output
+            };
             groups.entry(item_id.to_owned()).or_default().push(json!({
                 "experimentId":run_id,"traceId":trace_id,"observationId":observation.id,
                 "input":display(item.get("input").unwrap_or(&trace.input),cap),
                 "expectedOutput":display(&item["expectedOutput"],cap),
-                "output":display(item.get("output").unwrap_or(&trace.output),cap),
+                "output":display(item.get("output").unwrap_or(output),cap),
             }));
             continue;
         }
@@ -427,8 +431,11 @@ mod tests {
             .unwrap();
         let key = store.create_key(project, "sdk").unwrap();
         let credentials = STANDARD.encode(format!("{}:{}", key.public_key, key.secret_key));
-        let fixture = json!({"id":"experiment-result","experimentId":"run","datasetItemId":"test-item",
+        let mut fixture = json!({"id":"experiment-result","experimentId":"run","datasetItemId":"test-item",
             "traceId":original.trace_id,"output":"recorded result"});
+        if starts_with_tool {
+            fixture.as_object_mut().unwrap().remove("output");
+        }
         let created = api::router(store.clone())
             .oneshot(
                 Request::post("/api/public/experiment-items")
@@ -464,8 +471,19 @@ mod tests {
         let result = &results["data"][0]["experiments"][0];
         assert_eq!(result["traceId"], trace);
         assert_eq!(result["observationId"], original.id);
+        if starts_with_tool {
+            assert_eq!(
+                store.trace(project, &trace).unwrap().unwrap().output,
+                "later reply"
+            );
+        }
         let io = request(&store, project, &input, "experiments.batchIO").unwrap();
-        assert_eq!(io[0]["outputs"][0]["output"], "recorded result");
+        let expected_output = if starts_with_tool {
+            "recorded reply"
+        } else {
+            "recorded result"
+        };
+        assert_eq!(io[0]["outputs"][0]["output"], expected_output);
         assert_eq!(io[0]["outputs"][0]["observationId"], original.id);
 
         // Simulate an older backfill that moved the observation while leaving the result behind.

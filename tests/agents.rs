@@ -838,7 +838,7 @@ fn antigravity_prompt_only_snapshot_refreshes_stored_generations() {
     collector.update(project).unwrap();
     verify();
 
-    // An older build already saw this exact prompt revision but left its reply stale.
+    // An older build already saw this snapshot but left stale timing and prompt context.
     sql.execute(
         "UPDATE observations SET start_ns=?4,data=json_set(data,'$.start_ns',?4,'$.input',json(?5))
          WHERE project=?1 AND trace=?2 AND id=?3",
@@ -852,12 +852,13 @@ fn antigravity_prompt_only_snapshot_refreshes_stored_generations() {
     )
     .unwrap();
     sql.execute(
-        "UPDATE traces SET start_ns=?3,data=json_set(data,'$.start_ns',?3) WHERE project=?1 AND id=?2",
-        params![project, original.trace_id, start],
+        "UPDATE traces SET start_ns=?3,data=json_set(data,'$.start_ns',?3,'$.end_ns',?4)
+         WHERE project=?1 AND id=?2",
+        params![project, original.trace_id, start, start + 20_000_000_000],
     )
     .unwrap();
     sql.execute(
-        "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',5)",
+        "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',6)",
         [],
     )
     .unwrap();
@@ -1358,9 +1359,26 @@ fn antigravity_upgrades_stale_links_and_keeps_shared_media_readable() {
                 "sourceObservationId":observation.id, "input":"Original historical input",
             }).to_string()]).unwrap();
     }
+    let scored_trace = "retained-by-observation-score";
+    store
+        .ingest(
+            project,
+            &[Record {
+                trace: Trace {
+                    id: scored_trace.to_owned(),
+                    ..trace.clone()
+                },
+                observation: None,
+                root: true,
+            }],
+        )
+        .unwrap();
+    let score = store.put_score(project, json!({
+        "traceId":scored_trace, "observationId":observation.id, "name":"quality", "value":0.7,
+    })).unwrap();
     legacy
         .execute(
-            "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',1)",
+            "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',6)",
             [],
         )
         .unwrap();
@@ -1395,6 +1413,15 @@ fn antigravity_upgrades_stale_links_and_keeps_shared_media_readable() {
         vec![(trace.id.clone(), "Original historical input".to_owned()); 2]
     );
     assert!(store.trace(project, history_only_trace).unwrap().is_none());
+    let (scores, count) = store
+        .scores(project, Some(&trace.id), Some("quality"), 10, 0)
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(scores[0]["id"], score["id"]);
+    assert_eq!(scores[0]["traceId"], trace.id);
+    assert_eq!(scores[0]["observationId"], observation.id);
+    assert_eq!(scores[0]["value"], 0.7);
+    assert!(store.trace(project, scored_trace).unwrap().is_none());
     let links: i64 = legacy
         .query_row(
             "SELECT count(*) FROM media_trace_links WHERE project=?1 AND observation=?2",

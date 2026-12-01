@@ -26,7 +26,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
-const TRANSCRIPT_VERSION: u8 = 6;
+const TRANSCRIPT_VERSION: u8 = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -168,6 +168,8 @@ struct Cursor {
     transcript_steps: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     live_transcript_steps: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript_capture_ns: Option<i64>,
     // Older cursors need a full scan even if their transcript has not changed.
     #[serde(default)]
     transcript_version: u8,
@@ -200,10 +202,11 @@ impl Cursor {
     }
 
     fn excludes_transcript_step(&self, event: &Value, initial_ns: i64) -> bool {
+        let capture_ns = self.transcript_capture_ns.unwrap_or(initial_ns);
         if event
             .get("created_at")
             .and_then(parse_time)
-            .is_some_and(|time| time >= initial_ns)
+            .is_some_and(|time| time >= capture_ns)
         {
             return false;
         }

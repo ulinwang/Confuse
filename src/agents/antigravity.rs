@@ -25,7 +25,7 @@ pub(super) fn reconcile_snapshot(
         repair_experiment_references(tx, project, agent, conversation)?;
         remove_empty_traces(tx, project, previous)?;
     }
-    refresh_prompt_context(tx, project, &session, agent.label())?;
+    refresh_trace_context(tx, project, &session, agent.label())?;
     reconcile_outputs(
         tx,
         project,
@@ -120,7 +120,7 @@ fn reattach_stored_steps(
     Ok(())
 }
 
-fn refresh_prompt_context(
+fn refresh_trace_context(
     tx: &Transaction,
     project: &str,
     session: &str,
@@ -147,16 +147,20 @@ fn refresh_prompt_context(
     ))?
     .execute(scope)?;
     tx.prepare_cached(&format!(
-        "{PROMPTS}, starts AS (
-            SELECT prompt.trace,prompt.input,min(o.start_ns) AS start_ns
-            FROM prompts AS prompt JOIN observations o ON o.project=?1 AND o.trace=prompt.trace
-            GROUP BY prompt.trace
+        "{PROMPTS}, bounds AS (
+            SELECT t.id AS trace,min(o.start_ns) AS start_ns,
+                   max(max(o.start_ns,coalesce(o.data->>'$.end_ns',o.start_ns))) AS end_ns
+            FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
+            WHERE t.project=?1 AND t.session=?2 AND t.source=?3 GROUP BY t.id
          )
-         UPDATE traces AS t SET start_ns=starts.start_ns,
-             data=json_set(t.data,'$.input',json(starts.input),'$.start_ns',starts.start_ns)
-         FROM starts WHERE t.project=?1 AND t.id=starts.trace
-           AND (t.start_ns<>starts.start_ns OR t.data->>'$.start_ns' IS NOT starts.start_ns
-                OR t.data->'$.input' IS NOT starts.input)",
+         UPDATE traces AS t SET start_ns=bounds.start_ns,
+             data=json_set(t.data,'$.start_ns',bounds.start_ns,'$.end_ns',bounds.end_ns,
+                           '$.input',json(coalesce(prompt.input,t.data->'$.input','null')))
+         FROM bounds LEFT JOIN prompts AS prompt ON prompt.trace=bounds.trace
+         WHERE t.project=?1 AND t.id=bounds.trace
+           AND (t.start_ns<>bounds.start_ns OR t.data->>'$.start_ns' IS NOT bounds.start_ns
+                OR t.data->>'$.end_ns' IS NOT bounds.end_ns
+                OR (prompt.trace IS NOT NULL AND t.data->'$.input' IS NOT prompt.input))",
     ))?
     .execute(scope)?;
     Ok(())
@@ -288,6 +292,9 @@ fn repair_observation_references(
              WHERE project=?1 AND kind='experiment-items'
              UNION
              SELECT trace,observation FROM media_trace_links WHERE project=?1 AND observation<>''
+             UNION
+             SELECT trace,data->>'$.observationId' FROM scores
+             WHERE project=?1 AND trace IS NOT NULL AND json_type(data,'$.observationId')='text'
          )
          SELECT stale.trace,stale.observation,min(o.trace) FROM stale
          JOIN observations o ON o.project=?1 AND o.id=stale.observation AND o.trace<>stale.trace

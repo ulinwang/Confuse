@@ -248,8 +248,10 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
     setBusy(true);
     setError("");
     try {
-      await invoke(firstLaunch ? "desktop.complete-onboarding" : "agents.connect", { project, selections });
-      if (selections.length === 0) {
+      const receipt = await invoke<{ state: "queued" | "complete" }>(
+        firstLaunch ? "desktop.complete-onboarding" : "agents.connect", { project, selections },
+      );
+      if (receipt.state === "complete") {
         onClose();
       } else {
         setSubmitted(true);

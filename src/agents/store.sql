@@ -10,6 +10,12 @@ CREATE TABLE IF NOT EXISTS agent_connections(
     files_scanned INTEGER NOT NULL DEFAULT 0, files_total INTEGER,
     PRIMARY KEY(project,agent)
 );
+CREATE TABLE IF NOT EXISTS agent_connection_baselines(
+    project TEXT NOT NULL, agent TEXT NOT NULL, root TEXT NOT NULL, stream TEXT NOT NULL,
+    observed_ns INTEGER NOT NULL, running_steps TEXT NOT NULL,
+    PRIMARY KEY(project,agent,root,stream),
+    FOREIGN KEY(project,agent) REFERENCES agent_connections(project,agent) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS agent_cursors(
     project TEXT NOT NULL, agent TEXT NOT NULL, root TEXT NOT NULL, stream TEXT NOT NULL, data TEXT NOT NULL,
     PRIMARY KEY(project,agent,root,stream),

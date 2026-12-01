@@ -7,7 +7,7 @@ use crate::{
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -23,6 +23,11 @@ struct PendingConnection {
     selection: Selection,
     id: String,
     requested_ns: i64,
+}
+
+struct TranscriptBaseline {
+    observed_ns: i64,
+    running_steps: BTreeSet<String>,
 }
 
 impl Collector {
@@ -79,6 +84,10 @@ impl Collector {
                      DO UPDATE SET id=excluded.id,selection=excluded.selection,requested_ns=excluded.requested_ns,
                                    state='queued',files_scanned=0,files_total=NULL",
                     params![project, agent, connection.id, serde_json::to_string(&connection.selection)?, requested_ns],
+                )?;
+                tx.execute(
+                    "DELETE FROM agent_connection_baselines WHERE project=?1 AND agent=?2",
+                    params![project, agent],
                 )?;
                 tx.execute(
                     "UPDATE agent_sources SET active=0,pending=0 WHERE project=?1 AND agent=?2",
@@ -176,8 +185,9 @@ impl Collector {
             .to_str()
             .context("Agent directory must be UTF-8")?;
         let agent = selection.agent.id();
-        let mut baseline = Vec::new();
+        let mut capture_ns = *requested_ns;
         if selection.agent.is_antigravity() && !selection.history {
+            capture_ns = now_ns();
             // The regular scan reports directory and permission errors through the source status.
             let files = find_antigravity_sessions(&selection.root, &mut Counts::default())
                 .unwrap_or_default();
@@ -185,14 +195,23 @@ impl Collector {
             if !self.write_preparation_progress(connection, 0, total)? {
                 return Ok(());
             }
+            let captured = self.store.access(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT stream FROM agent_connection_baselines WHERE project=?1 AND agent=?2 AND root=?3",
+                )?;
+                Ok(query.query_map(params![project, agent, root], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()?)
+            })?;
             for (index, file) in files.into_iter().enumerate() {
                 if stopping.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                if let Ok(steps) = in_flight_steps(&selection.root, &file.path, stopping)
-                    && !steps.is_empty()
+                if !captured.contains(&file.key)
+                    && let Ok(baseline) =
+                        read_transcript_baseline(&selection.root, &file.path, stopping)
+                    && !stopping.load(Ordering::Relaxed)
                 {
-                    baseline.push((file.key, steps));
+                    self.save_transcript_baseline(connection, root, &file.key, &baseline)?;
                 }
                 if !self.write_preparation_progress(connection, index + 1, total)? {
                     return Ok(());
@@ -211,6 +230,31 @@ impl Collector {
             if changed == 0 {
                 return Ok(());
             }
+            let previous_capture: Option<i64> = tx.query_row(
+                "SELECT initial_ns FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3",
+                params![project, agent, root],
+                |row| row.get(0),
+            ).optional()?;
+            let mut query = tx.prepare_cached(
+                "SELECT stream,observed_ns,running_steps FROM agent_connection_baselines
+                 WHERE project=?1 AND agent=?2 AND root=?3",
+            )?;
+            let baselines = query
+                .query_map(params![project, agent, root], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if let Some(first_sample) = baselines
+                .iter()
+                .map(|(_, observed_ns, _)| *observed_ns)
+                .min()
+            {
+                capture_ns = capture_ns.min(first_sample);
+            }
             tx.execute(
                 "INSERT INTO agent_sources(project,agent,root,selection,initial_ns,pending,active)
                  VALUES(?1,?2,?3,?4,?5,1,1) ON CONFLICT(project,agent,root)
@@ -220,15 +264,42 @@ impl Collector {
                     agent,
                     root,
                     serde_json::to_string(&selection)?,
-                    requested_ns
+                    capture_ns
                 ],
             )?;
-            for (stream, steps) in baseline {
+            for (stream, observed_ns, running_steps) in baselines {
                 let key = [project.as_str(), agent, root, &stream];
                 let mut cursor = Cursor::load(tx, key)?.unwrap_or_default();
-                cursor.merge_live_steps(steps);
+                cursor
+                    .transcript_capture_ns
+                    .get_or_insert(previous_capture.unwrap_or(observed_ns));
+                cursor.merge_live_steps(decode(&running_steps)?);
                 cursor.save(tx, key)?;
             }
+            tx.execute(
+                "DELETE FROM agent_connection_baselines WHERE project=?1 AND agent=?2",
+                params![project, agent],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn save_transcript_baseline(
+        &self,
+        connection: &PendingConnection,
+        root: &str,
+        stream: &str,
+        baseline: &TranscriptBaseline,
+    ) -> Result<()> {
+        self.store.access(|conn| {
+            conn.execute(
+                "INSERT INTO agent_connection_baselines(project,agent,root,stream,observed_ns,running_steps)
+                 SELECT ?1,?2,?4,?5,?6,?7 FROM agent_connections
+                 WHERE project=?1 AND agent=?2 AND id=?3 AND state='queued'
+                 ON CONFLICT DO NOTHING",
+                params![connection.project, connection.selection.agent.id(), connection.id,
+                    root, stream, baseline.observed_ns, serde_json::to_string(&baseline.running_steps)?],
+            )?;
             Ok(())
         })
     }
@@ -266,6 +337,10 @@ impl Collector {
                 params![connection.project, agent.id(), connection.id],
             )?;
             if changed != 0 {
+                tx.execute(
+                    "DELETE FROM agent_connection_baselines WHERE project=?1 AND agent=?2",
+                    params![connection.project, agent.id()],
+                )?;
                 Store::write_notification(
                     tx,
                     &connection.project,
@@ -281,7 +356,11 @@ impl Collector {
     }
 }
 
-fn in_flight_steps(root: &Path, path: &Path, stopping: &AtomicBool) -> Result<BTreeSet<String>> {
+fn read_transcript_baseline(
+    root: &Path,
+    path: &Path,
+    stopping: &AtomicBool,
+) -> Result<TranscriptBaseline> {
     #[derive(Deserialize)]
     struct StepState {
         step_index: Value,
@@ -290,6 +369,7 @@ fn in_flight_steps(root: &Path, path: &Path, stopping: &AtomicBool) -> Result<BT
 
     let file = open_session(root, path)?;
     let len = file.metadata()?.len();
+    let observed_ns = now_ns();
     let mut reader = BufReader::new(file.take(len));
     let mut line = Vec::new();
     let mut steps = BTreeSet::new();
@@ -314,13 +394,17 @@ fn in_flight_steps(root: &Path, path: &Path, stopping: &AtomicBool) -> Result<BT
             steps.remove(&id);
         }
     }
-    Ok(steps)
+    Ok(TranscriptBaseline {
+        observed_ns,
+        running_steps: steps,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::DEFAULT_PROJECT;
+    use crate::{model::iso, store::DEFAULT_PROJECT};
+    use serde_json::json;
     use std::fs;
 
     #[test]
@@ -389,5 +473,100 @@ mod tests {
             ready.selection.root,
             selections[1][0].root.canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn antigravity_captures_a_transition_after_sampling_while_connection_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.sqlite");
+        let root = dir.path().join("profile");
+        let logs = root.join("brain/conversation/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let file = logs.join("transcript.jsonl");
+        let step = |index, status: &str, time: &str, content: &str| {
+            json!({"step_index":index,"type":"PLANNER_RESPONSE","source":"MODEL",
+                "status":status,"created_at":time,"content":content})
+        };
+        let old = "2025-01-01T00:00:00Z";
+        let pending = step(1, "RUNNING", old, "before the first snapshot");
+        let observed_running = step(2, "RUNNING", old, "observed in progress");
+        fs::write(&file, format!("{pending}\n{observed_running}\n")).unwrap();
+
+        let collector = Collector::new(Store::open(&db).unwrap());
+        let project = DEFAULT_PROJECT;
+        let attempts = collector
+            .queue_connections(
+                project,
+                &[Selection {
+                    agent: Agent::Antigravity,
+                    root: root.clone(),
+                    history: false,
+                }],
+                false,
+            )
+            .unwrap();
+        let request = &attempts[0];
+        // Separate the request and sample clocks without relying on elapsed wall time.
+        let requested_ns = request.requested_ns - 5_000_000_000;
+        collector
+            .store
+            .access(|conn| {
+                conn.execute(
+                    "UPDATE agent_connections SET requested_ns=?1 WHERE id=?2",
+                    params![requested_ns, request.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let done_before_sample = step(1, "DONE", old, "before the first snapshot");
+        let queued_history = step(
+            3,
+            "DONE",
+            &iso(requested_ns + 1_000_000_000),
+            "during the queue",
+        );
+        fs::write(
+            &file,
+            format!("{done_before_sample}\n{observed_running}\n{queued_history}\n"),
+        )
+        .unwrap();
+        let stopping = AtomicBool::new(false);
+        let baseline = read_transcript_baseline(&root, &file, &stopping).unwrap();
+        assert_eq!(baseline.running_steps, BTreeSet::from(["2".to_owned()]));
+        collector
+            .save_transcript_baseline(
+                request,
+                root.canonicalize().unwrap().to_str().unwrap(),
+                "conversation",
+                &baseline,
+            )
+            .unwrap();
+        assert!(!collector.sources(project).unwrap()[0].active);
+
+        let completed = step(2, "DONE", old, "completed during preparation");
+        let new_reply = step(
+            4,
+            "DONE",
+            &iso(baseline.observed_ns + 1_000_000_000),
+            "started after the snapshot",
+        );
+        fs::write(
+            &file,
+            format!("{done_before_sample}\n{completed}\n{queued_history}\n{new_reply}\n"),
+        )
+        .unwrap();
+        drop(collector);
+        let store = Store::open(db).unwrap();
+        let collector = Collector::new(store.clone());
+        collector.prepare_queued_connections(&stopping).unwrap();
+        assert!(collector.sources(project).unwrap()[0].active);
+        collector.update(project).unwrap();
+        collector.update(project).unwrap();
+        let (replies, count) = store
+            .observations(project, None, Some("GENERATION"), 10, 0)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(replies[0].output, "completed during preparation");
+        assert_eq!(replies[1].output, "started after the snapshot");
     }
 }

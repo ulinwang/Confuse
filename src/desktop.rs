@@ -241,7 +241,7 @@ impl Desktop {
                     &selections,
                     channel == "desktop.complete-onboarding",
                 )?;
-                json!(true)
+                json!({"state":if selections.is_empty() { "complete" } else { "queued" }})
             }
             "agents.scan" => {
                 json!({"installations":self.discovery.scan(),"sources":collector.sources(project)?})
@@ -253,7 +253,7 @@ impl Desktop {
             }
             "agents.retry" => {
                 collector.retry(project, serde_json::from_value(payload["agent"].clone())?)?;
-                json!(true)
+                json!({"state":"queued"})
             }
             "notifications.list" => json!(self.store.notifications(project)?),
             "notifications.mark-read" => {
