@@ -31,7 +31,7 @@ pub struct Session {
     kimi_step: u64,
     kimi_output: String,
     kimi_usage: Value,
-    #[serde(default)]
+    #[serde(default = "kimi::Wire::unverified")]
     kimi_wire: kimi::Wire,
     codex_usage_total: Value,
     #[serde(default)]
@@ -109,8 +109,17 @@ impl Session {
     pub(super) fn learn_baseline(&mut self, agent: Agent, line: &Value, index: u64, cutoff: i64) {
         self.learn_header(line);
         if agent == Agent::KimiCode && is_kimi_wire(line) {
-            self.kimi_wire(line, index, event_time(line, cutoff), false);
+            self.kimi_wire(
+                line,
+                index,
+                event_time(line, cutoff),
+                kimi::Capture::Baseline,
+            );
         }
+    }
+
+    pub(super) fn has_records(&self) -> bool {
+        !self.turn.is_empty()
     }
 
     pub(super) fn normalize(
@@ -120,6 +129,7 @@ impl Session {
         index: u64,
         fallback_id: &str,
         received: i64,
+        history: bool,
     ) -> Option<NormalizedRecord> {
         self.learn_header(line);
         let time = event_time(line, received);
@@ -127,7 +137,14 @@ impl Session {
         let event = match agent {
             Agent::Pi | Agent::ClaudeCode => self.message(agent, line)?,
             Agent::Codex => self.codex(line)?,
-            Agent::KimiCode if kimi_wire => self.kimi_wire(line, index, time, true)?,
+            Agent::KimiCode if kimi_wire => {
+                let capture = if history {
+                    kimi::Capture::History
+                } else {
+                    kimi::Capture::Live
+                };
+                self.kimi_wire(line, index, time, capture)?
+            }
             Agent::KimiCode => self.kimi_legacy(line)?,
             Agent::DeepSeekHarness => self.dsh(line)?,
         };

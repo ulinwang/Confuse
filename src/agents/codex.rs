@@ -267,7 +267,10 @@ fn remove_empty_turn(tx: &Transaction, project: &str, trace: &str) -> Result<()>
          AND EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id=?3
                      AND kind='SPAN' AND parent IS NULL)
          AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id<>?3)
-         AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)",
+         AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
+         AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='comments'
+                         AND json_extract(data,'$.objectType')='TRACE'
+                         AND json_extract(data,'$.objectId')=?2)",
         params![project, trace, turn_span_id(trace)],
     )?;
     Ok(())

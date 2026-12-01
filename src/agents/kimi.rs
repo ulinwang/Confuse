@@ -1,7 +1,11 @@
-use crate::{model::Record, store::Store};
+use super::Cursor;
+use crate::{
+    model::Record,
+    store::{Store, decode},
+};
 use anyhow::Result;
-use rusqlite::{Connection, Transaction, params};
-use std::{collections::BTreeSet, path::Path};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::{collections::BTreeSet, fs::Metadata, path::Path};
 
 pub(super) fn reconcile_observations<'a>(
     tx: &Transaction,
@@ -43,11 +47,50 @@ pub(super) fn reconcile_observations<'a>(
         tx.execute(
             "DELETE FROM traces WHERE project=?1 AND id=?2
              AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2)
-             AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)",
+             AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='comments'
+                             AND json_extract(data,'$.objectType')='TRACE'
+                             AND json_extract(data,'$.objectId')=?2)",
             params![project, trace],
         )?;
     }
     Ok(())
+}
+
+pub(super) fn previous_cursor(
+    store: &Store,
+    project: &str,
+    selected_root: &Path,
+    file: &Path,
+    metadata: &Metadata,
+    compressed: bool,
+) -> Result<Option<Cursor>> {
+    // The selected root affects the database key, even if both roots see the same Wire file.
+    let wire = file.with_file_name("wire");
+    store.access(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT data FROM agent_cursors WHERE project=?1 AND agent='kimi-code' AND root=?2 AND stream=?3",
+        )?;
+        let mut newest: Option<Cursor> = None;
+        for root in wire.ancestors().skip(1).filter(|root| *root != selected_root) {
+            let key = wire.strip_prefix(root)?.to_string_lossy();
+            let data = stmt.query_row(
+                params![project, root.to_string_lossy(), key],
+                |row| row.get::<_, String>(0),
+            ).optional()?;
+            if let Some(data) = data
+                && let Ok(mut cursor) = decode::<Cursor>(&data)
+                && cursor.matches_file(metadata, compressed)
+                && newest.as_ref().is_none_or(|previous| cursor.progress() > previous.progress())
+            {
+                if cursor.session.has_records() {
+                    cursor.kimi_scope.get_or_insert_with(|| key.into_owned());
+                }
+                newest = Some(cursor);
+            }
+        }
+        Ok(newest)
+    })
 }
 
 pub(super) fn session_id(stream: &str) -> &str {

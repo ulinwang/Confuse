@@ -586,6 +586,31 @@ fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
     assert!(live[0].input.is_null());
     assert_eq!(usage_total(&live[0].usage), Some(9));
 
+    lines(
+        &wire,
+        &[
+            json!({"type":"agent.message.appended","time":TIME,"message":{
+        "message":{"role":"assistant","content":"prior output, live output"},
+        "meta":{"messageId":"reply","usage":{"inputOther":6,"output":3}}}}),
+        ],
+    );
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let saved = store
+        .observation(DEFAULT_PROJECT, &live[0].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.output, "live output");
+    assert_eq!(
+        store
+            .trace(DEFAULT_PROJECT, &saved.trace_id)
+            .unwrap()
+            .unwrap()
+            .output,
+        "live output"
+    );
+
     collector
         .select(DEFAULT_PROJECT, &[selection(true)])
         .unwrap();
@@ -696,6 +721,175 @@ fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
     assert_eq!(count, 2);
     assert_eq!(tools[0].id, tools[1].id);
     assert_ne!(tools[0].trace_id, tools[1].trace_id);
+}
+
+#[test]
+fn kimi_ignores_unpaired_snapshots_after_a_history_gap() {
+    for legacy in [false, true] {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("confuse.sqlite");
+        let root = temp.path().join("kimi");
+        let wire = root.join("sessions/wm_fixture/session_fixture/agents/main/wire.jsonl");
+        let assistant = |id, content| {
+            json!({"type":"agent.message.appended","time":TIME,"message":{
+            "message":{"role":"assistant","content":content},"meta":{"messageId":id}}})
+        };
+        lines(
+            &wire,
+            &[
+                json!({"type":"metadata","protocol_version":"1.5"}),
+                json!({"type":"turn.prompt","time":TIME,"turnId":"before","promptId":"before","input":"old prompt"}),
+            ],
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let collector = Collector::new(store);
+            collector
+                .select(
+                    DEFAULT_PROJECT,
+                    &[Selection {
+                        agent: Agent::KimiCode,
+                        root,
+                        history: false,
+                    }],
+                )
+                .unwrap();
+            collector.update(DEFAULT_PROJECT).unwrap();
+        }
+        if legacy {
+            Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE agent_cursors SET data=json_remove(data,'$.session.kimi_wire')",
+                    [],
+                )
+                .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store.clone());
+        lines(&wire, &[assistant("unpaired", "snapshot with old content")]);
+        collector.update(DEFAULT_PROJECT).unwrap();
+        assert_eq!(
+            store
+                .observations(DEFAULT_PROJECT, None, None, 10, 0)
+                .unwrap()
+                .1,
+            0
+        );
+
+        lines(
+            &wire,
+            &[
+                json!({"type":"turn.prompt","time":TIME,"turnId":"after","promptId":"after","input":"new prompt"}),
+                json!({"type":"context.append_loop_event","time":TIME,"event":{
+                "type":"step.begin","turnId":"after","uuid":"after-step"}}),
+                json!({"type":"context.append_loop_event","time":TIME,"event":{
+                "type":"step.end","turnId":"after","uuid":"after-step","messageId":"new-message"}}),
+                assistant("new-message", "complete live reply"),
+            ],
+        );
+        collector.update(DEFAULT_PROJECT).unwrap();
+        let (rows, count) = store
+            .observations(DEFAULT_PROJECT, None, Some("GENERATION"), 10, 0)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(rows[0].input, "new prompt");
+        assert_eq!(rows[0].output, "complete live reply");
+    }
+}
+
+#[test]
+fn kimi_switching_roots_resumes_an_open_step_with_its_imported_content() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("confuse.sqlite");
+    let root = temp.path().join("kimi");
+    let narrow = root.join("sessions");
+    let wire = narrow.join("wm_fixture/session_fixture/agents/main/wire.jsonl");
+    let part = |output| {
+        json!({"type":"context.append_loop_event","time":TIME,"event":{
+        "type":"content.part","turnId":"internal","stepUuid":"step","part":{"type":"text","text":output}}})
+    };
+    lines(
+        &wire,
+        &[
+            json!({"type":"metadata","protocol_version":"1.5"}),
+            json!({"type":"turn.prompt","time":TIME,"turnId":"public","promptId":"prompt","input":"imported prompt"}),
+            json!({"type":"context.append_loop_event","time":TIME,"event":{
+            "type":"step.begin","turnId":"internal","uuid":"step"}}),
+            part("imported prefix, "),
+        ],
+    );
+    let selection = |root, history| Selection {
+        agent: Agent::KimiCode,
+        root,
+        history,
+    };
+    let id;
+    {
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store.clone());
+        collector
+            .select(DEFAULT_PROJECT, &[selection(root.clone(), true)])
+            .unwrap();
+        collector.update(DEFAULT_PROJECT).unwrap();
+        let (rows, _) = store
+            .observations(DEFAULT_PROJECT, None, Some("GENERATION"), 10, 0)
+            .unwrap();
+        id = rows[0].id.clone();
+    }
+
+    // This unread delta is before the new live-only selection's boundary.
+    lines(&wire, &[part("skipped gap, ")]);
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(DEFAULT_PROJECT, &[selection(narrow, false)])
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    lines(&wire, &[part("live suffix")]);
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let saved = store.observation(DEFAULT_PROJECT, &id).unwrap().unwrap();
+    assert_eq!(saved.input, "imported prompt");
+    assert_eq!(saved.output, "imported prefix, live suffix");
+
+    // Select the broader root again, whose own cursor is now behind.
+    collector
+        .select(DEFAULT_PROJECT, &[selection(root.clone(), false)])
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    lines(
+        &wire,
+        &[
+            part(" and more"),
+            json!({"type":"context.append_loop_event","time":TIME,"event":{
+            "type":"step.end","turnId":"internal","uuid":"step","messageId":"message-1",
+            "usage":{"inputOther":6,"output":3}}}),
+            json!({"type":"agent.message.appended","time":TIME,"message":{
+            "message":{"role":"assistant","content":"imported prefix, skipped gap, live suffix and more"},
+            "meta":{"messageId":"message-1"}}}),
+        ],
+    );
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let saved = store.observation(DEFAULT_PROJECT, &id).unwrap().unwrap();
+    assert_eq!(saved.input, "imported prompt");
+    assert_eq!(saved.output, "imported prefix, live suffix and more");
+    assert_eq!(usage_total(&saved.usage), Some(9));
+
+    collector
+        .select(DEFAULT_PROJECT, &[selection(root, true)])
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (rows, count) = store
+        .observations(DEFAULT_PROJECT, None, Some("GENERATION"), 10, 0)
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(
+        rows[0].output,
+        "imported prefix, skipped gap, live suffix and more"
+    );
+    assert_eq!(rows[0].input, "imported prompt");
+    assert_eq!(usage_total(&rows[0].usage), Some(9));
 }
 
 #[test]
@@ -1170,7 +1364,7 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
 
 #[test]
 fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
-    for version in [0, 3] {
+    for (version, commented) in [(0, false), (3, false), (0, true), (3, true)] {
         let temp = tempdir().unwrap();
         let db = temp.path().join("confuse.sqlite");
         let first = Trace {
@@ -1251,6 +1445,11 @@ fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
         {
             let store = Store::open(&db).unwrap();
             store.ingest(DEFAULT_PROJECT, &records).unwrap();
+            if commented {
+                store.put_resource(DEFAULT_PROJECT, "comments", json!({
+                    "objectType":"TRACE","objectId":empty.id,"content":"Keep the review discussion",
+                })).unwrap();
+            }
             store.put_score(DEFAULT_PROJECT, json!({
                 "id":"result-score","name":"test","value":1,"traceId":result_trace.id,"observationId":"result",
             })).unwrap();
@@ -1277,8 +1476,15 @@ fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
                 .iter()
                 .find(|row| row["id"] == "codex:fixture")
                 .unwrap();
-            assert_eq!(session["traceCount"], 1, "previous migration {version}");
-            assert!(store.trace(DEFAULT_PROJECT, &empty.id).unwrap().is_none());
+            assert_eq!(
+                session["traceCount"],
+                if commented { 2 } else { 1 },
+                "previous migration {version}"
+            );
+            assert_eq!(
+                store.trace(DEFAULT_PROJECT, &empty.id).unwrap().is_some(),
+                commented
+            );
             assert!(
                 store
                     .trace(DEFAULT_PROJECT, &annotated.id)
@@ -1291,11 +1497,12 @@ fn codex_upgrade_removes_a_turn_that_only_held_a_misfiled_result() {
                     .unwrap()
                     .is_some()
             );
-            assert!(
+            assert_eq!(
                 store
                     .observation(DEFAULT_PROJECT, &root_id(&empty))
                     .unwrap()
-                    .is_none()
+                    .is_some(),
+                commented
             );
             let saved = store
                 .observation(DEFAULT_PROJECT, "result")

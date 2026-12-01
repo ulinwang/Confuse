@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -110,6 +110,20 @@ struct Cursor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kimi_scope: Option<String>,
     session: Session,
+}
+
+impl Cursor {
+    fn matches_file(&self, metadata: &Metadata, compressed: bool) -> bool {
+        self.device == metadata.dev()
+            && self.inode == metadata.ino()
+            && self.compressed == compressed
+            && self.snapshot_len <= metadata.len()
+            && (compressed || self.bytes <= metadata.len())
+    }
+
+    fn progress(&self) -> (u64, u64, u8) {
+        (self.lines, self.bytes, self.kimi_history_version)
+    }
 }
 
 #[derive(Default)]
@@ -293,21 +307,40 @@ impl Collector {
             "SELECT data FROM agent_cursors WHERE project=?1 AND agent=?2 AND root=?3 AND stream=?4",
             params![project,agent.id(),root,file.key],|row|row.get(0)
         ).optional()?))?;
+        let new_source_file = persistent.is_none();
         let mut cursor: Cursor = persistent
             .as_deref()
             .map(decode)
             .transpose()?
             .unwrap_or_default();
+        let mut adopted = false;
+        if agent == Agent::KimiCode
+            && (new_source_file || source.pending)
+            && let Some(previous) = kimi::previous_cursor(
+                &self.store,
+                project,
+                &source.selection.root,
+                &canonical,
+                &metadata,
+                file.compressed,
+            )?
+            && (!cursor.matches_file(&metadata, file.compressed)
+                || previous.progress() > cursor.progress())
+        {
+            cursor = previous;
+            adopted = true;
+        }
+        let had_cursor = adopted || !new_source_file;
         let kimi_scope = cursor.kimi_scope.take();
         let kimi_history = agent == Agent::KimiCode && source.selection.history;
-        let mut replay = kimi_history
-            && persistent.is_some()
-            && cursor.kimi_history_version < KIMI_HISTORY_VERSION;
+        let mut replay =
+            kimi_history && had_cursor && cursor.kimi_history_version < KIMI_HISTORY_VERSION;
         if replay {
             cursor = Cursor::default();
         }
         let same_inode = cursor.device == metadata.dev() && cursor.inode == metadata.ino();
-        if same_inode
+        if !adopted
+            && same_inode
             && cursor.caught_up
             && cursor.snapshot_len == len
             && cursor.snapshot_modified == modified
@@ -315,7 +348,7 @@ impl Collector {
             return Ok(());
         }
         let capture_baseline =
-            persistent.is_none() && !source.selection.history && modified <= source.initial_ns;
+            new_source_file && !source.selection.history && modified <= source.initial_ns;
         let mut handle = handle;
         let seekable = same_inode && !file.compressed && !cursor.compressed && cursor.bytes <= len;
         let mut reader: Box<dyn BufRead> = if file.compressed {
@@ -329,7 +362,7 @@ impl Collector {
         let mut observed_lines = if seekable { cursor.lines } else { 0 };
         let mut observed_bytes = if seekable { cursor.bytes } else { 0 };
         let prev_line = cursor.lines;
-        let mut position_is_prefix = !seekable && persistent.is_some() && !replay;
+        let mut position_is_prefix = !seekable && had_cursor && !replay;
         if !seekable && !file.compressed && same_inode && cursor.bytes > len {
             cursor = Cursor::default();
             position_is_prefix = false;
@@ -402,7 +435,7 @@ impl Collector {
             }
             match serde_json::from_slice::<Value>(&line) {
                 Ok(event) => {
-                    let old_event = persistent.is_none()
+                    let old_event = new_source_file
                         && !source.selection.history
                         && event
                             .get("timestamp")
@@ -410,17 +443,21 @@ impl Collector {
                             .and_then(crate::model::parse_time)
                             .is_some_and(|time| time < source.initial_ns);
                     if capture_baseline || old_event {
+                        cursor.kimi_history_version = 0;
                         cursor.session.learn_baseline(
                             agent,
                             &event,
                             observed_lines,
                             source.initial_ns,
                         );
-                    } else if let Some(normalized) =
-                        cursor
-                            .session
-                            .normalize(agent, &event, observed_lines, stream, now_ns())
-                    {
+                    } else if let Some(normalized) = cursor.session.normalize(
+                        agent,
+                        &event,
+                        observed_lines,
+                        stream,
+                        now_ns(),
+                        kimi_history,
+                    ) {
                         let record = normalized.record;
                         if normalized.kimi_wire
                             && let Some(obs) = &record.observation
