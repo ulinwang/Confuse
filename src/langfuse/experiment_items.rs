@@ -168,15 +168,20 @@ mod tests {
 
     #[tokio::test]
     async fn backfill_keeps_public_experiment_results_on_their_original_observation() {
-        check_antigravity_comparison_repair("PLANNER_RESPONSE").await;
+        check_antigravity_comparison_repair("PLANNER_RESPONSE", false).await;
     }
 
     #[tokio::test]
     async fn antigravity_upgrade_pins_the_original_tool_observation() {
-        check_antigravity_comparison_repair("GENERIC").await;
+        check_antigravity_comparison_repair("GENERIC", false).await;
     }
 
-    async fn check_antigravity_comparison_repair(live_kind: &str) {
+    #[tokio::test]
+    async fn antigravity_upgrade_prefers_the_original_generation_after_a_tool() {
+        check_antigravity_comparison_repair("PLANNER_RESPONSE", true).await;
+    }
+
+    async fn check_antigravity_comparison_repair(live_kind: &str, starts_with_tool: bool) {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("test.sqlite");
         let profile = root.path().join("profile");
@@ -207,17 +212,35 @@ mod tests {
             .select(project, std::slice::from_ref(&selection))
             .unwrap();
         collector.update(project).unwrap();
-        let live = step(
-            10,
-            live_kind,
-            &iso(now_ns() + 1_000_000_000),
-            "recorded reply",
-        );
-        fs::write(&transcript, format!("{history}{live}\n")).unwrap();
+        let live_time = now_ns() + 2_000_000_000;
+        let live = step(12, live_kind, &iso(live_time), "recorded reply");
+        if starts_with_tool {
+            let first = step(
+                11,
+                "GENERIC",
+                &iso(live_time - 1_000_000_000),
+                "tool output",
+            );
+            history.push_str(&format!("{first}\n"));
+        }
+        history.push_str(&format!("{live}\n"));
+        if starts_with_tool {
+            let last = step(
+                13,
+                "PLANNER_RESPONSE",
+                &iso(live_time + 1_000_000_000),
+                "later reply",
+            );
+            history.push_str(&format!("{last}\n"));
+        }
+        fs::write(&transcript, &history).unwrap();
         collector.update(project).unwrap();
         let (before, count) = store.observations(project, None, None, 20, 0).unwrap();
-        assert_eq!(count, 1);
-        let original = &before[0];
+        assert_eq!(count, if starts_with_tool { 3 } else { 1 });
+        let original = before
+            .iter()
+            .find(|row| row.metadata["stepIndex"] == 12)
+            .unwrap();
         let previous = store.trace(project, &original.trace_id).unwrap().unwrap();
         store
             .put_score(
@@ -247,6 +270,10 @@ mod tests {
             comparisons()["data"][0]["experiments"][0]["traceId"],
             previous.id
         );
+        assert_eq!(
+            comparisons()["data"][0]["experiments"][0]["observationId"],
+            original.id
+        );
 
         selection.history = true;
         collector.select(project, &[selection]).unwrap();
@@ -267,6 +294,14 @@ mod tests {
 
         // Simulate an older backfill that moved the observation while leaving the result behind.
         if live_kind == "GENERIC" {
+            let later = step(
+                13,
+                "PLANNER_RESPONSE",
+                &iso(live_time + 1_000_000_000),
+                "reply added after backfill",
+            );
+            fs::write(&transcript, format!("{history}{later}\n")).unwrap();
+            collector.update(project).unwrap();
             let mut tool = store.observation(project, &original.id).unwrap().unwrap();
             tool.end_ns = tool.start_ns + 2_000_000_000;
             store

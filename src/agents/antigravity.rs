@@ -4,9 +4,12 @@ use crate::{
     store::{Store, decode},
 };
 use anyhow::Result;
-use rusqlite::{Transaction, params};
+use rusqlite::{Params, Transaction, params};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+};
 
 pub(super) fn reconcile_snapshot(
     tx: &Transaction,
@@ -22,7 +25,12 @@ pub(super) fn reconcile_snapshot(
         repair_experiment_references(tx, project, agent, conversation, &session, &mut previous)?;
         remove_empty_traces(tx, project, previous)?;
     }
-    reconcile_outputs(tx, project, &session, agent.label())
+    reconcile_outputs(
+        tx,
+        project,
+        "t.session=?2 AND t.source=?3",
+        params![project, session, agent.label()],
+    )
 }
 
 fn reattach_stored_steps(
@@ -111,17 +119,21 @@ fn reattach_stored_steps(
     Ok(())
 }
 
-fn reconcile_outputs(tx: &Transaction, project: &str, session: &str, source: &str) -> Result<()> {
+fn reconcile_outputs(
+    tx: &Transaction,
+    project: &str,
+    scope: &str,
+    bindings: impl Params,
+) -> Result<()> {
     // A compact snapshot can omit any step. Use the observations that survived the merge.
-    let mut query = tx.prepare_cached(
-        "SELECT o.trace,coalesce(o.data->'$.metadata.stepIndex','null'),
+    let mut query = tx.prepare_cached(&format!(
+        "SELECT t.id,coalesce(o.data->'$.metadata.stepIndex','null'),
                 CASE WHEN o.data->>'$.level'<>'ERROR' THEN o.data->'$.output' END
-         FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
-         WHERE t.project=?1 AND t.session=?2 AND t.source=?3
-         AND o.kind='GENERATION' AND o.data->>'$.metadata.type'='PLANNER_RESPONSE'
-         ORDER BY o.trace,o.start_ns,o.id",
-    )?;
-    let mut rows = query.query(params![project, session, source])?;
+         FROM traces t LEFT JOIN observations o ON o.project=t.project AND o.trace=t.id
+             AND o.kind='GENERATION' AND o.data->>'$.metadata.type'='PLANNER_RESPONSE'
+         WHERE t.project=?1 AND {scope} ORDER BY t.id,o.start_ns,o.id",
+    ))?;
+    let mut rows = query.query(bindings)?;
     let mut replies = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let trace = row.get::<_, String>(0)?;
@@ -188,6 +200,14 @@ pub(super) fn write_records(tx: &Transaction, project: &str, records: &[Record])
         tx.execute(
             "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
             params![project, previous, observation],
+        )?;
+    }
+    if !previous_traces.is_empty() {
+        reconcile_outputs(
+            tx,
+            project,
+            "t.id IN (SELECT value FROM json_each(?2))",
+            params![project, serde_json::to_string(&previous_traces)?],
         )?;
     }
     remove_empty_traces(tx, project, previous_traces)
@@ -263,51 +283,115 @@ fn repair_experiment_references(
 ) -> Result<()> {
     let scope = params![project, session, agent.label()];
     let mut query = tx.prepare_cached(
-        "SELECT t.id FROM traces t WHERE t.project=?1 AND t.session=?2 AND t.source=?3
+        "SELECT t.id,t.start_ns,t.data->>'$.end_ns' FROM traces t WHERE t.project=?1 AND t.session=?2 AND t.source=?3
+         AND t.data->>'$.input' IS NULL
          AND NOT EXISTS(SELECT 1 FROM observations o WHERE o.project=?1 AND o.trace=t.id)
          AND EXISTS(SELECT 1 FROM resources r WHERE r.project=?1 AND r.kind='experiment-items'
                     AND r.data->>'$.traceId'=t.id AND r.data->>'$.observationId' IS NULL)",
     )?;
     let empty = query
-        .query_map(scope, |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        .query_map(scope, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?..=row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     if empty.is_empty() {
         return Ok(());
     }
-    // A temporary trace ID was derived from the first step it contained.
+    // The trace ID identifies the first collected step. The old comparison ranked all of its observations.
     let mut observations = tx.prepare_cached(
-        "SELECT o.trace,o.id,o.data->'$.metadata.stepIndex'
+        "SELECT o.trace,o.id,o.data->'$.metadata.stepIndex',
+                CASE WHEN o.kind='GENERATION' THEN o.data->>'$.end_ns' ELSE o.start_ns END,
+                CASE WHEN o.kind='GENERATION' THEN 0 WHEN o.parent IS NULL THEN 1 ELSE 2 END
          FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
-         WHERE t.project=?1 AND t.session=?2 AND t.source=?3 AND o.data->>'$.metadata.stepIndex' IS NOT NULL",
+         WHERE t.project=?1 AND t.session=?2 AND t.source=?3 AND o.data->>'$.metadata.stepIndex' IS NOT NULL
+         AND o.data->>'$.metadata.type'<>'USER_INPUT'",
     )?;
     let mut rows = observations.query(scope)?;
-    let mut destinations = BTreeMap::new();
+    let mut anchors = BTreeMap::new();
+    let mut by_trace = BTreeMap::<String, Vec<ComparisonStep>>::new();
     while let Some(row) = rows.next()? {
         let step: Value = decode(&row.get::<_, String>(2)?)?;
         let Some(id) = antigravity_step_id(&step) else {
             continue;
         };
+        let trace: String = row.get(0)?;
+        let steps = by_trace.entry(trace.clone()).or_default();
         let previous = stable_id(&[agent.id(), conversation, &id], 16);
-        if empty.contains(&previous) {
-            let target = Some((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
-            destinations
+        if empty.contains_key(&previous) {
+            let anchor = Some((trace, steps.len()));
+            anchors
                 .entry(previous)
                 .and_modify(|existing| *existing = None)
-                .or_insert(target);
+                .or_insert(anchor);
         }
+        steps.push(ComparisonStep {
+            observation: row.get(1)?,
+            index: id.parse().ok(),
+            time: row.get(3)?,
+            priority: row.get(4)?,
+        });
     }
     drop(rows);
-    for (previous, target) in destinations {
-        if let Some((trace, observation)) = target {
-            tx.execute(
-                "UPDATE resources SET data=json_set(data,'$.traceId',?3,'$.observationId',?4)
-                 WHERE project=?1 AND kind='experiment-items' AND data->>'$.traceId'=?2 AND data->>'$.observationId' IS NULL",
-                params![project, previous, trace, observation],
-            )?;
-            previous_traces.insert(previous);
-        }
+    for (previous, anchor) in anchors {
+        let Some((trace, position)) = anchor else {
+            continue;
+        };
+        let steps = &by_trace[&trace];
+        let Some(observation) =
+            legacy_comparison_observation(steps, &steps[position], &empty[&previous])
+        else {
+            continue;
+        };
+        tx.execute(
+            "UPDATE resources SET data=json_set(data,'$.traceId',?3,'$.observationId',?4)
+             WHERE project=?1 AND kind='experiment-items' AND data->>'$.traceId'=?2 AND data->>'$.observationId' IS NULL",
+            params![project, previous, trace, observation],
+        )?;
+        previous_traces.insert(previous);
     }
     Ok(())
+}
+
+struct ComparisonStep {
+    observation: String,
+    index: Option<u64>,
+    time: i64,
+    priority: u8,
+}
+
+fn legacy_comparison_observation<'a>(
+    steps: &'a [ComparisonStep],
+    anchor: &ComparisonStep,
+    bounds: &RangeInclusive<i64>,
+) -> Option<&'a str> {
+    if !bounds.contains(&anchor.time) {
+        return None;
+    }
+    let mut eligible = Vec::new();
+    for step in steps.iter().filter(|step| bounds.contains(&step.time)) {
+        match (anchor.index, step.index) {
+            (Some(first), Some(index)) if index < first => continue,
+            (Some(_), Some(_)) => {}
+            _ if step.observation == anchor.observation => {}
+            _ => return None,
+        }
+        eligible.push(step);
+    }
+    // The old generation start was its own timestamp. Backfill replaces it with the prompt time.
+    eligible.sort_unstable_by(|left, right| {
+        (left.time, &left.observation).cmp(&(right.time, &right.observation))
+    });
+    if eligible.first()?.time != *bounds.start() || eligible.last()?.time != *bounds.end() {
+        return None;
+    }
+    eligible
+        .into_iter()
+        .take(10_000)
+        .min_by_key(|step| step.priority)
+        .map(|step| step.observation.as_str())
 }
 
 fn remove_empty_traces(

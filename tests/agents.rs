@@ -903,6 +903,15 @@ fn antigravity_clears_the_trace_output_when_the_only_valid_reply_fails() {
 
 #[test]
 fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart() {
+    check_antigravity_backfill(false);
+}
+
+#[test]
+fn antigravity_backfill_clears_moved_reply_from_trace_retained_by_its_score() {
+    check_antigravity_backfill(true);
+}
+
+fn check_antigravity_backfill(retain_with_trace_score: bool) {
     let temp = tempdir().unwrap();
     let db = temp.path().join("test.sqlite");
     let root = temp.path().join("antigravity-ide");
@@ -955,6 +964,14 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
         "observationId":scored.id, "name":"quality", "value":1}),
         )
         .unwrap();
+    if retain_with_trace_score {
+        store
+            .put_score(
+                DEFAULT_PROJECT,
+                json!({"id":"trace-score","traceId":orphan.id,"name":"review","value":0.5}),
+            )
+            .unwrap();
+    }
     let dataset = store
         .put_resource(
             DEFAULT_PROJECT,
@@ -988,7 +1005,7 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
     let (after, count) = store
         .traces(DEFAULT_PROJECT, &TraceFilter::default(), 20, 0)
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 2 + usize::from(retain_with_trace_score));
     let reunited = after
         .iter()
         .find(|trace| trace.input == "old prompt")
@@ -1014,7 +1031,17 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
             assert_eq!(moved.start_ns, earlier.start_ns);
         }
     }
-    assert!(store.trace(DEFAULT_PROJECT, &orphan.id).unwrap().is_none());
+    let retained = store.trace(DEFAULT_PROJECT, &orphan.id).unwrap();
+    if retain_with_trace_score {
+        assert!(retained.unwrap().output.is_null());
+        let (scores, count) = store
+            .scores(DEFAULT_PROJECT, Some(&orphan.id), None, 10, 0)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(scores[0]["id"], "trace-score");
+    } else {
+        assert!(retained.is_none());
+    }
     let (scores, count) = store
         .scores(DEFAULT_PROJECT, Some(&reunited.id), None, 10, 0)
         .unwrap();
@@ -1044,6 +1071,25 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
             .iter()
             .any(|trace| trace.input == "next prompt" && trace.output == "next reply")
     );
+    if retain_with_trace_score {
+        media.execute("UPDATE traces SET data=json_set(data,'$.output','live reply') WHERE project=?1 AND id=?2",
+            params![DEFAULT_PROJECT, orphan.id]).unwrap();
+        media
+            .execute(
+                "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',3)",
+                [],
+            )
+            .unwrap();
+        collector.update(DEFAULT_PROJECT).unwrap();
+        assert!(
+            store
+                .trace(DEFAULT_PROJECT, &orphan.id)
+                .unwrap()
+                .unwrap()
+                .output
+                .is_null()
+        );
+    }
 }
 
 #[test]
