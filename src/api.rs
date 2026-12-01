@@ -301,7 +301,7 @@ async fn dispatch(
             paged(data, total, page, limit)
         }
         (&Method::GET, ["observations" | "spans" | "generations", id]) => store
-            .observation(project, id)?
+            .find_observation(project, param(query, "traceId"), id)?
             .ok_or_else(Failure::missing)?
             .public(project),
         (&Method::GET, ["sessions"]) => {

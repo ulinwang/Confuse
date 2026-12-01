@@ -376,18 +376,9 @@ async fn fit_map(
     }
     let mut observations = BTreeMap::new();
     for trace in traces {
-        let (rows, _) = store.observations(project, Some(&trace.id), Some("GENERATION"), 512, 0)?;
-        let inputs:Vec<_>=rows.into_iter().filter(|row|!row.input.is_null() && !row.output.is_null()).map(|row|{
-            json!({"input":row.input,"output":row.output,"model":row.model,"status":row.status_message})
-        }).collect();
-        if inputs.is_empty() {
-            continue;
+        if let Some(content) = trace_content(store, project, &trace)? {
+            observations.insert(trace.id.clone(), (trace, content));
         }
-        let message=json!({"name":trace.name,"traceInput":trace.input,"traceOutput":trace.output,"conversation":inputs}).to_string();
-        observations.insert(
-            trace.id.clone(),
-            (trace, truncate(&message, 64_000).to_owned()),
-        );
     }
     if observations.len() < MINIMUM {
         fit.trace_count = observations.len();
@@ -550,6 +541,23 @@ struct Summary {
     trace: String,
     text: String,
     embedding: Vec<f64>,
+}
+
+pub(crate) fn trace_content(store: &Store, project: &str, trace: &Trace) -> Result<Option<String>> {
+    let (rows, _) = store.observations(project, Some(&trace.id), Some("GENERATION"), 512, 0)?;
+    let conversation: Vec<_> = rows
+        .into_iter()
+        .filter(|row| !row.input.is_null() && !row.output.is_null())
+        .map(|row| {
+            json!({"input":row.input,"output":row.output,"model":row.model,"status":row.status_message})
+        })
+        .collect();
+    Ok((!conversation.is_empty()).then(|| {
+        let message = json!({
+            "name":trace.name,"traceInput":trace.input,"traceOutput":trace.output,"conversation":conversation
+        });
+        truncate(&message.to_string(), 64_000).to_owned()
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]

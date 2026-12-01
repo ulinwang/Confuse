@@ -11,6 +11,11 @@ CREATE TABLE IF NOT EXISTS dataset_item_history(
     deleted INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project,dataset,item,version_ms)
 );
 CREATE INDEX IF NOT EXISTS dataset_history_versions ON dataset_item_history(project,dataset,version_ms DESC);
+CREATE INDEX IF NOT EXISTS dataset_item_source ON resources(
+    project,json_extract(data,'$.sourceTraceId'),json_extract(data,'$.sourceObservationId'))
+    WHERE kind='dataset-items';
+CREATE INDEX IF NOT EXISTS dataset_history_source ON dataset_item_history(
+    project,json_extract(data,'$.sourceTraceId'),json_extract(data,'$.sourceObservationId'));
 INSERT OR IGNORE INTO dataset_item_history(project,dataset,item,version_ms,deleted,data)
     SELECT project,json_extract(data,'$.datasetId'),id,
         COALESCE(CAST(ROUND(unixepoch(json_extract(data,'$.updatedAt'),'subsec')*1000) AS INTEGER),
@@ -27,6 +32,7 @@ BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS dataset_item_updated_history AFTER UPDATE OF data ON resources
 WHEN new.kind='dataset-items' AND old.data<>new.data
+    AND NOT EXISTS(SELECT 1 FROM settings WHERE key='store:relocating-observation')
 BEGIN
     INSERT OR REPLACE INTO dataset_item_history(project,dataset,item,version_ms,deleted,data)
     SELECT old.project,json_extract(old.data,'$.datasetId'),old.id,
@@ -74,5 +80,11 @@ CREATE TABLE IF NOT EXISTS batch_export_grants(
 CREATE INDEX IF NOT EXISTS batch_export_grant_expiry ON batch_export_grants(expires_ns);
 CREATE TRIGGER IF NOT EXISTS delete_trace_media AFTER DELETE ON traces
 BEGIN
+    DELETE FROM media_trace_links WHERE project=old.project AND trace=old.id;
+    UPDATE media SET trace=COALESCE((
+        SELECT MIN(l.trace) FROM media_trace_links l
+        JOIN traces t ON t.project=l.project AND t.id=l.trace
+        WHERE l.project=media.project AND l.media_id=media.id
+    ),old.id) WHERE project=old.project AND trace=old.id;
     DELETE FROM media WHERE project=old.project AND trace=old.id;
 END;

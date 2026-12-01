@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS observations(
 );
 CREATE INDEX IF NOT EXISTS observation_time ON observations(project,start_ns);
 CREATE INDEX IF NOT EXISTS observation_id ON observations(project,id);
+CREATE TABLE IF NOT EXISTS observation_aliases(
+    project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    old_id TEXT NOT NULL, old_trace TEXT NOT NULL, trace TEXT NOT NULL, id TEXT NOT NULL,
+    PRIMARY KEY(project,old_id,old_trace)
+);
+CREATE INDEX IF NOT EXISTS observation_alias_target ON observation_aliases(project,trace,id);
 CREATE TABLE IF NOT EXISTS scores(
     project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, id TEXT NOT NULL,
     trace TEXT, name TEXT NOT NULL, created_ns INTEGER NOT NULL, data TEXT NOT NULL,

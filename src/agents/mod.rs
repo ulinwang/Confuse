@@ -1,20 +1,23 @@
+pub(crate) mod codex;
 mod discover;
+mod kimi;
 mod normalize;
 
 pub use discover::{Discovery, Installation};
+pub(crate) use kimi::migrate_tool_ids as migrate_kimi_tool_ids;
 
 use crate::{
     model::{Record, iso, now_ns},
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
-use normalize::Session;
+use normalize::{KimiTool, Session};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -24,6 +27,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
+const KIMI_HISTORY_VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -102,7 +106,25 @@ struct Cursor {
     snapshot_modified: i64,
     compressed: bool,
     caught_up: bool,
+    #[serde(default)]
+    kimi_history_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kimi_scope: Option<String>,
     session: Session,
+}
+
+impl Cursor {
+    fn matches_file(&self, metadata: &Metadata, compressed: bool) -> bool {
+        self.device == metadata.dev()
+            && self.inode == metadata.ino()
+            && self.compressed == compressed
+            && self.snapshot_len <= metadata.len()
+            && (compressed || self.bytes <= metadata.len())
+    }
+
+    fn progress(&self) -> (u64, u64, u8) {
+        (self.lines, self.bytes, self.kimi_history_version)
+    }
 }
 
 #[derive(Default)]
@@ -110,6 +132,14 @@ struct Counts {
     files: usize,
     records: usize,
     skipped: usize,
+    replayed: bool,
+}
+
+#[derive(Default)]
+struct Batch {
+    records: Vec<Record>,
+    kimi_replacements: BTreeMap<String, usize>,
+    kimi_tools: BTreeMap<usize, KimiTool>,
 }
 
 struct Candidate {
@@ -170,7 +200,7 @@ impl Collector {
     pub fn update(&self, project: &str) -> Result<()> {
         for source in self.sources(project)?.into_iter().filter(|s| s.active) {
             let result = self.collect_source(project, &source);
-            if source.pending {
+            if source.pending || result.as_ref().is_ok_and(|counts| counts.replayed) {
                 self.finish_initial(project, &source, result)?;
             } else if result.is_err() || result.as_ref().is_ok_and(|counts| counts.skipped > 0) {
                 self.store.notify(
@@ -227,11 +257,27 @@ impl Collector {
                 "error",
             ),
         };
-        self.store.transaction(|tx|{
-            let changed=tx.execute("UPDATE agent_sources SET pending=0 WHERE project=?1 AND agent=?2 AND root=?3 AND active=1 AND pending=1",
-                params![project,agent.id(),source.selection.root.to_string_lossy()])?;
-            if changed>0 {
-                Store::write_notification(tx,project,agent.label(),&message,level,Some(agent.id()),true)?;
+        self.store.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE agent_sources SET pending=0 WHERE project=?1 AND agent=?2 AND root=?3
+                     AND active=1 AND pending=1 AND json_extract(selection,'$.history')=?4",
+                params![
+                    project,
+                    agent.id(),
+                    source.selection.root.to_string_lossy(),
+                    source.selection.history
+                ],
+            )?;
+            if changed > 0 {
+                Store::write_notification(
+                    tx,
+                    project,
+                    agent.label(),
+                    &message,
+                    level,
+                    Some(agent.id()),
+                    true,
+                )?;
             }
             Ok(())
         })
@@ -263,13 +309,40 @@ impl Collector {
             "SELECT data FROM agent_cursors WHERE project=?1 AND agent=?2 AND root=?3 AND stream=?4",
             params![project,agent.id(),root,file.key],|row|row.get(0)
         ).optional()?))?;
+        let new_source_file = persistent.is_none();
         let mut cursor: Cursor = persistent
             .as_deref()
             .map(decode)
             .transpose()?
             .unwrap_or_default();
+        let mut adopted = false;
+        if agent == Agent::KimiCode
+            && (new_source_file || source.pending)
+            && let Some(previous) = kimi::previous_cursor(
+                &self.store,
+                project,
+                &source.selection.root,
+                &canonical,
+                &metadata,
+                file.compressed,
+            )?
+            && (!cursor.matches_file(&metadata, file.compressed)
+                || previous.progress() > cursor.progress())
+        {
+            cursor = previous;
+            adopted = true;
+        }
+        let had_cursor = adopted || !new_source_file;
+        let kimi_scope = cursor.kimi_scope.take();
+        let kimi_history = agent == Agent::KimiCode && source.selection.history;
+        let mut replay =
+            kimi_history && had_cursor && cursor.kimi_history_version < KIMI_HISTORY_VERSION;
+        if replay {
+            cursor = Cursor::default();
+        }
         let same_inode = cursor.device == metadata.dev() && cursor.inode == metadata.ino();
-        if same_inode
+        if !adopted
+            && same_inode
             && cursor.caught_up
             && cursor.snapshot_len == len
             && cursor.snapshot_modified == modified
@@ -277,7 +350,7 @@ impl Collector {
             return Ok(());
         }
         let capture_baseline =
-            persistent.is_none() && !source.selection.history && modified <= source.initial_ns;
+            new_source_file && !source.selection.history && modified <= source.initial_ns;
         let mut handle = handle;
         let seekable = same_inode && !file.compressed && !cursor.compressed && cursor.bytes <= len;
         let mut reader: Box<dyn BufRead> = if file.compressed {
@@ -291,18 +364,33 @@ impl Collector {
         let mut observed_lines = if seekable { cursor.lines } else { 0 };
         let mut observed_bytes = if seekable { cursor.bytes } else { 0 };
         let prev_line = cursor.lines;
-        let mut position_is_prefix = !seekable && persistent.is_some();
+        let mut position_is_prefix = !seekable && had_cursor && !replay;
         if !seekable && !file.compressed && same_inode && cursor.bytes > len {
             cursor = Cursor::default();
             position_is_prefix = false;
         }
+        if agent == Agent::Codex {
+            cursor
+                .session
+                .restore_codex_tool_ids(&self.store, project, &file.key)?;
+        }
+        if agent == Agent::KimiCode {
+            cursor.kimi_scope = Some(match kimi_scope {
+                Some(scope) => scope,
+                None => kimi::stream_scope(&self.store, project, &canonical)?,
+            });
+        }
+        let stream = cursor.kimi_scope.as_deref().unwrap_or(&file.key);
         cursor.device = metadata.dev();
         cursor.inode = metadata.ino();
         cursor.compressed = file.compressed;
         cursor.snapshot_len = len;
         cursor.snapshot_modified = modified;
         cursor.caught_up = false;
-        let mut records = Vec::new();
+        if kimi_history {
+            cursor.kimi_history_version = KIMI_HISTORY_VERSION;
+        }
+        let mut batch = Batch::default();
         let mut line = Vec::new();
         let mut processed = 0;
         loop {
@@ -349,21 +437,54 @@ impl Collector {
             }
             match serde_json::from_slice::<Value>(&line) {
                 Ok(event) => {
-                    let old_event = persistent.is_none()
+                    let old_event = new_source_file
                         && !source.selection.history
                         && event
                             .get("timestamp")
                             .or_else(|| event.get("time"))
                             .and_then(crate::model::parse_time)
                             .is_some_and(|time| time < source.initial_ns);
-                    if capture_baseline || old_event {
-                        cursor.session.learn_header(&event);
-                    } else if let Some(record) =
-                        cursor
-                            .session
-                            .normalize(agent, &event, observed_lines, &file.key, now_ns())
-                    {
-                        records.push(record);
+                    let baseline = capture_baseline || old_event;
+                    if !baseline && agent == Agent::KimiCode {
+                        cursor.session.restore_kimi_legacy_call_turn(
+                            &self.store,
+                            project,
+                            &event,
+                            stream,
+                        )?;
+                    }
+                    if baseline {
+                        cursor.kimi_history_version = 0;
+                        cursor.session.learn_baseline(
+                            agent,
+                            &event,
+                            observed_lines,
+                            source.initial_ns,
+                        );
+                    } else if let Some(normalized) = cursor.session.normalize(
+                        agent,
+                        &event,
+                        observed_lines,
+                        stream,
+                        now_ns(),
+                        kimi_history,
+                    ) {
+                        let record = normalized.record;
+                        if normalized.identified_kimi_generation
+                            && let Some(obs) = &record.observation
+                        {
+                            let index = batch.records.len();
+                            if kimi_history {
+                                batch.kimi_replacements.insert(obs.id.clone(), index);
+                            }
+                            if let Some(alias) = normalized.observation_alias {
+                                batch.kimi_replacements.insert(alias, index);
+                            }
+                        }
+                        if let Some(tool) = normalized.kimi_tool {
+                            batch.kimi_tools.insert(batch.records.len(), tool);
+                        }
+                        batch.records.push(record);
                     }
                 }
                 Err(_) => counts.skipped += 1,
@@ -372,9 +493,11 @@ impl Collector {
             if processed >= ROWS_PER_TRANSACTION && !capture_baseline {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
-                self.commit(project, source, file, &cursor, &records)?;
-                counts.records += records.len();
-                records.clear();
+                counts.records += self.commit(project, source, file, &cursor, &batch, replay)?;
+                counts.replayed |= std::mem::take(&mut replay);
+                batch.records.clear();
+                batch.kimi_replacements.clear();
+                batch.kimi_tools.clear();
                 processed = 0;
             }
         }
@@ -384,8 +507,8 @@ impl Collector {
             // A rewrite with fewer complete rows is ambiguous. Retain the logical watermark.
             counts.skipped += 1;
         }
-        counts.records += records.len();
-        self.commit(project, source, file, &cursor, &records)?;
+        counts.records += self.commit(project, source, file, &cursor, &batch, replay)?;
+        counts.replayed |= replay;
         Ok(())
     }
 
@@ -395,23 +518,55 @@ impl Collector {
         source: &Source,
         file: &Candidate,
         cursor: &Cursor,
-        records: &[Record],
-    ) -> Result<()> {
+        batch: &Batch,
+        replay: bool,
+    ) -> Result<usize> {
         let agent = source.selection.agent.id();
         let root = source.selection.root.to_string_lossy();
         self.store.transaction(|tx| {
             let active = tx
                 .query_row(
-                    "SELECT active FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3",
-                    params![project, agent, root],
+                    "SELECT active FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3
+                     AND json_extract(selection,'$.history')=?4",
+                    params![project, agent, root, source.selection.history],
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?
                 .unwrap_or(false);
             if !active {
-                return Ok(());
+                return Ok(0);
             }
-            Store::write_records(tx, project, records)?;
+            if replay {
+                tx.execute(
+                    "UPDATE agent_sources SET pending=1 WHERE project=?1 AND agent=?2 AND root=?3",
+                    params![project, agent, root],
+                )?;
+            }
+            let records = match source.selection.agent {
+                Agent::Codex => {
+                    codex::write_records(tx, project, &batch.records)?;
+                    batch.records.len()
+                }
+                Agent::KimiCode => {
+                    let records = kimi::write_records(
+                        tx,
+                        project,
+                        &batch.records,
+                        &batch.kimi_tools,
+                        source.selection.history,
+                    )?;
+                    let replacements = batch
+                        .kimi_replacements
+                        .iter()
+                        .map(|(id, &i)| (id.as_str(), &batch.records[i]));
+                    kimi::reconcile_generations(tx, project, replacements)?;
+                    records
+                }
+                _ => {
+                    Store::write_records(tx, project, &batch.records)?;
+                    batch.records.len()
+                }
+            };
             tx.execute(
                 "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(project,agent,root,stream) DO UPDATE SET data=excluded.data",
@@ -423,7 +578,7 @@ impl Collector {
                     serde_json::to_string(cursor)?
                 ],
             )?;
-            Ok(())
+            Ok(records)
         })
     }
 }

@@ -116,7 +116,7 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
     let input = &payload["input"];
     let result = execute(store, name, input).await;
     Ok(match result {
-        Ok(data) => {
+        Ok(mut data) => {
             let mut dates = Vec::new();
             // Agent graph consumers take the wire timestamps as ISO strings.
             if !matches!(
@@ -146,7 +146,12 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
             } else {
                 users::bigint_fields(name, &data)
             };
-            json!({ "bigints":bigints, "data": data, "dates": dates })
+            let decimals = if matches!(name, "sessions.metrics" | "sessions.metricsFromEvents") {
+                tracing::serialize_session_costs(&mut data)
+            } else {
+                Vec::new()
+            };
+            json!({ "bigints":bigints, "data": data, "dates": dates, "decimals": decimals })
         }
         Err(error) => {
             let code = error
@@ -575,7 +580,277 @@ mod tests {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn comments_and_annotation_queues_accept_retired_observation_ids() {
+        use crate::model::{Observation, Record, Trace};
+        use crate::store::DEFAULT_PROJECT;
+        async fn call(store: &Store, procedure: &str, mut input: Value) -> Value {
+            input["projectId"] = json!(DEFAULT_PROJECT);
+            request(store, &json!({"procedure":procedure,"input":input}))
+                .await
+                .unwrap()
+        }
+        let store = Store::memory().unwrap();
+        for (trace, id) in [
+            ("one", "legacy"),
+            ("two", "canonical"),
+            ("three", "unrelated"),
+        ] {
+            store
+                .ingest(
+                    DEFAULT_PROJECT,
+                    &[Record {
+                        trace: Trace {
+                            id: trace.to_owned(),
+                            ..Default::default()
+                        },
+                        observation: Some(Observation {
+                            id: id.to_owned(),
+                            trace_id: trace.to_owned(),
+                            ..Default::default()
+                        }),
+                        root: false,
+                    }],
+                )
+                .unwrap();
+        }
+        store.transaction(|tx| {
+            Store::remove_moved_observation(tx,DEFAULT_PROJECT,("one","legacy"),("two","canonical"))?;
+            tx.execute(
+                "INSERT INTO observation_aliases(project,old_id,old_trace,trace,id)
+                 VALUES(?1,'ambiguous','one','two','canonical'),(?1,'ambiguous','three','three','unrelated')",
+                [DEFAULT_PROJECT],
+            )?;
+            Ok(())
+        }).unwrap();
+        store
+            .put_resource(
+                DEFAULT_PROJECT,
+                "annotation-queues",
+                json!({"id":"review","name":"Review"}),
+            )
+            .unwrap();
+
+        let target = |id| json!({"objectType":"OBSERVATION","objectId":id});
+        let created = call(
+            &store,
+            "comments.create",
+            json!({
+                "objectType":"OBSERVATION","objectId":"legacy","content":"fixture comment",
+            }),
+        )
+        .await;
+        let comment = &created["data"];
+        assert_eq!(comment["objectId"], "canonical");
+        for id in ["legacy", "canonical"] {
+            let result = call(&store, "comments.getByObjectId", target(id)).await;
+            assert_eq!(result["data"], json!([comment]));
+            let count = call(&store, "comments.getCountByObjectId", target(id)).await;
+            assert_eq!(count["data"], json!([[id, 1]]));
+            let counts = call(&store, "comments.getCountByObjectType", target(id)).await;
+            assert_eq!(counts["data"], json!([["canonical", 1]]));
+        }
+        let assigned = call(
+            &store,
+            "annotationQueueItems.createMany",
+            json!({
+                "objectType":"OBSERVATION","objectIds":["legacy"],"queueId":"review",
+            }),
+        )
+        .await;
+        assert_eq!(assigned["data"]["createdCount"], 1);
+        let canonical = call(&store, "annotationQueues.byObjectId", target("canonical")).await;
+        assert_eq!(canonical["data"]["totalCount"], 1);
+        assert_eq!(
+            call(&store, "annotationQueues.byObjectId", target("legacy")).await,
+            canonical
+        );
+
+        let ambiguous = store.put_resource(DEFAULT_PROJECT,"comments",json!({
+            "objectType":"OBSERVATION","objectId":"ambiguous","content":"legacy ambiguous comment",
+        })).unwrap();
+        let read = call(&store, "comments.getByObjectId", target("ambiguous")).await;
+        assert_eq!(read["data"], json!([ambiguous]));
+        let mut delete = target("ambiguous");
+        delete["commentId"] = comment["id"].clone();
+        assert_eq!(
+            call(&store, "comments.delete", delete).await["error"]["code"],
+            "NOT_FOUND"
+        );
+        let mut delete = target("legacy");
+        delete["commentId"] = comment["id"].clone();
+        assert!(
+            call(&store, "comments.delete", delete)
+                .await
+                .get("error")
+                .is_none()
+        );
+        let count = call(&store, "comments.getCountByObjectId", target("legacy")).await;
+        assert_eq!(count["data"], json!([["legacy", 0]]));
+
+        // An older move could retain ID-only references at the original ID
+        // when other evidence of their assignment was still present.
+        let original = store.put_resource(DEFAULT_PROJECT, "comments", json!({
+            "objectType":"OBSERVATION","objectId":"legacy","content":"retained original comment",
+        })).unwrap();
+        assert_eq!(
+            call(&store, "comments.getByObjectId", target("legacy")).await["data"],
+            json!([original])
+        );
+        assert_eq!(
+            call(&store, "comments.getByObjectId", target("canonical")).await["data"],
+            json!([])
+        );
+        let mut delete = target("legacy");
+        delete["commentId"] = original["id"].clone();
+        assert!(
+            call(&store, "comments.delete", delete)
+                .await
+                .get("error")
+                .is_none()
+        );
+        store.put_resource(DEFAULT_PROJECT, "annotation-items", json!({
+            "objectType":"OBSERVATION","objectId":"legacy","queueId":"review","status":"PENDING",
+        })).unwrap();
+        let queues = call(&store, "annotationQueues.byObjectId", target("legacy")).await;
+        assert_eq!(queues["data"]["totalCount"], 2);
+    }
+
+    #[tokio::test]
+    async fn trace_deletion_preserves_media_moved_to_another_trace() {
+        use crate::model::{Observation, Record, Trace};
+        let content = b"moved-media";
+        let project = crate::store::DEFAULT_PROJECT;
+        for bulk in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("legacy.sqlite");
+            let store = Store::open(&path).unwrap();
+            store
+                .ingest(
+                    project,
+                    &[
+                        Record {
+                            trace: Trace {
+                                id: "old".to_owned(),
+                                ..Default::default()
+                            },
+                            observation: None,
+                            root: false,
+                        },
+                        Record {
+                            trace: Trace {
+                                id: "new".to_owned(),
+                                ..Default::default()
+                            },
+                            observation: Some(Observation {
+                                id: "moved".to_owned(),
+                                trace_id: "new".to_owned(),
+                                ..Default::default()
+                            }),
+                            root: false,
+                        },
+                    ],
+                )
+                .unwrap();
+            store
+                .transaction(|tx| {
+                    tx.execute_batch(
+                        "DROP TRIGGER delete_trace_media;
+                     CREATE TRIGGER delete_trace_media AFTER DELETE ON traces
+                     BEGIN DELETE FROM media WHERE project=old.project AND trace=old.id; END;
+                     DELETE FROM settings WHERE key='store:observation-relocations';",
+                    )?;
+                    tx.execute(
+                    "INSERT INTO media(project,id,trace,mime,size,digest,grant,expires_ns,bytes)
+                     VALUES(?1,'attachment','old','image/png',?2,'digest','upload',?3,?4),
+                           (?1,'old-only','old','image/png',?2,'digest','old-upload',?3,?4)",
+                    params![project, content.len() as i64, i64::MAX, content],
+                )?;
+                    tx.execute(
+                    "INSERT INTO media_trace_links VALUES(?1,'attachment','new','moved','output'),
+                                                         (?1,'attachment','old','','input')",
+                    [project],
+                )?;
+                    tx.execute(
+                        "INSERT INTO media_read_grants VALUES('original',?1,'attachment',?2)",
+                        params![project, i64::MAX],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            drop(store);
+
+            let store = Store::open(&path).unwrap();
+            let app = crate::api::router(store.clone());
+            if bulk {
+                let response = request(
+                    &store,
+                    &json!({"procedure":"traces.deleteMany",
+                    "input":{"projectId":project,"traceIds":["old"]}}),
+                )
+                .await
+                .unwrap();
+                assert!(response.get("error").is_none(), "{response}");
+            } else {
+                let key = store.create_key(project, "sdk").unwrap();
+                let auth = STANDARD.encode(format!("{}:{}", key.public_key, key.secret_key));
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::delete("/api/public/traces/old")
+                            .header("authorization", format!("Basic {auth}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            assert!(store.trace(project, "old").unwrap().is_none());
+            assert!(media_by_id(&store, project, &json!({"mediaId":"old-only"})).is_err());
+            assert_eq!(
+                trace_media(&store, project, &json!({"traceId":"old"})).unwrap(),
+                json!([])
+            );
+            let rows = trace_media(
+                &store,
+                project,
+                &json!({"traceId":"new","observationId":"moved"}),
+            )
+            .unwrap();
+            assert_eq!(rows[0]["mediaId"], "attachment");
+            let grant = rows[0]["url"].as_str().unwrap().rsplit('/').next().unwrap();
+            for grant in ["original", grant] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/media-object/{grant}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    to_bytes(response.into_body(), 128).await.unwrap().as_ref(),
+                    content
+                );
+            }
+            assert!(store.delete_trace(project, "new").unwrap());
+            let response = app
+                .oneshot(
+                    Request::get("/media-object/original")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
 
     #[tokio::test]
     async fn signed_media_is_read_only_and_scoped_to_its_trace_and_observation() {

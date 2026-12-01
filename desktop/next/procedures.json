@@ -822,6 +822,10 @@
     "query",
     "project"
   ],
+  "events.topicsTranscriptByTraceId": [
+    "query",
+    "project"
+  ],
   "events.transcriptByTraceId": [
     "query",
     "project"
@@ -1296,6 +1300,10 @@
     "project"
   ],
   "scores.updateAnnotationScore": [
+    "mutation",
+    "project"
+  ],
+  "scores.upsertCorrection": [
     "mutation",
     "project"
   ],
