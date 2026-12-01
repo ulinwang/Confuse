@@ -1,12 +1,128 @@
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const { existsSync, readFileSync } = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
+
 const domain = "datasets";
-test(`${domain} adapter, catalog and coverage contract`, async () => {
+const root = path.join(__dirname, "../next");
+const catalog = JSON.parse(readFileSync(path.join(root, "overlay/src/confuse/i18n/catalogs/zh-CN/datasets.json"), "utf8"));
+
+test("datasets adapter, catalog and coverage contract", async () => {
   const { localizationDomains } = await import("../next/localization/manifest.mjs");
   const entry = localizationDomains.find((candidate) => candidate.domain === domain);
   assert(entry);
   assert.equal(typeof entry.coverage.pending, "boolean");
+  assert.equal(entry.routes.length, 9);
   assert.equal(typeof (await import(`../next/localization/adapters/${domain}.mjs`)).adapt, "function");
   const report = (await import("../next/localization/audit.mjs")).auditLocalization();
   assert.deepEqual(report.errors.filter((error) => error.includes(domain)), []);
+});
+
+test("all nine dataset routes and legacy redirect destinations remain explicit", async () => {
+  const { localizationDomains, routeRedirects } = await import("../next/localization/manifest.mjs");
+  const entry = localizationDomains.find((candidate) => candidate.domain === domain);
+  assert.deepEqual(entry.routes, [
+    "project/[projectId]/datasets/index.tsx",
+    "project/[projectId]/datasets/[datasetId]/index.tsx",
+    "project/[projectId]/datasets/[datasetId]/items/index.tsx",
+    "project/[projectId]/datasets/[datasetId]/items/[itemId]/index.tsx",
+    "project/[projectId]/datasets/[datasetId]/items/[itemId]/runs.tsx",
+    "project/[projectId]/datasets/[datasetId]/runs/[runId].tsx",
+    "project/[projectId]/datasets/[datasetId]/experiments/index.tsx",
+    "project/[projectId]/datasets/[datasetId]/compare/index.tsx",
+    "project/[projectId]/datasets/[datasetId]/compare/charts.tsx",
+  ]);
+  const redirects = new Map(routeRedirects.filter((item) => item.route.includes("/datasets/")).map((item) => [item.route, item.destination]));
+  assert.equal(redirects.get("project/[projectId]/datasets/[datasetId]/index.tsx"), "/project/{projectId}/datasets/{datasetId}/items");
+  assert.match(redirects.get("project/[projectId]/datasets/[datasetId]/items/[itemId]/runs.tsx"), /v4: .*items\/\{itemId\}; v3: legacy/);
+  assert.match(redirects.get("project/[projectId]/datasets/[datasetId]/runs/[runId].tsx"), /v4: .*experiments\/results; v3: legacy/);
+});
+
+test("dataset terminology, version/compare states and saved values stay distinct", async () => {
+  const { translateMessage } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
+  const zh = (key, substitutions) => translateMessage("zh-CN", key, { domain, substitutions, collectMissing: false });
+  assert.equal(zh("Dataset Item"), "数据集条目");
+  assert.equal(zh("Trace"), "调用链");
+  assert.equal(catalog["Delete Dataset Run"], "删除数据集运行");
+  assert.equal(catalog["Delete Experiments"], "删除实验");
+  assert.equal(catalog["Experiment run details"], "实验运行详情");
+  assert.equal(zh("Compare runs: {datasetName}", { datasetName: "客户/原始 {ID}" }), "比较数据集运行：客户/原始 {ID}");
+  assert.equal(zh("Compare experiments: {datasetName}", { datasetName: "客户/原始 {ID}" }), "比较实验：客户/原始 {ID}");
+  assert.equal(zh("Item does not exist at this version"), "条目在此版本中不存在");
+  assert.equal(zh("Item unchanged in this version"), "条目在此版本中未更改");
+  assert.equal(zh("Cannot show diff"), "无法显示差异");
+  assert.equal(zh("All charts hidden. Enable them in the Charts dropdown."), "所有图表均已隐藏。请在“图表”下拉菜单中启用。");
+  assert.equal(zh("Select more than one run to generate charts."), "请选择多个运行以生成图表。");
+  assert.equal(zh("Version timestamp: {timestamp}", { timestamp: "2026-01-02T03:04:05.000Z" }), "版本时间戳：2026-01-02T03:04:05.000Z");
+  assert.equal(zh("Trace: {traceId}, Observation: {observationId}", { traceId: "trace-raw", observationId: "obs-raw" }), "调用链：trace-raw，观测记录：obs-raw");
+});
+
+test("dataset counts have complete English one/other and natural Chinese templates", async () => {
+  const { translateMessage } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
+  const cases = [
+    ["{count} version", "{count} versions", "{count} 个版本"],
+    ["Add {count} observation", "Add {count} observations", "添加 {count} 条观测记录"],
+    ["{count} item failed validation.", "{count} items failed validation.", "{count} 个条目未通过校验。"],
+    ["This action cannot be undone and removes all the data associated with {count} dataset run.", "This action cannot be undone and removes all the data associated with {count} dataset runs.", "此操作无法撤销，并将删除与 {count} 个数据集运行关联的所有数据。"],
+  ];
+  for (const [one, other, chinese] of cases) {
+    for (const count of [0, 1, 2]) {
+      const source = count === 1 ? one : other;
+      assert.equal(translateMessage("en", source, { domain, substitutions: { count }, collectMissing: false }), source.replaceAll("{count}", String(count)));
+      assert.equal(translateMessage("zh-CN", source, { domain, substitutions: { count }, collectMissing: false }), chinese.replaceAll("{count}", String(count)));
+    }
+  }
+  assert.equal(catalog["{count} change since this version"], "自该版本以来有 {count} 项更改");
+  assert.equal(catalog["{count} changes since this version"], "自该版本以来有 {count} 项更改");
+  assert.equal(catalog["{count} upsert"], "{count} 次新增或更新");
+  assert.equal(catalog["{count} deletes"], "{count} 次删除");
+});
+
+test("every dataset catalog entry has exact English fallback and matching placeholders", async () => {
+  const { placeholders } = await import("../next/localization/audit.mjs");
+  const { translateMessage } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
+  for (const [key, translation] of Object.entries(catalog)) {
+    assert.equal(typeof translation, "string");
+    assert(translation.length > 0);
+    assert.deepEqual(placeholders(translation), placeholders(key), key);
+    assert.equal(translateMessage("en", key, { domain, collectMissing: false }), key);
+  }
+});
+
+test("staged strict route coverage has no unreviewed datasets candidates", async () => {
+  const web = path.join(root, ".workspace/web");
+  if (!existsSync(path.join(web, "confuse-upstream.json"))) return;
+  const { localizationDomains } = await import("../next/localization/manifest.mjs");
+  if (localizationDomains.find((entry) => entry.domain === domain).coverage.pending) return;
+  const { auditLocalization } = await import("../next/localization/audit.mjs");
+  const report = auditLocalization({ requireComplete: true });
+  assert(report.routeCoverage);
+  assert.deepEqual(report.routeCoverage.unreviewed.filter((candidate) => candidate.owner === domain), []);
+  const ownedErrors = report.errors.filter((error) => error.includes(`(${domain},`) || error.startsWith(`Unresolved route dynamic-key set: ${domain}/`));
+  assert.deepEqual(ownedErrors, []);
+});
+
+test("CSV/import/submission and owned diff data helpers remain byte-identical", async () => {
+  const web = path.join(root, ".workspace/web");
+  const checkout = path.join(root, ".source");
+  if (!existsSync(web) || !existsSync(checkout)) return;
+  const { revision } = await import("../next/source.mjs");
+  const untouched = [
+    "features/datasets/lib/csv/helpers.ts",
+    "features/datasets/components/submitDatasetItems.ts",
+    "features/datasets/utils/parseDatasetJson.ts",
+    "features/datasets/lib/calculateBaselineDiff.ts",
+    "features/datasets/lib/computeScoreDiffs.ts",
+  ];
+  for (const file of untouched) {
+    const original = execFileSync("git", ["-C", checkout, "show", `${revision}:web/src/${file}`], { encoding: "utf8" });
+    const staged = readFileSync(path.join(web, "src", file), "utf8");
+    assert.equal(staged, original, file);
+  }
+  const utils = readFileSync(path.join(web, "src/features/datasets/utils/datasetItemUtils.ts"), "utf8");
+  assert(utils.includes("return JSON.stringify(data, null, 2);"));
+  const fixture = { input: { text: "原始 {value}\n\"CSV\"", values: [0, null, true] }, expectedOutput: " London ", metadata: { "metadata.region": "eu" } };
+  const serialized = JSON.stringify(fixture, null, 2);
+  assert.equal(JSON.stringify(JSON.parse(serialized), null, 2), serialized);
 });
