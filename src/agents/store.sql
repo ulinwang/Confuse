@@ -3,6 +3,13 @@ CREATE TABLE IF NOT EXISTS agent_sources(
     root TEXT NOT NULL, selection TEXT NOT NULL, initial_ns INTEGER NOT NULL, pending INTEGER NOT NULL,
     active INTEGER NOT NULL, PRIMARY KEY(project,agent,root)
 );
+CREATE TABLE IF NOT EXISTS agent_connections(
+    project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, agent TEXT NOT NULL,
+    id TEXT NOT NULL, selection TEXT NOT NULL, requested_ns INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','ready','failed')),
+    files_scanned INTEGER NOT NULL DEFAULT 0, files_total INTEGER,
+    PRIMARY KEY(project,agent)
+);
 CREATE TABLE IF NOT EXISTS agent_cursors(
     project TEXT NOT NULL, agent TEXT NOT NULL, root TEXT NOT NULL, stream TEXT NOT NULL, data TEXT NOT NULL,
     PRIMARY KEY(project,agent,root,stream),

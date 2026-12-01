@@ -1,4 +1,5 @@
 mod antigravity;
+mod connection;
 mod discover;
 mod normalize;
 
@@ -14,7 +15,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
@@ -26,7 +26,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
-const TRANSCRIPT_VERSION: u8 = 5;
+const TRANSCRIPT_VERSION: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -106,6 +106,16 @@ pub struct Source {
     pub pending: bool,
     pub active: bool,
     pub import_error: Option<ImportError>,
+    pub preparation: Option<PreparationProgress>,
+    #[serde(skip)]
+    connection_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparationProgress {
+    pub files_scanned: i64,
+    pub files_total: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -113,6 +123,7 @@ pub struct Source {
 pub enum ImportError {
     PermissionDenied,
     DirectoryUnavailable,
+    ConnectionFailed,
 }
 
 impl ImportError {
@@ -137,6 +148,7 @@ impl ImportError {
                 "Session directory permission denied. Check access and retry."
             }
             Self::DirectoryUnavailable => "Session directory unavailable. Check access and retry.",
+            Self::ConnectionFailed => "Could not prepare the Agent connection. Retry.",
         }
     }
 }
@@ -187,7 +199,7 @@ impl Cursor {
         self.live_transcript_steps.extend(steps);
     }
 
-    fn excludes_transcript_step(&mut self, event: &Value, initial_ns: i64) -> bool {
+    fn excludes_transcript_step(&self, event: &Value, initial_ns: i64) -> bool {
         if event
             .get("created_at")
             .and_then(parse_time)
@@ -195,15 +207,9 @@ impl Cursor {
         {
             return false;
         }
-        let Some(id) = antigravity_step_id(&event["step_index"]) else {
-            return true;
-        };
-        if event["status"] == "RUNNING" {
-            // Keep eligibility across restarts and later revisions of the completed step.
-            self.live_transcript_steps.insert(id);
-            return true;
-        }
-        !self.live_transcript_steps.contains(&id)
+        // Pre-connection eligibility comes from the latest state found during preparation.
+        antigravity_step_id(&event["step_index"])
+            .is_none_or(|id| !self.live_transcript_steps.contains(&id))
     }
 
     fn is_changed_transcript_step(&mut self, line: &[u8], record: &Record) -> Result<bool> {
@@ -255,77 +261,46 @@ impl Collector {
         Self { store }
     }
 
-    pub fn select(&self, project: &str, selections: &[Selection]) -> Result<()> {
-        let now = now_ns();
-        let mut prepared = Vec::with_capacity(selections.len());
-        for selection in selections {
-            if !selection.root.is_absolute() {
-                bail!("Choose an absolute Agent directory");
-            }
-            let selection = Selection {
-                root: selection
-                    .root
-                    .canonicalize()
-                    .unwrap_or_else(|_| selection.root.clone()),
-                ..selection.clone()
-            };
-            let live = if selection.agent.is_antigravity() && !selection.history {
-                antigravity_connection_baseline(&selection.root)
-            } else {
-                Vec::new()
-            };
-            prepared.push((selection, live));
-        }
-        // A newly active source must already have its in-flight steps on disk.
-        self.store.transaction(|tx| {
-            for (selection, live) in prepared {
-                let root = selection.root.to_str().context("Agent directory must be UTF-8")?;
-                let agent = selection.agent.id();
-                tx.execute(
-                    "INSERT INTO agent_sources(project,agent,root,selection,initial_ns,pending,active)
-                     VALUES(?1,?2,?3,?4,?5,1,1) ON CONFLICT(project,agent,root)
-                     DO UPDATE SET selection=excluded.selection,pending=1,active=1",
-                    params![project, agent, root, serde_json::to_string(&selection)?, now],
-                )?;
-                tx.execute(
-                    "UPDATE agent_sources SET active=0 WHERE project=?1 AND agent=?2 AND root<>?3",
-                    params![project, agent, root],
-                )?;
-                for (stream, steps) in live {
-                    let key = [project, agent, root, &stream];
-                    let mut cursor = Cursor::load(tx, key)?.unwrap_or_default();
-                    cursor.merge_live_steps(steps);
-                    cursor.save(tx, key)?;
-                }
-            }
-            Ok(())
-        })
-    }
-
     pub fn sources(&self, project: &str) -> Result<Vec<Source>> {
         self.store.access(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT selection,initial_ns,pending,active,error
-                FROM agent_sources LEFT JOIN agent_source_errors USING(project,agent,root)
-                WHERE project=?1 ORDER BY agent,root",
+                "SELECT s.selection,s.initial_ns,s.pending,s.active,e.error,c.id,0,NULL,NULL
+                 FROM agent_sources s LEFT JOIN agent_source_errors e USING(project,agent,root)
+                 LEFT JOIN agent_connections c ON c.project=s.project AND c.agent=s.agent AND c.state='ready'
+                 WHERE s.project=?1
+                 UNION ALL
+                 SELECT selection,requested_ns,state='queued',0,
+                        CASE WHEN state='failed' THEN json_quote('connection-failed') END,
+                        id,state='queued',files_scanned,files_total
+                 FROM agent_connections WHERE project=?1 AND state<>'ready'",
             )?;
             let data = stmt.query_map([project], |row| {
+                let preparation = if row.get(6)? {
+                    Some(PreparationProgress { files_scanned: row.get(7)?, files_total: row.get(8)? })
+                } else {
+                    None
+                };
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get(5)?,
+                    preparation,
                 ))
             })?;
             data.map(|row| {
-                let (selection, initial_ns, pending, active, error) = row?;
+                let (selection, initial_ns, pending, active, error, connection_id, preparation) =
+                    row?;
                 Ok(Source {
                     selection: decode(&selection)?,
                     initial_ns,
                     pending,
                     active,
                     import_error: error.as_deref().map(decode).transpose()?,
+                    connection_id,
+                    preparation,
                 })
             })
             .collect()
@@ -333,9 +308,13 @@ impl Collector {
     }
 
     pub fn disable(&self, project: &str, agent: Agent) -> Result<()> {
-        self.store.access(|conn| {
-            conn.execute(
-                "UPDATE agent_sources SET active=0 WHERE project=?1 AND agent=?2",
+        self.store.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM agent_connections WHERE project=?1 AND agent=?2",
+                params![project, agent.id()],
+            )?;
+            tx.execute(
+                "UPDATE agent_sources SET active=0,pending=0 WHERE project=?1 AND agent=?2",
                 params![project, agent.id()],
             )?;
             Ok(())
@@ -409,13 +388,15 @@ impl Collector {
         self.store.transaction(|tx| {
             let changed = tx.execute(
                 "UPDATE agent_sources SET pending=0 WHERE project=?1 AND agent=?2 AND root=?3
-                 AND active=1 AND pending=?4 AND json_extract(selection,'$.history')=?5",
+                 AND active=1 AND pending=?4 AND json_extract(selection,'$.history')=?5
+                 AND (SELECT id FROM agent_connections WHERE project=?1 AND agent=?2 AND state='ready') IS ?6",
                 params![
                     project,
                     agent.id(),
                     root,
                     source.pending,
-                    source.selection.history
+                    source.selection.history,
+                    source.connection_id
                 ],
             )?;
             if changed == 0 {
@@ -586,7 +567,14 @@ impl Collector {
             {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
-                self.commit(project, source, file, &cursor, &records, false)?;
+                self.commit(
+                    project,
+                    source,
+                    file,
+                    &cursor,
+                    &records,
+                    repair_transcript_links,
+                )?;
                 counts.records += records.len();
                 records.clear();
                 processed = 0;
@@ -599,6 +587,9 @@ impl Collector {
             counts.skipped += 1;
         }
         counts.records += records.len();
+        if snapshot && cursor.caught_up {
+            cursor.transcript_version = TRANSCRIPT_VERSION;
+        }
         self.commit(
             project,
             source,
@@ -626,8 +617,9 @@ impl Collector {
             let active = tx
                 .query_row(
                     "SELECT active FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3
-                     AND json_extract(selection,'$.history')=?4",
-                    params![project, agent, root, source.selection.history],
+                     AND json_extract(selection,'$.history')=?4
+                     AND (SELECT id FROM agent_connections WHERE project=?1 AND agent=?2 AND state='ready') IS ?5",
+                    params![project, agent, root, source.selection.history, source.connection_id],
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?
@@ -635,23 +627,15 @@ impl Collector {
             if !active {
                 return Ok(());
             }
-            let mut cursor = Cow::Borrowed(cursor);
             if source.selection.agent.is_antigravity() {
-                // A connection may have saved new live steps while this snapshot was being read.
-                let live: Option<String> = tx
-                    .query_row(
-                        "SELECT data->'$.live_transcript_steps' FROM agent_cursors
-                         WHERE project=?1 AND agent=?2 AND root=?3 AND stream=?4",
-                        key,
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                if let Some(live) = live {
-                    let steps: BTreeSet<String> = decode(&live)?;
-                    if !steps.is_subset(&cursor.live_transcript_steps) {
-                        cursor.to_mut().merge_live_steps(steps);
-                    }
+                if repair_transcript_links {
+                    // Repair surviving legacy comparisons before a move can pin their fallback.
+                    antigravity::repair_experiment_references(
+                        tx,
+                        project,
+                        source.selection.agent,
+                        &file.key,
+                    )?;
                 }
                 if !records.is_empty() {
                     antigravity::write_records(tx, project, records)?;
@@ -664,62 +648,12 @@ impl Collector {
                         &file.key,
                         repair_transcript_links,
                     )?;
-                    if cursor.transcript_version != TRANSCRIPT_VERSION {
-                        cursor.to_mut().transcript_version = TRANSCRIPT_VERSION;
-                    }
                 }
             } else {
                 Store::write_records(tx, project, records)?;
             }
             cursor.save(tx, key)
         })
-    }
-}
-
-fn antigravity_connection_baseline(root: &Path) -> Vec<(String, BTreeSet<String>)> {
-    // The regular scan reports directory and permission errors through the source status.
-    find_antigravity_sessions(root, &mut Counts::default())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|file| {
-            let steps = in_flight_steps(root, &file.path).ok()?;
-            (!steps.is_empty()).then_some((file.key, steps))
-        })
-        .collect()
-}
-
-fn in_flight_steps(root: &Path, path: &Path) -> Result<BTreeSet<String>> {
-    #[derive(Deserialize)]
-    struct StepState {
-        step_index: Value,
-        status: String,
-    }
-
-    let file = open_session(root, path)?;
-    let len = file.metadata()?.len();
-    let mut reader = BufReader::new(file.take(len));
-    let mut line = Vec::new();
-    let mut steps = BTreeSet::new();
-    loop {
-        match read_session_line(&mut reader, &mut line)? {
-            SessionLine::Complete(_) => {}
-            SessionLine::Oversized => {
-                reader.skip_until(b'\n')?;
-                continue;
-            }
-            SessionLine::Incomplete | SessionLine::End => return Ok(steps),
-        }
-        let Ok(step) = serde_json::from_slice::<StepState>(&line) else {
-            continue;
-        };
-        let Some(id) = antigravity_step_id(&step.step_index) else {
-            continue;
-        };
-        if step.status == "RUNNING" {
-            steps.insert(id);
-        } else {
-            steps.remove(&id);
-        }
     }
 }
 
@@ -970,7 +904,7 @@ mod tests {
     use crate::store::DEFAULT_PROJECT;
 
     #[test]
-    fn stale_scan_keeps_the_new_connection_baseline_and_replays() {
+    fn stale_scan_cannot_commit_after_reconnecting_the_same_source() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("profile");
         let logs = root.join("brain/conversation/.system_generated/logs");
@@ -1020,6 +954,6 @@ mod tests {
             .unwrap();
         assert!(saved.live_transcript_steps.contains("3"));
         assert!(!saved.caught_up);
-        assert_eq!(saved.transcript_version, stale.transcript_version);
+        assert_eq!(saved.transcript_version, 0);
     }
 }

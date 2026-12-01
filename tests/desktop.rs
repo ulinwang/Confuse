@@ -155,6 +155,55 @@ fn desktop_backend_quits_and_recovers_agent_delta_from_disk() {
 }
 
 #[test]
+fn desktop_agent_connection_reports_its_result_through_source_status() {
+    let root = tempdir().unwrap();
+    let data = root.path().join("state");
+    let profile = root.path().join("profile");
+    let logs = profile.join("brain/conversation/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let log = logs.join("transcript.jsonl");
+    let mut running = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "status":"RUNNING","created_at":"2025-01-01T00:00:00Z","content":"fixture"});
+    append(&log, &[running.clone()]);
+    let mut app = Desktop::launch(&data);
+    assert_eq!(
+        app.request(
+            "agents.connect",
+            json!({"selections":[
+                {"agent":"antigravity","root":profile,"history":false},
+                {"agent":"antigravity-ide","root":root.path().join("missing"),"history":false}
+            ]})
+        ),
+        true
+    );
+    assert_eq!(
+        app.request("desktop.get-state", json!({}))["onboarded"],
+        false
+    );
+    let is_ready = |sources: &Value| {
+        sources.as_array().unwrap().iter().any(|source| {
+            source["selection"]["agent"] == "antigravity"
+                && source["active"] == true
+                && source["preparation"].is_null()
+        })
+    };
+    app.wait_for("agents.status", is_ready);
+    running["status"] = json!("DONE");
+    append(&log, &[running]);
+    let traces = app.wait_for("traces.list", |value| value["total"] == 1);
+    assert_eq!(traces["data"][0]["output"], "fixture");
+
+    let failed = app.wait_for("agents.status", |sources| {
+        sources.as_array().unwrap().iter().any(|source| {
+            source["selection"]["agent"] == "antigravity-ide"
+                && source["importError"] == "directory-unavailable"
+        })
+    });
+    assert!(is_ready(&failed));
+    app.quit();
+}
+
+#[test]
 fn upstream_calls_preserve_sdk_keys_and_scope_data_after_upgrade() {
     let root = tempdir().unwrap();
     let data = root.path().join("state");

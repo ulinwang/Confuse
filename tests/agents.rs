@@ -667,7 +667,7 @@ fn check_antigravity_connection_baseline(agent: Agent, terminal: &str, restart: 
     lines(
         &transcript,
         &[
-            earlier_revision,
+            earlier_revision.clone(),
             old_reply.clone(),
             old_prompt.clone(),
             pending.clone(),
@@ -697,7 +697,7 @@ fn check_antigravity_connection_baseline(agent: Agent, terminal: &str, restart: 
     pending["content"] = json!("completed after connection");
     fs::write(
         &transcript,
-        format!("{old_reply}\n{old_prompt}\n{pending}\n"),
+        format!("{earlier_revision}\n{old_reply}\n{old_prompt}\n{pending}\n"),
     )
     .unwrap();
     let (store, collector) = if restart {
@@ -720,7 +720,7 @@ fn check_antigravity_connection_baseline(agent: Agent, terminal: &str, restart: 
     pending["output_tokens"] = json!(9);
     fs::write(
         &transcript,
-        format!("{old_reply}\n{old_prompt}\n{pending}\n"),
+        format!("{earlier_revision}\n{old_reply}\n{old_prompt}\n{pending}\n"),
     )
     .unwrap();
     collector.update(DEFAULT_PROJECT).unwrap();
@@ -801,6 +801,19 @@ fn antigravity_prompt_only_snapshot_refreshes_stored_generations() {
         let trace = store.trace(project, &original.trace_id).unwrap().unwrap();
         assert_eq!(trace.input, "revised prompt");
         assert_eq!(trace.output, original.output);
+        assert_eq!(trace.start_ns, revised_start);
+        assert_eq!(trace.public()["latency"], 3.0);
+        let timestamp_before_revision = TraceFilter {
+            to: Some(start + 1_000_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .traces(project, &timestamp_before_revision, 10, 0)
+                .unwrap()
+                .1,
+            0
+        );
         let updated = store.observation(project, &original.id).unwrap().unwrap();
         assert_eq!(updated.trace_id, original.trace_id);
         assert_eq!(updated.input, trace.input);
@@ -839,7 +852,12 @@ fn antigravity_prompt_only_snapshot_refreshes_stored_generations() {
     )
     .unwrap();
     sql.execute(
-        "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',4)",
+        "UPDATE traces SET start_ns=?3,data=json_set(data,'$.start_ns',?3) WHERE project=?1 AND id=?2",
+        params![project, original.trace_id, start],
+    )
+    .unwrap();
+    sql.execute(
+        "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',5)",
         [],
     )
     .unwrap();

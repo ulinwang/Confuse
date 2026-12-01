@@ -1,6 +1,6 @@
 const backend = new Set([
   "desktop.get-state", "desktop.complete-onboarding", "desktop.set-port",
-  "agents.scan", "agents.connect", "agents.disable", "agents.retry",
+  "agents.scan", "agents.status", "agents.connect", "agents.disable", "agents.retry",
   "notifications.list", "notifications.mark-read",
   "projects.create", "keys.create", "keys.list", "keys.revoke",
   "dashboard.summary", "traces.list", "traces.get", "traces.delete",

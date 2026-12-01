@@ -21,8 +21,8 @@ pub(super) fn reconcile_snapshot(
     let session = format!("{}:{conversation}", agent.id());
     reattach_stored_steps(tx, project, &session, agent.label())?;
     if repair_links {
-        let mut previous = repair_observation_references(tx, project, &session, agent.label())?;
-        repair_experiment_references(tx, project, agent, conversation, &session, &mut previous)?;
+        let previous = repair_observation_references(tx, project, &session, agent.label())?;
+        repair_experiment_references(tx, project, agent, conversation)?;
         remove_empty_traces(tx, project, previous)?;
     }
     refresh_prompt_context(tx, project, &session, agent.label())?;
@@ -137,13 +137,6 @@ fn refresh_prompt_context(
     let scope = [project, session, source];
     tx.prepare_cached(&format!(
         "{PROMPTS}
-         UPDATE traces AS t SET data=json_set(t.data,'$.input',json(prompt.input))
-         FROM prompts AS prompt
-         WHERE t.project=?1 AND t.id=prompt.trace AND t.data->'$.input' IS NOT prompt.input",
-    ))?
-    .execute(scope)?;
-    tx.prepare_cached(&format!(
-        "{PROMPTS}
          UPDATE observations AS o SET start_ns=prompt.start_ns,
              data=json_set(o.data,'$.input',json(prompt.input),'$.start_ns',prompt.start_ns,
                            '$.end_ns',max(o.data->>'$.end_ns',prompt.start_ns))
@@ -151,6 +144,19 @@ fn refresh_prompt_context(
          WHERE o.project=?1 AND o.trace=prompt.trace
            AND o.kind='GENERATION' AND o.data->>'$.metadata.type'='PLANNER_RESPONSE'
            AND (o.start_ns<>prompt.start_ns OR o.data->'$.input' IS NOT prompt.input)",
+    ))?
+    .execute(scope)?;
+    tx.prepare_cached(&format!(
+        "{PROMPTS}, starts AS (
+            SELECT prompt.trace,prompt.input,min(o.start_ns) AS start_ns
+            FROM prompts AS prompt JOIN observations o ON o.project=?1 AND o.trace=prompt.trace
+            GROUP BY prompt.trace
+         )
+         UPDATE traces AS t SET start_ns=starts.start_ns,
+             data=json_set(t.data,'$.input',json(starts.input),'$.start_ns',starts.start_ns)
+         FROM starts WHERE t.project=?1 AND t.id=starts.trace
+           AND (t.start_ns<>starts.start_ns OR t.data->>'$.start_ns' IS NOT starts.start_ns
+                OR t.data->'$.input' IS NOT starts.input)",
     ))?
     .execute(scope)?;
     Ok(())
@@ -310,34 +316,34 @@ fn repair_observation_references(
     Ok(previous_traces)
 }
 
-fn repair_experiment_references(
+pub(super) fn repair_experiment_references(
     tx: &Transaction,
     project: &str,
     agent: Agent,
     conversation: &str,
-    session: &str,
-    previous_traces: &mut BTreeSet<String>,
 ) -> Result<()> {
+    let session = format!("{}:{conversation}", agent.id());
     let scope = params![project, session, agent.label()];
     let mut query = tx.prepare_cached(
         "SELECT t.id,t.start_ns,t.data->>'$.end_ns',
-                NOT EXISTS(SELECT 1 FROM observations o WHERE o.project=?1 AND o.trace=t.id)
-                AND EXISTS(SELECT 1 FROM resources r WHERE r.project=?1 AND r.kind='experiment-items'
-                           AND r.data->>'$.traceId'=t.id AND r.data->>'$.observationId' IS NULL)
+                EXISTS(SELECT 1 FROM resources r WHERE r.project=?1 AND r.kind='experiment-items'
+                           AND r.data->>'$.traceId'=t.id AND r.data->>'$.observationId' IS NULL),
+                (SELECT count(*) FROM observations o WHERE o.project=?1 AND o.trace=t.id)
          FROM traces t WHERE t.project=?1 AND t.session=?2 AND t.source=?3 AND t.data->>'$.input' IS NULL",
     )?;
     let provisional = query
         .query_map(scope, |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                (
-                    row.get::<_, i64>(1)?..=row.get::<_, i64>(2)?,
-                    row.get::<_, bool>(3)?,
-                ),
+                ProvisionalTrace {
+                    bounds: row.get::<_, i64>(1)?..=row.get::<_, i64>(2)?,
+                    needs_repair: row.get(3)?,
+                    retained: row.get(4)?,
+                },
             ))
         })?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    if !provisional.values().any(|(_, needs_repair)| *needs_repair) {
+    if !provisional.values().any(|trace| trace.needs_repair) {
         return Ok(());
     }
     // Backfill can split the old candidates across traces and retime a generation's start
@@ -367,13 +373,13 @@ fn repair_experiment_references(
             priority: row.get(4)?,
         };
         let previous = stable_id(&[agent.id(), conversation, &id], 16);
-        if let Some((bounds, needs_repair)) = provisional.get(&previous) {
+        if let Some(old_trace) = provisional.get(&previous) {
             if let Some(index) = candidate.index
-                && bounds.contains(&candidate.time)
+                && old_trace.bounds.contains(&candidate.time)
             {
                 provisional_starts.insert(index);
             }
-            if *needs_repair {
+            if old_trace.needs_repair {
                 anchors
                     .entry(previous)
                     .and_modify(|existing| *existing = None)
@@ -383,20 +389,28 @@ fn repair_experiment_references(
         steps.push(candidate);
     }
     drop(rows);
+    let mut previous_traces = BTreeSet::new();
     for (previous, anchor) in anchors {
         let Some(position) = anchor else {
             continue;
         };
         let first = &steps[position];
+        let old_trace = &provisional[&previous];
         let next = first.index.and_then(|index| {
             provisional_starts
                 .range((Bound::Excluded(index), Bound::Unbounded))
                 .next()
                 .copied()
         });
-        let Some(observation) =
-            legacy_comparison_observation(&steps, first, &provisional[&previous].0, next)
-        else {
+        let Some(observation) = legacy_comparison_observation(
+            &steps,
+            first,
+            &previous,
+            &old_trace.bounds,
+            next,
+            old_trace.retained,
+        )
+        .filter(|step| step.trace != previous) else {
             continue;
         };
         tx.execute(
@@ -406,7 +420,13 @@ fn repair_experiment_references(
         )?;
         previous_traces.insert(previous);
     }
-    Ok(())
+    remove_empty_traces(tx, project, previous_traces)
+}
+
+struct ProvisionalTrace {
+    bounds: RangeInclusive<i64>,
+    needs_repair: bool,
+    retained: i64,
 }
 
 struct ComparisonStep {
@@ -420,8 +440,10 @@ struct ComparisonStep {
 fn legacy_comparison_observation<'a>(
     steps: &'a [ComparisonStep],
     anchor: &ComparisonStep,
+    previous: &str,
     bounds: &RangeInclusive<i64>,
     next_anchor: Option<u64>,
+    mut retained: i64,
 ) -> Option<&'a ComparisonStep> {
     if !bounds.contains(&anchor.time) {
         return None;
@@ -456,7 +478,7 @@ fn legacy_comparison_observation<'a>(
     }
 
     // The time bounds are extrema, so both can be reached before the last step by index.
-    // Every prefix that reaches both bounds must yield the same winner.
+    // Every prefix that reaches both bounds and includes the retained steps must agree.
     let mut by_time = BTreeSet::new();
     let mut by_priority = BTreeSet::new();
     let mut reached_start = false;
@@ -472,7 +494,8 @@ fn legacy_comparison_observation<'a>(
         }
         reached_start |= step.time == *bounds.start();
         reached_end |= step.time == *bounds.end();
-        if reached_start && reached_end {
+        retained -= i64::from(step.trace == previous);
+        if reached_start && reached_end && retained == 0 {
             let (_, selected) = *by_priority.first()?;
             if winner.replace(selected).is_some_and(|old| old != selected) {
                 return None;
@@ -524,11 +547,17 @@ mod tests {
             step(13, 10, 0, "reply"),
             step(15, 10, 0, "another-reply"),
         ];
-        assert!(legacy_comparison_observation(&steps, &steps[0], &(10..=20), None).is_none());
+        assert!(
+            legacy_comparison_observation(&steps, &steps[0], "old", &(10..=20), None, 0).is_none()
+        );
         let result =
-            legacy_comparison_observation(&steps, &steps[0], &(10..=20), Some(15)).unwrap();
+            legacy_comparison_observation(&steps, &steps[0], "old", &(10..=20), Some(15), 0)
+                .unwrap();
         assert_eq!(result.observation, "reply");
         assert_eq!(result.trace, "trace-13");
-        assert!(legacy_comparison_observation(&steps, &steps[0], &(10..=20), Some(13)).is_none());
+        assert!(
+            legacy_comparison_observation(&steps, &steps[0], "old", &(10..=20), Some(13), 0)
+                .is_none()
+        );
     }
 }

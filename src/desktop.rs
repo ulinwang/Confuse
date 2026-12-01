@@ -12,6 +12,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     env,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -49,6 +53,24 @@ async fn serve(store: Store, home: PathBuf, outbound: mpsc::Sender<Value>) -> Re
     let workspace_task = tokio::spawn(crate::workspace::worker(store.clone()));
     let evaluation_task = tokio::spawn(crate::langfuse::evaluation_rules::worker(store.clone()));
     let export_task = tokio::spawn(crate::langfuse::batch_exports::worker(store.clone()));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let connection_task = {
+        let store = store.clone();
+        let stopping = stopping.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let store = store.clone();
+                let stopping = stopping.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    Collector::new(store).prepare_queued_connections(&stopping)
+                })
+                .await;
+            }
+        })
+    };
     let collector_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -118,6 +140,8 @@ async fn serve(store: Store, home: PathBuf, outbound: mpsc::Sender<Value>) -> Re
     for (_, stream) in streams {
         stream.abort();
     }
+    stopping.store(true, Ordering::Relaxed);
+    connection_task.abort();
     collector_task.abort();
     topic_task.abort();
     workspace_task.abort();
@@ -212,38 +236,23 @@ impl Desktop {
                 if selections.len() > Agent::ALL.len() {
                     bail!("Too many Agents selected");
                 }
-                let project = project.to_owned();
-                tokio::task::spawn_blocking(move || collector.select(&project, &selections))
-                    .await??;
-                if channel == "desktop.complete-onboarding" {
-                    self.store.access(|conn| {
-                        conn.execute(
-                            "INSERT OR REPLACE INTO settings(key,value) VALUES('onboarded',1)",
-                            [],
-                        )?;
-                        Ok(())
-                    })?;
-                }
+                collector.request_connections(
+                    project,
+                    &selections,
+                    channel == "desktop.complete-onboarding",
+                )?;
                 json!(true)
             }
             "agents.scan" => {
                 json!({"installations":self.discovery.scan(),"sources":collector.sources(project)?})
             }
+            "agents.status" => json!(collector.sources(project)?),
             "agents.disable" => {
                 collector.disable(project, serde_json::from_value(payload["agent"].clone())?)?;
                 json!(true)
             }
             "agents.retry" => {
-                let agent: Agent = serde_json::from_value(payload["agent"].clone())?;
-                let selection = collector
-                    .sources(project)?
-                    .into_iter()
-                    .find(|s| s.selection.agent == agent && s.active)
-                    .map(|source| source.selection)
-                    .context("Select a session directory first")?;
-                let project = project.to_owned();
-                tokio::task::spawn_blocking(move || collector.select(&project, &[selection]))
-                    .await??;
+                collector.retry(project, serde_json::from_value(payload["agent"].clone())?)?;
                 json!(true)
             }
             "notifications.list" => json!(self.store.notifications(project)?),

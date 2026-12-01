@@ -183,6 +183,27 @@ mod tests {
 
     #[test]
     fn antigravity_upgrade_recovers_the_original_comparison_across_traces() {
+        check_antigravity_split_comparison(LegacyBackfill::MovedAll);
+    }
+
+    #[test]
+    fn antigravity_upgrade_recovers_comparison_when_a_tool_stays_on_the_old_trace() {
+        check_antigravity_split_comparison(LegacyBackfill::ToolStays);
+    }
+
+    #[test]
+    fn antigravity_upgrade_recovers_comparison_before_moving_the_remaining_tool() {
+        check_antigravity_split_comparison(LegacyBackfill::ToolCanMove);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LegacyBackfill {
+        MovedAll,
+        ToolStays,
+        ToolCanMove,
+    }
+
+    fn check_antigravity_split_comparison(backfill: LegacyBackfill) {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("test.sqlite");
         let profile = root.path().join("profile");
@@ -272,13 +293,14 @@ mod tests {
         assert_ne!(moved_reply.trace_id, previous.id);
         assert_ne!(moved_reply.trace_id, moved_tool.trace_id);
 
-        // An older backfill left this comparison on the empty provisional trace.
+        // The old backfill moved the reply without pinning the experiment's observation.
         store
             .ingest(
                 project,
                 &[Record {
-                    trace: previous,
-                    observation: None,
+                    trace: previous.clone(),
+                    observation: (backfill != LegacyBackfill::MovedAll)
+                        .then(|| observations[0].clone()),
                     root: true,
                 }],
             )
@@ -287,6 +309,22 @@ mod tests {
             .put_resource(project, "experiment-items", stale)
             .unwrap();
         let legacy = rusqlite::Connection::open(&db).unwrap();
+        if backfill != LegacyBackfill::MovedAll {
+            legacy
+                .execute(
+                    "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+                    rusqlite::params![project, moved_tool.trace_id, moved_tool.id],
+                )
+                .unwrap();
+            if backfill == LegacyBackfill::ToolStays {
+                store.delete_trace(project, &moved_tool.trace_id).unwrap();
+            }
+            assert_eq!(
+                comparisons()["data"][0]["experiments"][0]["observationId"],
+                moved_tool.id
+            );
+            fs::write(&transcript, format!("{second_prompt}\n{reply}\n")).unwrap();
+        }
         legacy
             .execute(
                 "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',4)",
@@ -298,6 +336,16 @@ mod tests {
         let result = &repaired["data"][0]["experiments"][0];
         assert_eq!(result["traceId"], moved_reply.trace_id);
         assert_eq!(result["observationId"], original.id);
+        if backfill == LegacyBackfill::ToolStays {
+            assert_eq!(
+                store
+                    .observation(project, &moved_tool.id)
+                    .unwrap()
+                    .unwrap()
+                    .trace_id,
+                previous.id
+            );
+        }
         assert_eq!(result["startTime"], iso(second_time));
         assert_eq!(result["latencyMs"], 32_000.0);
         assert_eq!(
