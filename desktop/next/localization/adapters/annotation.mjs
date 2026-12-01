@@ -46,8 +46,17 @@ function instrumentQueuesTable({ localeHook, replace, replaceAll }) {
   localeHook(file);
   replace(file, "export function AnnotationQueuesTable({ projectId }: { projectId: string }) {",
     `export function AnnotationQueuesTable({ projectId }: { projectId: string }) {\n  const { t, formatDate } = useDesktopLocale("${domain}");`);
-  for (const label of ["Name", "Description", "Completed Items", "Pending Items", "Score Configs", "Created", "Process", "Actions"]) {
-    replace(file, `header: "${label}"`, `header: t("${label}")`);
+  for (const [before, after] of [
+    ['header: "Name"', 'header: t("Name")'],
+    ['header: "Description"', 'header: t("Description")'],
+    ['header: "Completed Items"', 'header: t("Completed Items")'],
+    ['header: "Pending Items"', 'header: t("Pending Items")'],
+    ['header: "Score Configs"', 'header: t("Score Configs")'],
+    ['header: "Created"', 'header: t("Created")'],
+    ['header: "Process"', 'header: t("Process")'],
+    ['header: "Actions"', 'header: t("Actions")'],
+  ]) {
+    replace(file, before, after);
   }
   replaceAll(file, '<span className="text-xs">Process queue</span>',
     '<span className="text-xs">{t("Process queue")}</span>', 2);
@@ -129,14 +138,22 @@ function instrumentQueueItemsTable({ localeHook, replace }) {
   replace(file,
     '              This action cannot be undone and removes the selected annotation\n              queue item(s), but\n              <strong> does not delete associated scores.</strong>',
     '              {rich("This action cannot be undone and removes the selected annotation queue item(s), but {notDeleted}", {\n                notDeleted: <strong>{t("does not delete associated scores.")}</strong>,\n              })}',
-    { allowSourceKeys: ["does not delete associated scores."] });
+    { allowSourceKeys: ["This action cannot be undone and removes the selected annotation queue item(s), but {notDeleted}", "does not delete associated scores."] });
   replace(file, "              Delete {selectedItemIds.length} item(s)\n",
     '              {t({\n                key: "Delete {count} item(s)",\n                one: "Delete {count} item",\n                other: "Delete {count} items",\n              }, { count: selectedItemIds.length })}\n',
     { allowSourceKeys: ["Delete {count} item(s)"] });
   replace(file, 'aria-label="Select all"', 'aria-label={t("Select all")}');
   replace(file, 'aria-label="Select row"', 'aria-label={t("Select row")}');
-  for (const label of ["Id", "Type", "Source", "Source ID", "Status", "Completed At", "Completed by"]) {
-    replace(file, `header: "${label}"`, `header: t("${label}")`);
+  for (const [before, after] of [
+    ['header: "Id"', 'header: t("Id")'],
+    ['header: "Type"', 'header: t("Type")'],
+    ['header: "Source"', 'header: t("Source")'],
+    ['header: "Source ID"', 'header: t("Source ID")'],
+    ['header: "Status"', 'header: t("Status")'],
+    ['header: "Completed At"', 'header: t("Completed At")'],
+    ['header: "Completed by"', 'header: t("Completed by")'],
+  ]) {
+    replace(file, before, after);
   }
   replace(file,
     '        return <span className="capitalize">{objectType.toLowerCase()}</span>;',
@@ -227,7 +244,7 @@ function instrumentSessionViewSettings({ localeHook, replace }) {
     '              {t("Choose a project view for everyone annotating this queue. Private views cannot be used by queues.")}\n',
     { allowSourceKeys: ["Choose a project view for everyone annotating this queue. Private views cannot be used by queues."] });
   replace(file, "                You don&apos;t have permission to choose saved views.\n",
-    "                {t({\n                  key: \"You don't have permission to choose saved views.\",\n                  one: \"You don't have permission to choose saved views.\",\n                  other: \"You don't have permission to choose saved views.\",\n                })}\n",
+    "                {t(\"You don't have permission to choose saved views.\")}\n",
     { allowSourceKeys: ["You don't have permission to choose saved views."] });
   replace(file, "                  Could not load saved views.\n", "                  {t(\"Could not load saved views.\")}\n");
   replace(file, 'text="Retry"', 'text={t("Retry")}');
@@ -285,7 +302,7 @@ function instrumentFormController({ localeHook, replace }) {
     `  const { t } = useDesktopLocale("${domain}");\n  const { projectId, onSuccess, mode, children } = props;`);
   replace(file,
     '    : { reason: `You don\'t have permission to ${mode} annotation queues.` };',
-    '    : {\n        reason:\n          mode === "edit"\n            ? t({\n                key: "You don\'t have permission to edit annotation queues.",\n                one: "You don\'t have permission to edit annotation queues.",\n                other: "You don\'t have permission to edit annotation queues.",\n              })\n            : t({\n                key: "You don\'t have permission to create annotation queues.",\n                one: "You don\'t have permission to create annotation queues.",\n                other: "You don\'t have permission to create annotation queues.",\n              }),\n      };',
+    '    : {\n        reason:\n          mode === "edit"\n            ? t("You don\'t have permission to edit annotation queues.")\n            : t("You don\'t have permission to create annotation queues."),\n      };',
     { allowSourceKeys: ["You don't have permission to edit annotation queues.", "You don't have permission to create annotation queues."] });
   replace(file, "  const [createdQueueId, setCreatedQueueId] = useState<string>();",
     `  const { t } = useDesktopLocale("${domain}");\n  const [createdQueueId, setCreatedQueueId] = useState<string>();`);
@@ -305,7 +322,7 @@ function instrumentSubmenu({ localeHook, replace }) {
     `  const { t } = useDesktopLocale("${domain}");\n  const { projectId, objectId, objectType, analyticsData } = props;`);
   replace(file, 'title="Remove from annotation queue"', 'title={t("Remove from annotation queue")}');
   replace(file, '            `Are you sure you want to remove this item from the queue "${queueName}"?`',
-    '            t({\n              key: "Are you sure you want to remove this item from the queue \\"{name}\\"?",\n              one: "Are you sure you want to remove this item from the queue \\"{name}\\"?",\n              other: "Are you sure you want to remove this item from the queue \\"{name}\\"?",\n            }, { name: queueName })',
+    '            t("Are you sure you want to remove this item from the queue \\"{name}\\"?", { name: queueName })',
     { allowSourceKeys: ['Are you sure you want to remove this item from the queue "{name}"?'] });
   replace(file, 'confirmLabel="Remove"', 'confirmLabel={t("Remove")}');
   replace(file, "  const capture = usePostHogClientCapture();\n  const session = useSession();",
@@ -314,7 +331,7 @@ function instrumentSubmenu({ localeHook, replace }) {
   replace(file, 'search: { placeholder: "Search annotation queues…" }',
     'search: { placeholder: t("Search annotation queues…") }');
   replace(file, '                ? "You don\'t have permission to add items to annotation queues."\n                : "Annotation queues are loading.",',
-    '                ? t({\n                  key: "You don\'t have permission to add items to annotation queues.",\n                  one: "You don\'t have permission to add items to annotation queues.",\n                  other: "You don\'t have permission to add items to annotation queues.",\n                })\n                : t("Annotation queues are loading."),');
+    '                ? t("You don\'t have permission to add items to annotation queues.")\n                : t("Annotation queues are loading."),');
   replace(file, 'title: "No queues defined"', 'title: t("No queues defined")');
   replace(file, 'reason: "No annotation queues are defined."', 'reason: t("No annotation queues are defined.")');
   replace(file, 'title: "Create new queue"', 'title: t("Create new queue")');
@@ -360,7 +377,7 @@ function instrumentProcessingPage({ localeHook, replace, replaceAll }) {
   replace(file,
     '            Item has been <strong>deleted from annotation queue</strong>.\n            Previously added scores and underlying reference trace are\n            unaffected by this action.\n',
     '            {rich("Item has been {deleted}. Previously added scores and underlying reference trace are unaffected by this action.", {\n              deleted: <strong>{t("deleted from annotation queue")}</strong>,\n            })}\n',
-    { allowSourceKeys: ["deleted from annotation queue"] });
+    { allowSourceKeys: ["Item has been {deleted}. Previously added scores and underlying reference trace are unaffected by this action.", "deleted from annotation queue"] });
   replace(file, "            Try again\n", "            {t(\"Try again\")}\n");
   replace(file, "          <p>{error.message}</p>",
     '          <p>\n            {error.code === "score-save"\n              ? t("Could not complete this item. {detail} Try again.", { detail: error.detail ?? "" })\n              : error.code === "refresh"\n                ? t("Item completed, but the queue could not refresh. Try again to continue.")\n                : error.code === "complete"\n                  ? t("Could not complete this item. Try again.")\n                  : t("Could not open the queue item. Try again.")}\n          </p>',
@@ -399,7 +416,8 @@ function instrumentProcessingPage({ localeHook, replace, replaceAll }) {
     'label={t("Commit a number / leave a text field")}');
   replace(file,
     '              Bare{" "}\n              <span className="hidden md:inline-flex">\n                <KeyboardShortcut size="sm" keys={["Enter"]} />\n              </span>{" "}\n              inside a text field (e.g. Feedback) inserts a new line — use{" "}\n              <span className="hidden md:inline-flex">\n                <KeyboardShortcut size="sm" keys={["Mod", "Enter"]} />\n              </span>{" "}\n              to complete.\n',
-    '              {rich("Bare {enter} inside a text field (e.g. Feedback) inserts a new line — use {complete} to complete.", {\n                enter: (\n                  <span className="hidden md:inline-flex">\n                    <KeyboardShortcut size="sm" keys={["Enter"]} />\n                  </span>\n                ),\n                complete: (\n                  <span className="hidden md:inline-flex">\n                    <KeyboardShortcut size="sm" keys={["Mod", "Enter"]} />\n                  </span>\n                ),\n              })}\n');
+    '              {rich("Bare {enter} inside a text field (e.g. Feedback) inserts a new line — use {complete} to complete.", {\n                enter: (\n                  <span className="hidden md:inline-flex">\n                    <KeyboardShortcut size="sm" keys={["Enter"]} />\n                  </span>\n                ),\n                complete: (\n                  <span className="hidden md:inline-flex">\n                    <KeyboardShortcut size="sm" keys={["Mod", "Enter"]} />\n                  </span>\n                ),\n              })}\n',
+    { allowSourceKeys: ["Bare {enter} inside a text field (e.g. Feedback) inserts a new line — use {complete} to complete."] });
 }
 
 function instrumentObjectNotFound({ localeHook, replace }) {
@@ -407,8 +425,8 @@ function instrumentObjectNotFound({ localeHook, replace }) {
   localeHook(file);
   replace(file,
     'export const ObjectNotFoundCard = ({\n  type,\n}: {\n  type: "TRACE" | "OBSERVATION" | "SESSION";\n}) => (\n  <Card className="flex h-full w-full items-center justify-center border-none p-6">\n    <div className="text-center">\n      <SearchXIcon size="xl" color="muted" __rawClassName="mx-auto mb-2" />\n      <p className="text-muted-foreground text-sm capitalize">\n        {type.toLowerCase()} not found. Likely deleted.\n      </p>\n    </div>\n  </Card>\n);',
-    `export const ObjectNotFoundCard = ({\n  type,\n}: {\n  type: "TRACE" | "OBSERVATION" | "SESSION";\n}) => {\n  const { t, enumLabel } = useDesktopLocale("${domain}");\n  return (\n    <Card className="flex h-full w-full items-center justify-center border-none p-6">\n      <div className="text-center">\n        <SearchXIcon size="xl" color="muted" __rawClassName="mx-auto mb-2" />\n        <p className="text-muted-foreground text-sm capitalize">\n          {t("{type} not found. Likely deleted.", {\n            type: enumLabel(type, {\n              TRACE: "trace",\n              OBSERVATION: "observation",\n              SESSION: "session",\n            }),\n          })}\n        </p>\n      </div>\n    </Card>\n  );\n};`,
-    { allowSourceKeys: ["{type} not found. Likely deleted."] });
+    `export const ObjectNotFoundCard = ({\n  type,\n}: {\n  type: "TRACE" | "OBSERVATION" | "SESSION";\n}) => {\n  const { t, enumLabel } = useDesktopLocale("annotation");\n  return (\n    <Card className="flex h-full w-full items-center justify-center border-none p-6">\n      <div className="text-center">\n        <SearchXIcon size="xl" color="muted" __rawClassName="mx-auto mb-2" />\n        <p className="text-muted-foreground text-sm capitalize">\n          {t("{type} not found. Likely deleted.", {\n            type: enumLabel(type, {\n              TRACE: "trace",\n              OBSERVATION: "observation",\n              SESSION: "session",\n            }),\n          })}\n        </p>\n      </div>\n    </Card>\n  );\n};`,
+    { allowSourceKeys: ["{type} not found. Likely deleted.", "trace", "observation", "session"] });
 }
 
 function instrumentTraceProcessor({ localeHook, replace }) {
@@ -452,7 +470,8 @@ function instrumentOutputCorrections({ localeHook, replace }) {
     "                {t(\"Failed to load output corrections.\")}\n");
   replace(file,
     '                  No outputs available to correct here.{" "}\n                  <a\n                    className="underline"\n                    href={`/project/${projectId}/traces/${trace.id}`}\n                    target="_blank"\n                    rel="noopener noreferrer"\n                  >\n                    Open trace\n                  </a>{" "}\n                  to inspect its output and correction options.\n',
-    '                  {rich("No outputs available to correct here. {link} to inspect its output and correction options.", {\n                    link: (\n                      <a\n                        className="underline"\n                        href={`/project/${projectId}/traces/${trace.id}`}\n                        target="_blank"\n                        rel="noopener noreferrer"\n                      >\n                        {t("Open trace")}\n                      </a>\n                    ),\n                  })}\n');
+    '                  {rich("No outputs available to correct here. {link} to inspect its output and correction options.", {\n                    link: (\n                      <a\n                        className="underline"\n                        href={`/project/${projectId}/traces/${trace.id}`}\n                        target="_blank"\n                        rel="noopener noreferrer"\n                      >\n                        {t("Open trace")}\n                      </a>\n                    ),\n                  })}\n',
+    { allowSourceKeys: ["No outputs available to correct here. {link} to inspect its output and correction options."] });
   replace(file, 'aria-label={`Output correction for ${observation.name ?? observation.id}`}',
     'aria-label={t("Output correction for {name}", { name: observation.name ?? observation.id })}',
     { allowSourceKeys: ["Output correction for {name}"] });
@@ -466,7 +485,8 @@ function instrumentOutputCorrections({ localeHook, replace }) {
     { allowSourceKeys: ["Original output preview only. Open the observation for its full output; the correction editor starts empty rather than copying a truncated output."] });
   replace(file,
     '                  Showing the first 50 observations.{" "}\n                  <a\n                    className="underline"\n                    href={`/project/${projectId}/traces/${trace.id}`}\n                    target="_blank"\n                    rel="noopener noreferrer"\n                  >\n                    Open trace\n                  </a>{" "}\n                  for the remaining observations.\n',
-    '                  {rich("Showing the first 50 observations. {link} for the remaining observations.", {\n                    link: (\n                      <a\n                        className="underline"\n                        href={`/project/${projectId}/traces/${trace.id}`}\n                        target="_blank"\n                        rel="noopener noreferrer"\n                      >\n                        {t("Open trace")}\n                      </a>\n                    ),\n                  })}\n');
+    '                  {rich("Showing the first 50 observations. {link} for the remaining observations.", {\n                    link: (\n                      <a\n                        className="underline"\n                        href={`/project/${projectId}/traces/${trace.id}`}\n                        target="_blank"\n                        rel="noopener noreferrer"\n                      >\n                        {t("Open trace")}\n                      </a>\n                    ),\n                  })}\n',
+    { allowSourceKeys: ["Showing the first 50 observations. {link} for the remaining observations."] });
 }
 
 function instrumentDrawer({ localeHook, replace }) {
