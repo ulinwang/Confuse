@@ -21,6 +21,8 @@ pub(super) struct Wire {
     loop_turns: BTreeMap<String, String>,
     #[serde(default)]
     tool_calls: BTreeMap<String, WireCall>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    late_tool_results: BTreeMap<String, String>,
     #[serde(default)]
     prompt: Option<String>,
     step: Option<Step>,
@@ -65,6 +67,7 @@ impl Session {
             "agent.turn.started" => {
                 let turn = string(line, "turnId");
                 let wire = &mut self.kimi_wire;
+                wire.retain_late_results(turn.as_deref());
                 wire.turn.clone_from(&turn);
                 if let Some(turn) = &turn {
                     wire.loop_turns.insert(turn.clone(), turn.clone());
@@ -80,6 +83,7 @@ impl Session {
                     .or_else(|| self.kimi_wire.turn.clone())
                     .unwrap_or_else(|| format!("prompt:{prompt}"));
                 let prompt = format!("prompt:{prompt}");
+                self.kimi_wire.retain_late_results(Some(&turn));
                 self.kimi_wire.loop_turns.insert(turn.clone(), turn.clone());
                 self.kimi_wire.turn = Some(turn.clone());
                 self.kimi_wire.last_turn = Some(turn.clone());
@@ -225,23 +229,36 @@ impl Session {
                     ..Default::default()
                 })
             }
-            "tool.result" if emit => {
+            "tool.result" => {
                 let id = string(event, "toolCallId")?;
                 let parent_uuid = string(event, "parentUuid");
-                let turn = self.kimi_result_turn(
+                let (turn, identified) = self.kimi_result_turn(
                     &id,
                     parent_uuid.as_deref(),
                     string(event, "turnId"),
                     index,
                 );
-                Some(tool_result(
-                    &id,
-                    turn,
-                    parent_uuid,
-                    event["result"]["output"].clone(),
-                    event["result"]["isError"] == true,
-                    KimiToolKind::Result,
-                ))
+                if identified
+                    && let Some(current) = self
+                        .kimi_wire
+                        .latest_turn()
+                        .filter(|current| *current != turn)
+                        .map(str::to_owned)
+                {
+                    // A bare message with this call ID can mirror the late
+                    // result or belong to a different invocation in this turn.
+                    self.kimi_wire.late_tool_results.insert(id.clone(), current);
+                }
+                emit.then(|| {
+                    tool_result(
+                        &id,
+                        turn,
+                        parent_uuid,
+                        event["result"]["output"].clone(),
+                        event["result"]["isError"] == true,
+                        KimiToolKind::Result,
+                    )
+                })
             }
             _ => None,
         }
@@ -315,7 +332,11 @@ impl Session {
                 let raw_turn = string(meta, "turnId")
                     .or_else(|| string(envelope, "turnId"))
                     .or_else(|| string(message, "turnId"));
-                let turn = self.kimi_result_turn(&id, parent_uuid.as_deref(), raw_turn, index);
+                let (turn, identified) =
+                    self.kimi_result_turn(&id, parent_uuid.as_deref(), raw_turn, index);
+                if !identified && self.kimi_wire.late_tool_results.get(&id) == Some(&turn) {
+                    return None;
+                }
                 Some(tool_result(
                     &id,
                     turn,
@@ -346,12 +367,17 @@ impl Session {
         parent_uuid: Option<&str>,
         raw_turn: Option<String>,
         index: u64,
-    ) -> String {
-        parent_uuid
-            .and_then(|uuid| self.kimi_wire.tool_calls.get(uuid))
+    ) -> (String, bool) {
+        let wire = &self.kimi_wire;
+        let identified = parent_uuid
+            .and_then(|uuid| wire.tool_calls.get(uuid))
             .filter(|call| call.id == id)
-            .map(|call| call.turn.clone())
-            .unwrap_or_else(|| self.kimi_tool_turn(raw_turn, index))
+            .map(|call| &call.turn)
+            .or_else(|| raw_turn.as_ref().and_then(|turn| wire.loop_turns.get(turn)));
+        match identified {
+            Some(turn) => (turn.clone(), true),
+            None => (self.kimi_tool_turn(raw_turn, index), false),
+        }
     }
 }
 
@@ -377,6 +403,11 @@ fn tool_result(
 }
 
 impl Wire {
+    fn retain_late_results(&mut self, turn: Option<&str>) {
+        self.late_tool_results
+            .retain(|_, receiver| Some(receiver.as_str()) == turn);
+    }
+
     pub(super) fn latest_turn(&self) -> Option<&str> {
         self.turn.as_deref().or(self.last_turn.as_deref())
     }

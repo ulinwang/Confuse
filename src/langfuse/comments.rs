@@ -2,7 +2,10 @@ use super::fail;
 use crate::{desktop::required, model::TraceFilter, store::Store};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {
     let rows = store.resources(project, "comments")?;
@@ -24,12 +27,14 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
         }
         "comments.delete" => {
             let id = required(input, "commentId")?;
+            let kind = required(input, "objectType")?;
+            let target = lookup_object_id(store, project, kind, required(input, "objectId")?)?;
             let comment = rows
                 .iter()
                 .find(|comment| {
                     comment["id"] == id
-                        && comment["objectId"] == input["objectId"]
-                        && comment["objectType"] == input["objectType"]
+                        && comment["objectId"] == target.as_ref()
+                        && comment["objectType"] == kind
                 })
                 .ok_or_else(|| fail("NOT_FOUND", "Comment not found"))?;
             if !comment["authorUserId"].is_null() && comment["authorUserId"] != "confuse-local" {
@@ -43,10 +48,14 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
         | "comments.getCountByObjectType" => {
             let kind = required(input, "objectType")?;
             let id = input["objectId"].as_str();
+            let target = id
+                .map(|id| lookup_object_id(store, project, kind, id))
+                .transpose()?;
             let found: Vec<_> = rows
                 .into_iter()
                 .filter(|comment| {
-                    comment["objectType"] == kind && id.is_none_or(|id| comment["objectId"] == id)
+                    comment["objectType"] == kind
+                        && target.as_deref().is_none_or(|id| comment["objectId"] == id)
                 })
                 .collect();
             if name == "comments.getByObjectId" {
@@ -114,6 +123,22 @@ pub(super) fn counts(rows: &[Value]) -> Value {
         }
     }
     json!(counts.into_iter().collect::<Vec<_>>())
+}
+
+pub(super) fn lookup_object_id<'a>(
+    store: &Store,
+    project: &str,
+    kind: &str,
+    id: &'a str,
+) -> Result<Cow<'a, str>> {
+    if kind == "OBSERVATION"
+        && let Some(target) = resolve_object_id(store, project, kind, id)?
+    {
+        return Ok(Cow::Owned(target));
+    }
+    // An old ID can still identify stored comments even when its observation
+    // was removed or the alias has more than one possible target.
+    Ok(Cow::Borrowed(id))
 }
 
 pub(super) fn resolve_object_id(

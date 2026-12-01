@@ -13,6 +13,18 @@ fn is_kimi_wire(line: &Value) -> bool {
     line["type"].as_str().is_some_and(|kind| kind.contains('.'))
 }
 
+fn kimi_legacy_message(line: &Value) -> Option<(&str, &Value)> {
+    let wire = line
+        .get("message")
+        .filter(|message| message.get("type").is_some())
+        .unwrap_or(line);
+    Some((wire["type"].as_str()?, wire.get("payload").unwrap_or(wire)))
+}
+
+fn kimi_legacy_call_id(payload: &Value) -> Option<String> {
+    string(payload, "tool_call_id").or_else(|| string(payload, "id"))
+}
+
 fn event_time(line: &Value, received: i64) -> i64 {
     line.get("timestamp")
         .or_else(|| line.get("time"))
@@ -122,14 +134,73 @@ impl Session {
 
     pub(super) fn learn_baseline(&mut self, agent: Agent, line: &Value, index: u64, cutoff: i64) {
         self.learn_header(line);
-        if agent == Agent::KimiCode && is_kimi_wire(line) {
+        if agent != Agent::KimiCode {
+            return;
+        }
+        if is_kimi_wire(line) {
             self.kimi_wire(
                 line,
                 index,
                 event_time(line, cutoff),
                 kimi::Capture::Baseline,
             );
+        } else if let Some((kind, payload)) = kimi_legacy_message(line) {
+            match kind {
+                "TurnBegin" | "turn_begin" | "user" => {
+                    self.turn = string(payload, "id").unwrap_or_else(|| index.to_string());
+                    self.kimi_step = 0;
+                    self.kimi_output.clear();
+                    self.kimi_usage = Value::Null;
+                }
+                "ToolCall" if !self.turn.is_empty() => {
+                    if let Some(id) = kimi_legacy_call_id(payload) {
+                        self.entry_turns
+                            .insert(format!("ToolCall:{id}"), self.turn.clone());
+                    }
+                }
+                _ => {}
+            }
         }
+    }
+
+    pub(super) fn restore_kimi_legacy_call_turn(
+        &mut self,
+        store: &Store,
+        project: &str,
+        line: &Value,
+        fallback_id: &str,
+    ) -> anyhow::Result<()> {
+        if is_kimi_wire(line) {
+            return Ok(());
+        }
+        let Some(("ToolResult", payload)) = kimi_legacy_message(line) else {
+            return Ok(());
+        };
+        let Some(id) = kimi_legacy_call_id(payload) else {
+            return Ok(());
+        };
+        let parent = format!("ToolCall:{id}");
+        if self.entry_turns.contains_key(&parent) {
+            return Ok(());
+        }
+        // Some saved cursors contain the turn prompts but lack legacy call
+        // entries. Use a stored call within those same known turns as proof.
+        let session = string(line, "sessionId");
+        let scope = session
+            .as_deref()
+            .or_else(|| (!self.id.is_empty()).then_some(self.id.as_str()))
+            .unwrap_or(fallback_id);
+        if let Some(turn) = super::kimi::stored_legacy_call_turn(
+            store,
+            project,
+            scope,
+            &parent,
+            &self.turn,
+            self.inputs.keys(),
+        )? {
+            self.entry_turns.insert(parent, turn);
+        }
+        Ok(())
     }
 
     pub(super) fn has_records(&self) -> bool {
@@ -172,10 +243,11 @@ impl Session {
             "usage" => "GENERATION",
             _ => return None,
         };
+        let uses_entry_turns = !kimi_wire || event.kimi_tool.is_none();
         let turn = event
             .turn
             .or_else(|| {
-                if event.role == "user" || event.kimi_tool.is_some() {
+                if event.role == "user" || !uses_entry_turns {
                     None
                 } else {
                     event
@@ -192,21 +264,23 @@ impl Session {
                     self.turn.clone()
                 }
             });
-        let late_result = if kimi_wire
-            && matches!(
-                event.kimi_tool,
-                Some(KimiToolKind::Result | KimiToolKind::Mirror)
-            ) {
-            self.kimi_wire
-                .latest_turn()
-                .is_some_and(|current| current != turn)
+        let late_result = if matches!(
+            event.kimi_tool,
+            Some(KimiToolKind::Result | KimiToolKind::Mirror)
+        ) {
+            let current = if kimi_wire {
+                self.kimi_wire.latest_turn()
+            } else {
+                Some(self.turn.as_str())
+            };
+            current.is_some_and(|current| current != turn)
         } else {
             agent == Agent::Codex && event.metadata["toolResult"] == true
         };
         if !late_result || self.turn.is_empty() {
             self.turn = turn.clone();
         }
-        if event.role != "turn_end" && event.kimi_tool.is_none() {
+        if event.role != "turn_end" && uses_entry_turns {
             self.entry_turns.insert(id.clone(), turn.clone());
         }
         if event.role == "user" {
@@ -509,12 +583,7 @@ impl Session {
     }
 
     fn kimi_legacy(&mut self, line: &Value) -> Option<Event> {
-        let wire = line
-            .get("message")
-            .filter(|v| v.get("type").is_some())
-            .unwrap_or(line);
-        let payload = wire.get("payload").unwrap_or(wire);
-        let kind = wire["type"].as_str()?;
+        let (kind, payload) = kimi_legacy_message(line)?;
         match kind {
             "TurnBegin" | "turn_begin" | "user" => {
                 self.kimi_step = 0;
@@ -566,7 +635,7 @@ impl Session {
             }
             "StepEnd" | "TurnEnd" => self.kimi_generation(),
             "ToolCall" | "ToolResult" => {
-                let id = string(payload, "tool_call_id").or_else(|| string(payload, "id"));
+                let id = kimi_legacy_call_id(payload);
                 Some(Event {
                     role: "tool",
                     kimi_tool: Some(if kind == "ToolResult" {

@@ -18,6 +18,37 @@ pub(super) fn tool_id(trace: &str, legacy_id: &str) -> String {
     stable_id(&["kimi-code", "tool-observation", trace, legacy_id], 16)
 }
 
+pub(super) fn stored_legacy_call_turn<'a>(
+    store: &Store,
+    project: &str,
+    scope: &str,
+    parent: &str,
+    current: &str,
+    turns: impl Iterator<Item = &'a String>,
+) -> Result<Option<String>> {
+    let legacy_id = stable_id(&["kimi-code", scope, parent], 8);
+    store.access(|conn| {
+        let mut call = conn.prepare_cached(
+            "SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id=?3 AND kind='TOOL'",
+        )?;
+        let mut exists = |turn: &str| {
+            let trace = stable_id(&["kimi-code", scope, turn], 16);
+            let id = tool_id(&trace, &legacy_id);
+            call.exists(params![project, trace, id])
+        };
+        if !current.is_empty() && exists(current)? {
+            return Ok(Some(current.to_owned()));
+        }
+        let mut match_turn = None;
+        for turn in turns.filter(|turn| turn.as_str() != current) {
+            if exists(turn)? && match_turn.replace(turn.clone()).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(match_turn)
+    })
+}
+
 pub(crate) fn migrate_tool_ids(store: &Store) -> Result<()> {
     store.transaction(|tx| {
         if tx.execute(

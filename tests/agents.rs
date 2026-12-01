@@ -825,6 +825,32 @@ async fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
             .unwrap();
         store.put_score(DEFAULT_PROJECT, score).unwrap();
     }
+    let queue_trace = stable_id(&["kimi-code", scope, "queue-only"], 16);
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[Record {
+                trace: Trace {
+                    id: queue_trace.clone(),
+                    ..trace
+                },
+                observation: Some(Observation {
+                    trace_id: queue_trace.clone(),
+                    ..live[0].clone()
+                }),
+                root: false,
+            }],
+        )
+        .unwrap();
+    store
+        .put_resource(
+            DEFAULT_PROJECT,
+            "annotation-items",
+            json!({
+                "objectType":"TRACE","objectId":queue_trace,"queueId":"fixture","status":"PENDING",
+            }),
+        )
+        .unwrap();
     let dataset_item = seed_dataset_source(&store, &mirror_trace, &mirror_id);
     let comment = store
         .put_resource(
@@ -871,9 +897,9 @@ async fn kimi_enabling_history_keeps_one_copy_of_a_live_generation() {
         assert_eq!(usage_total(&rows[0].usage), Some(9));
         assert_eq!(
             store.sessions(DEFAULT_PROJECT, 10, 0).unwrap().0[0]["traceCount"],
-            3
+            4
         );
-        for trace in [&internal_trace, &mirror_trace] {
+        for trace in [&internal_trace, &mirror_trace, &queue_trace] {
             assert!(store.trace(DEFAULT_PROJECT, trace).unwrap().is_some());
         }
         for id in ["internal", "message:reply"] {
@@ -1319,6 +1345,193 @@ fn kimi_live_results_use_the_current_turn_or_a_verified_call_uuid() {
             .iter()
             .any(|call| replayed.parent_id.as_ref() == Some(&call.id))
     );
+}
+
+#[test]
+fn kimi_legacy_tool_results_follow_the_call_after_restart() {
+    for missing_parent_entry in [false, true] {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("confuse.sqlite");
+        let root = temp.path().join("kimi");
+        let wire = root.join("sessions/wm_fixture/session_fixture/agents/main/wire.jsonl");
+        let wrapped = |kind: &str, payload: Value| json!({"sessionId":"wrapped","timestamp":TIME,"message":{"type":kind,"payload":payload}});
+        lines(
+            &wire,
+            &[
+                wrapped(
+                    "TurnBegin",
+                    json!({"id":"first","user_input":"first prompt"}),
+                ),
+                wrapped("ToolCall", json!({"tool_call_id":"legacy","name":"lookup"})),
+                wrapped(
+                    "TurnBegin",
+                    json!({"id":"second","user_input":"second prompt"}),
+                ),
+            ],
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let collector = Collector::new(store);
+            collector
+                .select(
+                    DEFAULT_PROJECT,
+                    &[Selection {
+                        agent: Agent::KimiCode,
+                        root,
+                        history: true,
+                    }],
+                )
+                .unwrap();
+            collector.update(DEFAULT_PROJECT).unwrap();
+        }
+        if missing_parent_entry {
+            Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE agent_cursors SET data=json_remove(data,?1)",
+                    [r#"$.session.entry_turns."ToolCall:legacy""#],
+                )
+                .unwrap();
+        }
+        lines(
+            &wire,
+            &[
+                wrapped(
+                    "ToolResult",
+                    json!({"tool_call_id":"legacy","result":"late first result"}),
+                ),
+                wrapped("TextPart", json!({"text":"second answer"})),
+            ],
+        );
+        let store = Store::open(&db).unwrap();
+        Collector::new(store.clone())
+            .update(DEFAULT_PROJECT)
+            .unwrap();
+        let first = stable_id(&["kimi-code", "wrapped", "first"], 16);
+        let second = stable_id(&["kimi-code", "wrapped", "second"], 16);
+        let (tools, count) = store
+            .observations(DEFAULT_PROJECT, Some(&first), Some("TOOL"), 10, 0)
+            .unwrap();
+        assert_eq!(count, 2);
+        let call = tools.iter().find(|item| item.name == "lookup").unwrap();
+        let result = tools
+            .iter()
+            .find(|item| item.output == "late first result")
+            .unwrap();
+        assert_eq!(result.parent_id.as_ref(), Some(&call.id));
+        let (rows, count) = store
+            .observations(DEFAULT_PROJECT, Some(&second), None, 10, 0)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(
+            rows.iter()
+                .any(|row| row.output == "second answer" && row.input == "second prompt")
+        );
+        assert!(rows.iter().all(|row| row.kind != "TOOL"));
+    }
+}
+
+#[test]
+fn kimi_late_native_results_do_not_gain_mirrors_in_the_current_turn() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("confuse.sqlite");
+    let root = temp.path().join("kimi");
+    let scope = "sessions/wm_fixture/session_fixture/agents/main/wire";
+    let wire = root.join(format!("{scope}.jsonl"));
+    let instruction =
+        |turn| json!({"type":"turn.prompt","time":TIME,"turnId":turn,"promptId":turn,"input":turn});
+    let tool_call = |turn, uuid| {
+        json!({"type":"context.append_loop_event","time":TIME,"event":{
+        "type":"tool.call","turnId":turn,"uuid":uuid,"toolCallId":"shared","name":"lookup"}})
+    };
+    let mirror = |content, meta: Value| {
+        json!({"type":"agent.message.appended","time":TIME,
+        "message":{"message":{"role":"tool","toolCallId":"shared","content":content},"meta":meta}})
+    };
+    let selection = |history| Selection {
+        agent: Agent::KimiCode,
+        root: root.clone(),
+        history,
+    };
+    let trace = |turn| stable_id(&["kimi-code", scope, turn], 16);
+    lines(
+        &wire,
+        &[json!({"type":"metadata","protocol_version":"1.5"})],
+    );
+    {
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store);
+        collector
+            .select(DEFAULT_PROJECT, &[selection(false)])
+            .unwrap();
+        collector.update(DEFAULT_PROJECT).unwrap();
+        lines(
+            &wire,
+            &[
+                instruction("first"),
+                tool_call("loop-first", "call-first"),
+                instruction("second"),
+                tool_call("loop-second", "call-second"),
+                json!({"type":"context.append_loop_event","time":TIME,"event":{
+                    "type":"tool.result","parentUuid":"call-first","toolCallId":"shared","result":{"output":"original result"},
+                }}),
+            ],
+        );
+        collector.update(DEFAULT_PROJECT).unwrap();
+    }
+    lines(
+        &wire,
+        &[
+            mirror("agent mirror of original result", Value::Null),
+            json!({"type":"context.append_message","time":TIME,
+               "message":{"role":"tool","toolCallId":"shared","content":"context mirror of original result"}}),
+        ],
+    );
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    let replay = store.create_project("Full history").unwrap().id;
+    collector.select(&replay, &[selection(true)]).unwrap();
+    for project in [DEFAULT_PROJECT, replay.as_str()] {
+        collector.update(project).unwrap();
+        let (_, count) = store
+            .observations(project, None, Some("TOOL"), 10, 0)
+            .unwrap();
+        assert_eq!(count, 3);
+        let (first, _) = store
+            .observations(project, Some(&trace("first")), Some("TOOL"), 10, 0)
+            .unwrap();
+        let result = first
+            .iter()
+            .find(|row| row.output == "original result")
+            .unwrap();
+        let call = first.iter().find(|row| row.name == "lookup").unwrap();
+        assert_eq!(result.parent_id.as_ref(), Some(&call.id));
+        let (second, _) = store
+            .observations(project, Some(&trace("second")), Some("TOOL"), 10, 0)
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].output.is_null());
+    }
+    lines(
+        &wire,
+        &[mirror(
+            "verified second result",
+            json!({"turnId":"loop-second"}),
+        )],
+    );
+    for project in [DEFAULT_PROJECT, replay.as_str()] {
+        collector.update(project).unwrap();
+        let (second, _) = store
+            .observations(project, Some(&trace("second")), Some("TOOL"), 10, 0)
+            .unwrap();
+        assert_eq!(second.len(), 2);
+        let result = second
+            .iter()
+            .find(|row| row.output == "verified second result")
+            .unwrap();
+        let call = second.iter().find(|row| row.name == "lookup").unwrap();
+        assert_eq!(result.parent_id.as_ref(), Some(&call.id));
+    }
 }
 
 #[test]
@@ -2048,14 +2261,18 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
 
 #[tokio::test]
 async fn codex_upgrade_prunes_only_unreferenced_empty_turns() {
-    for (version, commented, owner, observation_link) in [
-        (0, false, None, None),
-        (3, false, None, None),
-        (0, true, None, None),
-        (3, true, None, None),
-        (3, false, Some("empty"), None),
-        (3, false, None, Some("")),
-        (0, false, Some("empty"), Some("result")),
+    for (version, reference, owner, observation_link) in [
+        (0, None, None, None),
+        (3, None, None, None),
+        (0, Some("comment"), None, None),
+        (3, Some("comment"), None, None),
+        (0, Some("queue"), None, None),
+        (3, Some("legacy queue"), None, None),
+        (0, Some("current dataset source"), None, None),
+        (3, Some("historical dataset source"), None, None),
+        (3, None, Some("empty"), None),
+        (3, None, None, Some("")),
+        (0, None, Some("empty"), Some("result")),
     ] {
         let temp = tempdir().unwrap();
         let db = temp.path().join("confuse.sqlite");
@@ -2137,10 +2354,47 @@ async fn codex_upgrade_prunes_only_unreferenced_empty_turns() {
         {
             let store = Store::open(&db).unwrap();
             store.ingest(DEFAULT_PROJECT, &records).unwrap();
-            if commented {
-                store.put_resource(DEFAULT_PROJECT, "comments", json!({
-                    "objectType":"TRACE","objectId":empty.id,"content":"Keep the review discussion",
-                })).unwrap();
+            match reference {
+                Some("comment") => {
+                    store.put_resource(DEFAULT_PROJECT, "comments", json!({
+                        "objectType":"TRACE","objectId":empty.id,"content":"Keep the review discussion",
+                    })).unwrap();
+                }
+                Some("queue" | "legacy queue") => {
+                    let item = if reference == Some("queue") {
+                        json!({"objectType":"TRACE","objectId":empty.id,"queueId":"review"})
+                    } else {
+                        json!({"traceId":empty.id,"queueId":"review"})
+                    };
+                    store
+                        .put_resource(DEFAULT_PROJECT, "annotation-items", item)
+                        .unwrap();
+                }
+                Some("current dataset source" | "historical dataset source") => {
+                    let item = seed_dataset_source(&store, &empty.id, "another-observation");
+                    let conn = Connection::open(&db).unwrap();
+                    let item_id = item["id"].as_str().unwrap();
+                    if reference == Some("current dataset source") {
+                        conn.execute(
+                            "UPDATE dataset_item_history SET data=json_set(data,'$.sourceTraceId',?2)
+                             WHERE project='local' AND item=?1",
+                            (item_id, &first.id),
+                        ).unwrap();
+                    } else {
+                        conn.execute(
+                            "UPDATE dataset_item_history SET version_ms=version_ms-1
+                             WHERE project='local' AND item=?1",
+                            [item_id],
+                        )
+                        .unwrap();
+                        let mut updated = item.clone();
+                        updated["sourceTraceId"] = json!(first.id);
+                        store
+                            .put_resource(DEFAULT_PROJECT, "dataset-items", updated)
+                            .unwrap();
+                    }
+                }
+                _ => {}
             }
             store.put_score(DEFAULT_PROJECT, json!({
                 "id":"result-score","name":"test","value":1,"traceId":result_trace.id,"observationId":"result",
@@ -2169,7 +2423,7 @@ async fn codex_upgrade_prunes_only_unreferenced_empty_turns() {
         )
         .unwrap();
         drop(conn);
-        let keep = commented || has_media;
+        let keep = reference.is_some() || has_media;
         for _ in 0..2 {
             let store = Store::open(&db).unwrap();
             let (sessions, _) = store.sessions(DEFAULT_PROJECT, 10, 0).unwrap();
@@ -2180,7 +2434,7 @@ async fn codex_upgrade_prunes_only_unreferenced_empty_turns() {
             assert_eq!(
                 session["traceCount"],
                 if keep { 2 } else { 1 },
-                "previous migration {version}, owner {owner:?}, link {observation_link:?}"
+                "previous migration {version}, reference {reference:?}, owner {owner:?}, link {observation_link:?}"
             );
             assert_eq!(
                 store.trace(DEFAULT_PROJECT, &empty.id).unwrap().is_some(),

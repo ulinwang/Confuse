@@ -517,6 +517,15 @@ impl Store {
              AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='comments'
                              AND json_extract(data,'$.objectType')='TRACE'
                              AND json_extract(data,'$.objectId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='annotation-items'
+                             AND ((json_extract(data,'$.objectType')='TRACE'
+                                   AND json_extract(data,'$.objectId')=?2)
+                                  OR (json_extract(data,'$.objectId') IS NULL
+                                      AND json_extract(data,'$.traceId')=?2)))
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='dataset-items'
+                             AND json_extract(data,'$.sourceTraceId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM dataset_item_history WHERE project=?1
+                             AND json_extract(data,'$.sourceTraceId')=?2)
              AND NOT EXISTS (SELECT 1 FROM media WHERE project=?1 AND trace=?2)
              AND NOT EXISTS (SELECT 1 FROM media_trace_links WHERE project=?1 AND trace=?2)",
             params![project, trace, synthetic_span],

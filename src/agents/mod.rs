@@ -444,7 +444,16 @@ impl Collector {
                             .or_else(|| event.get("time"))
                             .and_then(crate::model::parse_time)
                             .is_some_and(|time| time < source.initial_ns);
-                    if capture_baseline || old_event {
+                    let baseline = capture_baseline || old_event;
+                    if !baseline && agent == Agent::KimiCode {
+                        cursor.session.restore_kimi_legacy_call_turn(
+                            &self.store,
+                            project,
+                            &event,
+                            stream,
+                        )?;
+                    }
+                    if baseline {
                         cursor.kimi_history_version = 0;
                         cursor.session.learn_baseline(
                             agent,

@@ -1,4 +1,8 @@
-use super::{comments::resolve_object_id, fail, tracing::paginate};
+use super::{
+    comments::{lookup_object_id, resolve_object_id},
+    fail,
+    tracing::paginate,
+};
 use crate::{
     desktop::required,
     model::{iso, now_ns, parse_time},
@@ -37,8 +41,9 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 .map(item_defaults)
                 .collect();
             if name == "annotationQueues.byObjectId" {
-                let id = required(input, "objectId")?;
                 let object_type = required(input, "objectType")?;
+                let id =
+                    lookup_object_id(store, project, object_type, required(input, "objectId")?)?;
                 let mut total = 0;
                 let mapped = rows
                     .into_iter()
@@ -46,7 +51,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                         let mut entries = items.iter().filter(|item| {
                             item["queueId"] == row["id"]
                                 && item["objectType"] == object_type
-                                && item["objectId"] == id
+                                && item["objectId"] == id.as_ref()
                         });
                         let mut result = json!({"id":row["id"],"name":row["name"]});
                         if let Some(item) = entries.next() {

@@ -584,6 +584,115 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn comments_and_annotation_queues_accept_retired_observation_ids() {
+        use crate::model::{Observation, Record, Trace};
+        use crate::store::DEFAULT_PROJECT;
+        async fn call(store: &Store, procedure: &str, mut input: Value) -> Value {
+            input["projectId"] = json!(DEFAULT_PROJECT);
+            request(store, &json!({"procedure":procedure,"input":input}))
+                .await
+                .unwrap()
+        }
+        let store = Store::memory().unwrap();
+        for (trace, id) in [
+            ("one", "legacy"),
+            ("two", "canonical"),
+            ("three", "unrelated"),
+        ] {
+            store
+                .ingest(
+                    DEFAULT_PROJECT,
+                    &[Record {
+                        trace: Trace {
+                            id: trace.to_owned(),
+                            ..Default::default()
+                        },
+                        observation: Some(Observation {
+                            id: id.to_owned(),
+                            trace_id: trace.to_owned(),
+                            ..Default::default()
+                        }),
+                        root: false,
+                    }],
+                )
+                .unwrap();
+        }
+        store.transaction(|tx| {
+            Store::remove_moved_observation(tx,DEFAULT_PROJECT,("one","legacy"),("two","canonical"))?;
+            tx.execute(
+                "INSERT INTO observation_aliases(project,old_id,old_trace,trace,id)
+                 VALUES(?1,'ambiguous','one','two','canonical'),(?1,'ambiguous','three','three','unrelated')",
+                [DEFAULT_PROJECT],
+            )?;
+            Ok(())
+        }).unwrap();
+        store
+            .put_resource(
+                DEFAULT_PROJECT,
+                "annotation-queues",
+                json!({"id":"review","name":"Review"}),
+            )
+            .unwrap();
+
+        let target = |id| json!({"objectType":"OBSERVATION","objectId":id});
+        let created = call(
+            &store,
+            "comments.create",
+            json!({
+                "objectType":"OBSERVATION","objectId":"legacy","content":"fixture comment",
+            }),
+        )
+        .await;
+        let comment = &created["data"];
+        assert_eq!(comment["objectId"], "canonical");
+        for id in ["legacy", "canonical"] {
+            let result = call(&store, "comments.getByObjectId", target(id)).await;
+            assert_eq!(result["data"], json!([comment]));
+            let count = call(&store, "comments.getCountByObjectId", target(id)).await;
+            assert_eq!(count["data"], json!([[id, 1]]));
+            let counts = call(&store, "comments.getCountByObjectType", target(id)).await;
+            assert_eq!(counts["data"], json!([["canonical", 1]]));
+        }
+        let assigned = call(
+            &store,
+            "annotationQueueItems.createMany",
+            json!({
+                "objectType":"OBSERVATION","objectIds":["legacy"],"queueId":"review",
+            }),
+        )
+        .await;
+        assert_eq!(assigned["data"]["createdCount"], 1);
+        let canonical = call(&store, "annotationQueues.byObjectId", target("canonical")).await;
+        assert_eq!(canonical["data"]["totalCount"], 1);
+        assert_eq!(
+            call(&store, "annotationQueues.byObjectId", target("legacy")).await,
+            canonical
+        );
+
+        let ambiguous = store.put_resource(DEFAULT_PROJECT,"comments",json!({
+            "objectType":"OBSERVATION","objectId":"ambiguous","content":"legacy ambiguous comment",
+        })).unwrap();
+        let read = call(&store, "comments.getByObjectId", target("ambiguous")).await;
+        assert_eq!(read["data"], json!([ambiguous]));
+        let mut delete = target("ambiguous");
+        delete["commentId"] = comment["id"].clone();
+        assert_eq!(
+            call(&store, "comments.delete", delete).await["error"]["code"],
+            "NOT_FOUND"
+        );
+        let mut delete = target("legacy");
+        delete["commentId"] = comment["id"].clone();
+        assert!(
+            call(&store, "comments.delete", delete)
+                .await
+                .get("error")
+                .is_none()
+        );
+        let count = call(&store, "comments.getCountByObjectId", target("legacy")).await;
+        assert_eq!(count["data"], json!([["legacy", 0]]));
+    }
+
+    #[tokio::test]
     async fn trace_deletion_preserves_media_moved_to_another_trace() {
         use crate::model::{Observation, Record, Trace};
         let content = b"moved-media";
