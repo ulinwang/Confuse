@@ -2,8 +2,7 @@ const APP_SCHEME = "confuse-ui:";
 const APP_HOST = "workspace";
 
 function validSegment(part) {
-  return part.length > 0 && !/[\\\u0000-\u001f\u007f]/.test(part) &&
-    !/(?:^|\/)\.{1,2}(?:\/|$)/.test(part);
+  return part.length > 0 && part !== "." && part !== ".." && !/[\\\u0000-\u001f\u007f]/.test(part);
 }
 
 function segments(pathname) {
@@ -33,14 +32,14 @@ function workspacePaths(catalog, buildId) {
   const pages = Object.keys(catalog.entries).filter(entry => !entry.startsWith("_")).map(pageMatcher);
   const publicAssets = new Set(catalog.publicAssets);
   function matchesPage(parts) {
-    const validNames = parts.every((part, index) => {
+    if (!pages.some(match => match(parts))) return false;
+    return parts.every((part, index) => {
       if (!part.includes("/")) return true;
       if (index !== 3 || parts[0] !== "project") return false;
       // The SDK may use a URL or another opaque value as its Session ID.
       if (parts[2] === "sessions") return parts.length === 4;
-      return ["prompts", "skills"].includes(parts[2]) && part.split("/").every(Boolean);
+      return ["prompts", "skills"].includes(parts[2]) && part.split("/").every(validSegment);
     });
-    return validNames && pages.some(match => match(parts));
   }
   return {
     page(pathname) {

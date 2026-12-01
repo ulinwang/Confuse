@@ -35,6 +35,8 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
     "kimi-code:sessions/wm_fixture/session_fixture",
     "https://ci.example.org/builds/42",
     "builds//42/",
+    "runs/./build-42",
+    "runs/../build-42",
   ]) {
     const session = "/project/local/sessions/" + encodeURIComponent(id);
     assert(routes.page(session), session);
@@ -50,15 +52,18 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
     "/project/local/private",
     "/project/%2e%2e",
     "/project/local/prompts/%2fetc",
-    "/project/local/sessions/session%2f..%2fother",
     "/project/local/sessions/session//other",
+    "/project/local/sessions/runs/./build-42",
+    "/project/local/sessions/runs%2F.%2Fbuild-42/extra",
+    "/project/local/sessions/%2e%2e",
     "/project/local/sessions/session%5cother",
     "/project/local/sessions/session%00other",
     "/project/local/prompts/folder%2f%2fother",
     "/project/local/prompts/folder%2f..%2fetc",
     "/project%2flocal/prompts/a",
     "/_next/data/unknown/project/local.json",
-    "/_next/data/test-build/project/local/sessions/session%2f%2e%2e.json",
+    "/_next/data/test-build/project/local/sessions/%2e%2e.json",
+    "/_next/data/test-build/project/local/sessions/runs%2F.%2Fbuild-42/extra.json",
     "/_next/static/%2e%2e/BUILD_ID",
     "/fonts/missing.woff2",
   ]) assert.equal(routes.render(rejected), false, rejected);
