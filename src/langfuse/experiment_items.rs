@@ -1,6 +1,6 @@
-use super::tracing::{aggregate_scores, includes, paginate};
+use super::tracing::{aggregate_scores, includes, observation, paginate};
 use crate::{
-    model::{cost_total, iso, seconds},
+    model::{Observation, cost_total, iso, seconds},
     resources::string_list,
     store::Store,
 };
@@ -38,14 +38,8 @@ pub(super) fn request(store: &Store, project: &str, input: &Value, name: &str) -
         let Some(trace) = store.trace(project, trace_id)? else {
             continue;
         };
-        let observations = store
-            .observations(project, Some(trace_id), None, 10_000, 0)?
-            .0;
-        let Some(observation) = observations
-            .iter()
-            .find(|row| row.kind == "GENERATION")
-            .or_else(|| observations.iter().find(|row| row.parent_id.is_none()))
-            .or(observations.first())
+        let Some(observation) =
+            result_observation(store, project, trace_id, item["observationId"].as_str())?
         else {
             continue;
         };
@@ -121,6 +115,29 @@ pub(super) fn request(store: &Store, project: &str, input: &Value, name: &str) -
     }
 }
 
+fn result_observation(
+    store: &Store,
+    project: &str,
+    trace: &str,
+    pinned: Option<&str>,
+) -> Result<Option<Observation>> {
+    if let Some(id) = pinned
+        && let Some(row) = observation(store, project, trace, id)?
+    {
+        return Ok(Some(row));
+    }
+    let (rows, _) = store.observations(project, Some(trace), None, 10_000, 0)?;
+    Ok(rows.into_iter().min_by_key(|row| {
+        if row.kind == "GENERATION" {
+            0
+        } else if row.parent_id.is_none() {
+            1
+        } else {
+            2
+        }
+    }))
+}
+
 fn display(data: &Value, cap: usize) -> Option<String> {
     (!data.is_null()).then(|| {
         data.as_str()
@@ -130,4 +147,133 @@ fn display(data: &Value, cap: usize) -> Option<String> {
             .take(cap)
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agents::{Agent, Collector, Selection},
+        api,
+        model::{Record, now_ns},
+        store::DEFAULT_PROJECT,
+    };
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::fs;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn backfill_keeps_public_experiment_results_on_their_original_observation() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("test.sqlite");
+        let profile = root.path().join("profile");
+        let logs = profile.join("brain/conversation/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let step = |index: u64, kind: &str, time: &str, content: &str| {
+            json!({"step_index":index,"type":kind,"source":"MODEL","status":"DONE",
+                "created_at":time,"content":content})
+        };
+        let old_time = "2026-09-01T12:00:00Z";
+        let prompt = step(0, "USER_INPUT", old_time, "past prompt");
+        let earlier = step(9, "PLANNER_RESPONSE", old_time, "past reply");
+        fs::write(&transcript, format!("{prompt}\n{earlier}\n")).unwrap();
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store.clone());
+        let project = DEFAULT_PROJECT;
+        let mut selection = Selection {
+            agent: Agent::Antigravity,
+            root: profile,
+            history: false,
+        };
+        collector
+            .select(project, std::slice::from_ref(&selection))
+            .unwrap();
+        collector.update(project).unwrap();
+        let live = step(
+            10,
+            "PLANNER_RESPONSE",
+            &iso(now_ns() + 1_000_000_000),
+            "recorded reply",
+        );
+        fs::write(&transcript, format!("{prompt}\n{earlier}\n{live}\n")).unwrap();
+        collector.update(project).unwrap();
+        let (before, count) = store.observations(project, None, None, 20, 0).unwrap();
+        assert_eq!(count, 1);
+        let original = &before[0];
+        let previous = store.trace(project, &original.trace_id).unwrap().unwrap();
+        let key = store.create_key(project, "sdk").unwrap();
+        let credentials = STANDARD.encode(format!("{}:{}", key.public_key, key.secret_key));
+        let fixture = json!({"id":"experiment-result","experimentId":"run","datasetItemId":"test-item",
+            "traceId":original.trace_id,"output":"recorded result"});
+        let created = api::router(store.clone())
+            .oneshot(
+                Request::post("/api/public/experiment-items")
+                    .header("authorization", format!("Basic {credentials}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(fixture.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let input = json!({"baseExperimentId":"run","itemIds":["test-item"]});
+        let comparisons = || request(&store, project, &input, "experiments.items").unwrap();
+        assert_eq!(
+            comparisons()["data"][0]["experiments"][0]["traceId"],
+            previous.id
+        );
+
+        selection.history = true;
+        collector.select(project, &[selection]).unwrap();
+        collector.update(project).unwrap();
+        let trace = store
+            .observation(project, &original.id)
+            .unwrap()
+            .unwrap()
+            .trace_id;
+        assert_ne!(trace, previous.id);
+        let results = comparisons();
+        let result = &results["data"][0]["experiments"][0];
+        assert_eq!(result["traceId"], trace);
+        assert_eq!(result["observationId"], original.id);
+        let io = request(&store, project, &input, "experiments.batchIO").unwrap();
+        assert_eq!(io[0]["outputs"][0]["output"], "recorded result");
+        assert_eq!(io[0]["outputs"][0]["observationId"], original.id);
+
+        // Simulate an older backfill that moved the observation while leaving the result behind.
+        store
+            .ingest(
+                project,
+                &[Record {
+                    trace: previous,
+                    observation: None,
+                    root: true,
+                }],
+            )
+            .unwrap();
+        let mut stale = fixture;
+        stale["observationId"] = Value::Null;
+        store
+            .put_resource(project, "experiment-items", stale)
+            .unwrap();
+        let legacy = rusqlite::Connection::open(&db).unwrap();
+        legacy
+            .execute(
+                "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',1)",
+                [],
+            )
+            .unwrap();
+        collector.update(project).unwrap();
+        let repaired = comparisons();
+        assert_eq!(repaired["data"][0]["experiments"][0]["traceId"], trace);
+        assert_eq!(
+            repaired["data"][0]["experiments"][0]["observationId"],
+            original.id
+        );
+    }
 }

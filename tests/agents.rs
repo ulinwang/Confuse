@@ -821,11 +821,12 @@ fn antigravity_clears_the_trace_output_when_the_only_valid_reply_fails() {
     let root = temp.path().join("antigravity");
     let transcript = antigravity_log(&root.join("brain"), "transcript.jsonl");
     let prompt = antigravity_step(0, "USER_INPUT", TIME, "prompt");
-    let mut earlier = antigravity_step(1, "PLANNER_RESPONSE", TIME, "earlier reply");
-    let mut final_reply = antigravity_step(2, "PLANNER_RESPONSE", TIME, "final reply");
+    let mut earlier = antigravity_step(2, "PLANNER_RESPONSE", TIME, "earlier reply");
+    let mut final_reply = antigravity_step(10, "PLANNER_RESPONSE", TIME, "final reply");
+    final_reply["step_index"] = json!("10");
     lines(
         &transcript,
-        &[prompt.clone(), earlier.clone(), final_reply.clone()],
+        &[prompt.clone(), final_reply.clone(), earlier.clone()],
     );
     let store = Store::open(&db).unwrap();
     let collector = Collector::new(store.clone());
@@ -854,21 +855,26 @@ fn antigravity_clears_the_trace_output_when_the_only_valid_reply_fails() {
     };
     assert_eq!(output(), "final reply");
 
-    let mut unrelated = antigravity_step(3, "PLANNER_RESPONSE", TIME, "another failure");
+    earlier["content"] = json!("updated earlier reply");
+    fs::write(&transcript, format!("{earlier}\n")).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(output(), "final reply");
+
+    let mut unrelated = antigravity_step(11, "PLANNER_RESPONSE", TIME, "another failure");
     unrelated["status"] = json!("ERROR");
     fs::write(&transcript, format!("{prompt}\n{unrelated}\n")).unwrap();
     collector.update(DEFAULT_PROJECT).unwrap();
     assert_eq!(output(), "final reply");
 
     final_reply["status"] = json!("ERROR");
-    fs::write(&transcript, format!("{prompt}\n{earlier}\n{final_reply}\n")).unwrap();
+    fs::write(&transcript, format!("{final_reply}\n")).unwrap();
     collector.update(DEFAULT_PROJECT).unwrap();
-    assert_eq!(output(), "earlier reply");
+    assert_eq!(output(), "updated earlier reply");
 
     earlier["status"] = json!("ERROR");
     fs::write(&transcript, format!("{prompt}\n{earlier}\n{final_reply}")).unwrap();
     collector.update(DEFAULT_PROJECT).unwrap();
-    assert_eq!(output(), "earlier reply");
+    assert_eq!(output(), "updated earlier reply");
     writeln!(OpenOptions::new().append(true).open(&transcript).unwrap()).unwrap();
     collector.update(DEFAULT_PROJECT).unwrap();
     assert!(output().is_null());
@@ -1107,9 +1113,33 @@ fn antigravity_upgrades_stale_links_and_keeps_shared_media_readable() {
             |row| row.get(0),
         )
         .unwrap();
+    let history_only_trace = "retained-by-history-only";
+    store
+        .ingest(
+            project,
+            &[Record {
+                trace: Trace {
+                    id: history_only_trace.to_owned(),
+                    ..trace.clone()
+                },
+                observation: None,
+                root: true,
+            }],
+        )
+        .unwrap();
+    for (archived_item, original_trace) in [
+        ("edited-item", history_only_trace),
+        ("deleted-item", "pruned-before-upgrade"),
+    ] {
+        legacy.execute("INSERT INTO dataset_item_history(project,dataset,item,version_ms,deleted,data) VALUES(?1,?2,?3,1,0,?4)",
+            params![project, dataset["id"].as_str().unwrap(), archived_item, json!({
+                "id":archived_item, "datasetId":dataset["id"], "sourceTraceId":original_trace,
+                "sourceObservationId":observation.id, "input":"Original historical input",
+            }).to_string()]).unwrap();
+    }
     legacy
         .execute(
-            "UPDATE agent_cursors SET data=json_remove(data,'$.transcript_version')",
+            "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',1)",
             [],
         )
         .unwrap();
@@ -1126,6 +1156,24 @@ fn antigravity_upgrades_stale_links_and_keeps_shared_media_readable() {
         params![project, item_id, old_version], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
     assert_eq!(source, trace.id);
     assert_eq!(input, "Original input");
+    let mut historic = legacy
+        .prepare(
+            "SELECT data->>'$.sourceTraceId',data->>'$.input' FROM dataset_item_history
+        WHERE project=?1 AND item IN ('edited-item','deleted-item') AND version_ms=1 ORDER BY item",
+        )
+        .unwrap();
+    let sources = historic
+        .query_map([project], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        sources,
+        vec![(trace.id.clone(), "Original historical input".to_owned()); 2]
+    );
+    assert!(store.trace(project, history_only_trace).unwrap().is_none());
     let links: i64 = legacy
         .query_row(
             "SELECT count(*) FROM media_trace_links WHERE project=?1 AND observation=?2",

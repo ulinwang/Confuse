@@ -160,7 +160,7 @@ impl Session {
             session_id: Some(session_id),
             environment: "default".to_owned(),
             input: input.clone(),
-            output: if event.role == "assistant" {
+            output: if event.role == "assistant" && !antigravity {
                 output.clone()
             } else {
                 Value::Null
@@ -226,7 +226,7 @@ impl Session {
             _ if line["source"] == "MODEL" => ("tool", Some(kind.to_owned())),
             _ => return None,
         };
-        let id = antigravity_step_id(line)?;
+        let id = antigravity_step_id(&line["step_index"])?;
         let step_index = id.parse::<u64>().ok();
         let turn = if role == "user" {
             Some(id.clone())
@@ -571,8 +571,12 @@ fn string(data: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn antigravity_step_id(line: &Value) -> Option<String> {
-    identifier(line, "step_index")
+pub(super) fn antigravity_step_id(index: &Value) -> Option<String> {
+    index
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| index.as_u64().map(|id| id.to_string()))
 }
 
 fn identifier(data: &Value, key: &str) -> Option<String> {

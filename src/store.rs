@@ -365,6 +365,11 @@ impl Store {
              WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
             scope,
         )?;
+        tx.execute(
+            "UPDATE resources SET data=json_set(data,'$.traceId',?4)
+             WHERE project=?1 AND kind='experiment-items' AND data->>'$.traceId'=?2 AND data->>'$.observationId'=?3",
+            scope,
+        )?;
         // Older dataset versions still point to the same observation after it moves.
         tx.execute(
             "UPDATE dataset_item_history SET data=json_set(data,'$.sourceTraceId',?4)
