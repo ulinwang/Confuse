@@ -1,15 +1,17 @@
 const APP_SCHEME = "confuse-ui:";
 const APP_HOST = "workspace";
 
+function validSegment(part) {
+  return part.length > 0 && !/[\\\u0000-\u001f\u007f]/.test(part) &&
+    !/(?:^|\/)\.{1,2}(?:\/|$)/.test(part);
+}
+
 function segments(pathname) {
   if (!pathname.startsWith("/") || pathname.length > 8_192) return null;
   try {
     const parts = pathname.split("/").slice(1).filter((part, index, all) => part || index < all.length - 1);
     const decoded = parts.map(part => decodeURIComponent(part));
-    return decoded.every(part => !/[\\\u0000-\u001f\u007f]/.test(part) &&
-      part.split("/").every(segment => segment && segment !== "." && segment !== ".."))
-      ? decoded
-      : null;
+    return decoded.every(validSegment) ? decoded : null;
   } catch {
     return null;
   }
@@ -31,9 +33,13 @@ function workspacePaths(catalog, buildId) {
   const pages = Object.keys(catalog.entries).filter(entry => !entry.startsWith("_")).map(pageMatcher);
   const publicAssets = new Set(catalog.publicAssets);
   function matchesPage(parts) {
-    // Next encodes qualified names and session IDs as one route parameter.
-    const validNames = parts.every((part, index) => !part.includes("/") ||
-      (index === 3 && parts[0] === "project" && ["prompts", "sessions", "skills"].includes(parts[2])));
+    const validNames = parts.every((part, index) => {
+      if (!part.includes("/")) return true;
+      if (index !== 3 || parts[0] !== "project") return false;
+      // The SDK may use a URL or another opaque value as its Session ID.
+      if (parts[2] === "sessions") return parts.length === 4;
+      return ["prompts", "skills"].includes(parts[2]) && part.split("/").every(Boolean);
+    });
     return validNames && pages.some(match => match(parts));
   }
   return {
@@ -54,6 +60,7 @@ function workspacePaths(catalog, buildId) {
       const dataPage = parts.slice(3);
       if (dataPage.length === 0) return false;
       dataPage[dataPage.length - 1] = dataPage.at(-1).slice(0, -5);
+      if (!validSegment(dataPage.at(-1))) return false;
       return dataPage.join("/") === "index" || matchesPage(dataPage);
     },
   };
