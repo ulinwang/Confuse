@@ -12,7 +12,7 @@ test("datasets adapter, catalog and coverage contract", async () => {
   const { localizationDomains } = await import("../next/localization/manifest.mjs");
   const entry = localizationDomains.find((candidate) => candidate.domain === domain);
   assert(entry);
-  assert.equal(typeof entry.coverage.pending, "boolean");
+  assert.equal(entry.coverage.pending, false);
   assert.equal(entry.routes.length, 9);
   assert.equal(typeof (await import(`../next/localization/adapters/${domain}.mjs`)).adapt, "function");
   const report = (await import("../next/localization/audit.mjs")).auditLocalization();
@@ -40,7 +40,7 @@ test("all nine dataset routes and legacy redirect destinations remain explicit",
 });
 
 test("dataset terminology, version/compare states and saved values stay distinct", async () => {
-  const { translateMessage } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
+  const { translateMessage, translateRichMessage } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
   const zh = (key, substitutions) => translateMessage("zh-CN", key, { domain, substitutions, collectMissing: false });
   assert.equal(zh("Dataset Item"), "数据集条目");
   assert.equal(zh("Trace"), "调用链");
@@ -56,6 +56,10 @@ test("dataset terminology, version/compare states and saved values stay distinct
   assert.equal(zh("Select more than one run to generate charts."), "请选择多个运行以生成图表。");
   assert.equal(zh("Version timestamp: {timestamp}", { timestamp: "2026-01-02T03:04:05.000Z" }), "版本时间戳：2026-01-02T03:04:05.000Z");
   assert.equal(zh("Trace: {traceId}, Observation: {observationId}", { traceId: "trace-raw", observationId: "obs-raw" }), "调用链：trace-raw，观测记录：obs-raw");
+  assert.equal(zh("You don't have permission to duplicate this dataset."), "您没有复制此数据集的权限。");
+  assert.deepEqual(translateRichMessage("zh-CN", "Use slashes '/' in dataset names to organize them into {folders}.", { domain, substitutions: { folders: "文件夹" }, collectMissing: false }), ["在数据集名称中使用 '/' 来组织", "文件夹", "。"]);
+  const csvTip = 'When a single csv column is mapped to a dataset item field, wrap its value in an object instead of using the raw value. Example: {"columnName": "value"} instead of "value"';
+  assert(zh(csvTip).includes('{"columnName": "value"} 而非 "value"'));
 });
 
 test("dataset counts have complete English one/other and natural Chinese templates", async () => {

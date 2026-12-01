@@ -58,7 +58,7 @@ export function adapt(context) {
   attribute(itemsPage, "aria-label", "Dataset actions", 't("Dataset actions")');
   attribute(itemsPage, "title", "Version History", 't("Version History")');
   attribute(itemsPage, "mobileTitle", "Version History", 't("Version History")');
-  replace(itemsPage, "tabs: getDatasetTabs(projectId, datasetId),", 'tabs: getDatasetTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_TABS.ITEMS ? "Items" : "Experiments") })),');
+  replace(itemsPage, "tabs: getDatasetTabs(projectId, datasetId),", 'tabs: getDatasetTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_TABS.ITEMS ? "Items" : "Experiments") })),', { allowSourceKeys: ["Items", "Experiments"] });
 
   const itemPage = "features/datasets/DatasetItemPage.tsx";
   hook(itemPage, "}) {\n  const { selectedVersion, resetToLatest } = useDatasetVersion();");
@@ -77,7 +77,8 @@ export function adapt(context) {
   property(experimentsPage, "text", "View experiment", 't("View experiment")');
   jsx(experimentsPage, "Run experiment", 't("Run experiment")');
   attribute(experimentsPage, "aria-label", "Dataset actions", 't("Dataset actions")');
-  context.replaceAll(experimentsPage, 'tabs: getDatasetTabs(projectId, datasetId),', 'tabs: getDatasetTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_TABS.ITEMS ? "Items" : "Experiments") })),', 2);
+  replace(experimentsPage, '          breadcrumb,\n          tabsProps: {\n            tabs: getDatasetTabs(projectId, datasetId),', '          breadcrumb,\n          tabsProps: {\n            tabs: getDatasetTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_TABS.ITEMS ? "Items" : "Experiments") })),', { allowSourceKeys: ["Items", "Experiments"] });
+  replace(experimentsPage, '          : undefined,\n        tabsProps: {\n          tabs: getDatasetTabs(projectId, datasetId),', '          : undefined,\n        tabsProps: {\n          tabs: getDatasetTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_TABS.ITEMS ? "Items" : "Experiments") })),', { allowSourceKeys: ["Items", "Experiments"] });
   replace(experimentsPage, '{selectedEvaluatorData.evaluator.id ? "Edit" : "Configure"}{" "}\n                Evaluator', '{selectedEvaluatorData.evaluator.id ? t("Edit") : t("Configure")}{" "}\n                {t("Evaluator")}', { allowSourceKeys: ["Evaluator"] });
 
   const runPage = "features/datasets/DatasetRunPage.tsx";
@@ -99,7 +100,7 @@ export function adapt(context) {
   property(comparePage, "name", "Datasets", 't("Datasets")');
   property(comparePage, "name", "Experiments", 't("Experiments")');
   property(comparePage, "description", "Compare your dataset runs side by side", 't("Compare your dataset runs side by side")');
-  replace(comparePage, "tabs: getDatasetRunCompareTabs(projectId, datasetId),", 'tabs: getDatasetRunCompareTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_RUN_COMPARE_TABS.COMPARE ? "Outputs" : "Charts") })),');
+  replace(comparePage, "tabs: getDatasetRunCompareTabs(projectId, datasetId),", 'tabs: getDatasetRunCompareTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_RUN_COMPARE_TABS.COMPARE ? "Outputs" : "Charts") })),', { allowSourceKeys: ["Outputs", "Charts"] });
   jsx(comparePage, "New experiment", 't("New experiment")');
   attribute(comparePage, "title", "Experiments", 't("Experiments")');
   attribute(comparePage, "placeholder", "Select runs to compare", 't("Select runs to compare")');
@@ -112,7 +113,7 @@ export function adapt(context) {
   property(chartsPage, "name", "Datasets", 't("Datasets")');
   property(chartsPage, "name", "Experiments", 't("Experiments")');
   property(chartsPage, "description", "Compare your experiments side by side", 't("Compare your experiments side by side")');
-  replace(chartsPage, "tabs: getDatasetRunCompareTabs(projectId, datasetId),", 'tabs: getDatasetRunCompareTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_RUN_COMPARE_TABS.COMPARE ? "Outputs" : "Charts") })),');
+  replace(chartsPage, "tabs: getDatasetRunCompareTabs(projectId, datasetId),", 'tabs: getDatasetRunCompareTabs(projectId, datasetId).map((tab) => ({ ...tab, label: t(tab.value === DATASET_RUN_COMPARE_TABS.COMPARE ? "Outputs" : "Charts") })),', { allowSourceKeys: ["Outputs", "Charts"] });
   jsx(chartsPage, "New experiment", 't("New experiment")');
   attribute(chartsPage, "title", "Experiments", 't("Experiments")');
   attribute(chartsPage, "placeholder", "Select runs to compare", 't("Select runs to compare")');
@@ -127,7 +128,7 @@ export function adapt(context) {
 
   const itemDetail = "features/datasets/components/DatasetItemDetailPage.tsx";
   hook(itemDetail, "}) => {\n  const router = useRouter();");
-  replace(itemDetail, "const tabs = getDatasetItemTabs({ projectId, datasetId, itemId }).filter(\n    (tab) => !isExperimentsBetaActive || tab.value !== DATASET_ITEM_TABS.RUNS,\n  );", 'const tabs = getDatasetItemTabs({ projectId, datasetId, itemId }).filter(\n    (tab) => !isExperimentsBetaActive || tab.value !== DATASET_ITEM_TABS.RUNS,\n  ).map((tab) => ({ ...tab, label: t(tab.value === DATASET_ITEM_TABS.ITEM ? "Item" : "Experiments") }));');
+  replace(itemDetail, "const tabs = getDatasetItemTabs({ projectId, datasetId, itemId }).filter(\n    (tab) => !isExperimentsBetaActive || tab.value !== DATASET_ITEM_TABS.RUNS,\n  );", 'const tabs = getDatasetItemTabs({ projectId, datasetId, itemId }).filter(\n    (tab) => !isExperimentsBetaActive || tab.value !== DATASET_ITEM_TABS.RUNS,\n  ).map((tab) => ({ ...tab, label: t(tab.value === DATASET_ITEM_TABS.ITEM ? "Item" : "Experiments") }));', { allowSourceKeys: ["Item", "Experiments"] });
   property(itemDetail, "name", "Datasets", 't("Datasets")');
   property(itemDetail, "name", "Items", 't("Items")');
   replace(itemDetail, '"Are you sure you want to delete this item? This will also delete all run items that belong to this item."', 't("Are you sure you want to delete this item? This will also delete all run items that belong to this item.")');
@@ -259,7 +260,7 @@ export function adapt(context) {
   property(versionHistory, "title", "How to use in experiments", 't("How to use in experiments")');
   jsx(versionHistory, "Version actions", 't("Version actions")');
   jsx(versionHistory, "Version History", 't("Version History")');
-  replace(versionHistory, '{versions.length} version{versions.length !== 1 ? "s" : ""}', '{t(versions.length === 1 ? "{count} version" : "{count} versions", { count: versions.length })}');
+  replace(versionHistory, '{versions.length} version{versions.length !== 1 ? "s" : ""}', '{t(versions.length === 1 ? "{count} version" : "{count} versions", { count: versions.length })}', { allowSourceKeys: ["{count} version", "{count} versions"] });
   replace(versionHistory, "Today ({groupedVersions.today.length})", '{t("Today ({count})", { count: groupedVersions.today.length })}', { allowSourceKeys: ["Today ({count})"] });
   replace(versionHistory, "Yesterday ({groupedVersions.yesterday.length})", '{t("Yesterday ({count})", { count: groupedVersions.yesterday.length })}', { allowSourceKeys: ["Yesterday ({count})"] });
   replace(versionHistory, "Last 7 Days ({groupedVersions.last7Days.length})", '{t("Last 7 Days ({count})", { count: groupedVersions.last7Days.length })}', { allowSourceKeys: ["Last 7 Days ({count})"] });
@@ -308,7 +309,7 @@ export function adapt(context) {
   const datasetRuns = "features/datasets/components/DatasetRunsTable.tsx";
   hook(datasetRuns, "}) => {\n  const capture = usePostHogClientCapture();");
   attribute(datasetRuns, "title", "Please confirm", 't("Please confirm")');
-  replace(datasetRuns, "text={`This action cannot be undone and removes all the data associated with ${selectedRunIds.length} dataset run${selectedRunIds.length > 1 ? \"s\" : \"\"}.`}", 'text={t(selectedRunIds.length === 1 ? "This action cannot be undone and removes all the data associated with {count} dataset run." : "This action cannot be undone and removes all the data associated with {count} dataset runs.", { count: selectedRunIds.length })}');
+  replace(datasetRuns, "text={`This action cannot be undone and removes all the data associated with ${selectedRunIds.length} dataset run${selectedRunIds.length > 1 ? \"s\" : \"\"}.`}", 'text={t(selectedRunIds.length === 1 ? "This action cannot be undone and removes all the data associated with {count} dataset run." : "This action cannot be undone and removes all the data associated with {count} dataset runs.", { count: selectedRunIds.length })}', { allowSourceKeys: ["This action cannot be undone and removes all the data associated with {count} dataset run.", "This action cannot be undone and removes all the data associated with {count} dataset runs."] });
   attribute(datasetRuns, "confirmLabel", "Delete Experiments", 't("Delete Experiments")');
   property(datasetRuns, "title", "Compare", 't("Compare")');
   property(datasetRuns, "title", "Delete", 't("Delete")');
@@ -337,6 +338,7 @@ export function adapt(context) {
 
   const datasetForm = "features/datasets/components/DatasetForm.tsx";
   hook(datasetForm, "export const DatasetForm = (props: DatasetFormProps) => {");
+  replace(datasetForm, '  const { t } = useDesktopLocale("datasets");', '  const { t, rich } = useDesktopLocale("datasets");');
   replace(datasetForm, "const jsonSchemaStringValidator = z.string().refine(", 'const createJsonSchemaStringValidator = (t: ReturnType<typeof useDesktopLocale>["t"]) => z.string().refine(');
   property(datasetForm, "message", "Must be a valid JSON Schema", 't("Must be a valid JSON Schema")');
   replace(datasetForm, "const formSchema = z.object({", 'const createFormSchema = (t: ReturnType<typeof useDesktopLocale>["t"]) => z.object({');
@@ -347,6 +349,7 @@ export function adapt(context) {
   replace(datasetForm, "async function onSubmit(values: z.infer<typeof formSchema>) {", "async function onSubmit(values: z.infer<ReturnType<typeof createFormSchema>>) {");
   literal(datasetForm, "Could not save the dataset. Please try again.", 't("Could not save the dataset. Please try again.")', 1);
   jsx(datasetForm, "Name", 't("Name")');
+  replace(datasetForm, "                    Use slashes &apos;/&apos; in dataset names to organize them\n                    into <em>folders</em>.", `                    {rich("Use slashes '/' in dataset names to organize them into {folders}.", { folders: <em>{t("folders")}</em> })}`, { allowSourceKeys: ["Use slashes '/' in dataset names to organize them into {folders}.", "folders"] });
   jsx(datasetForm, "Description (optional)", 't("Description (optional)")');
   jsx(datasetForm, "Metadata (optional)", 't("Metadata (optional)")');
   attribute(datasetForm, "label", "Input schema", 't("Input schema")');
@@ -380,6 +383,7 @@ export function adapt(context) {
 
   const duplicateDataset = "features/datasets/components/DuplicateDatasetDialogController.tsx";
   hook(duplicateDataset, "}) {\n  const router = useRouter();");
+  property(duplicateDataset, "reason", "You don't have permission to duplicate this dataset.", `t("You don't have permission to duplicate this dataset.")`);
   attribute(duplicateDataset, "title", "Duplicate dataset?", 't("Duplicate dataset?")');
   attribute(duplicateDataset, "text", "This creates a copy of the dataset and all of its items.", 't("This creates a copy of the dataset and all of its items.")');
   attribute(duplicateDataset, "confirmLabel", "Duplicate dataset", 't("Duplicate dataset")');
@@ -396,7 +400,7 @@ export function adapt(context) {
   replace(annotationPanel, "API and eval scores visible on left. Add manual annotations\n                above.", '{t("API and eval scores visible on left. Add manual annotations above.")}', { allowSourceKeys: ["API and eval scores visible on left. Add manual annotations above."] });
 
   const notFound = "features/datasets/components/NotFoundCard.tsx";
-  hook(notFound, "}) => {\n  if (singleLine) {");
+  hook(notFound, "  singleLine?: boolean;\n}) => {");
   replace(notFound, "title={`The ${itemType} is either still being processed or has been deleted.`}", 'title={t("The {itemType} is either still being processed or has been deleted.", { itemType: t(itemType === "trace" ? "trace" : "observation") })}', { allowSourceKeys: ["The {itemType} is either still being processed or has been deleted."] });
   replace(notFound, ">\n          The {itemType} is either still being processed or has been deleted.", '>{t("The {itemType} is either still being processed or has been deleted.", { itemType: t(itemType === "trace" ? "trace" : "observation") })}', { allowSourceKeys: ["The {itemType} is either still being processed or has been deleted."] });
   replace(notFound, ">\n        The {itemType} is either still being processed or has been deleted.", '>{t("The {itemType} is either still being processed or has been deleted.", { itemType: t(itemType === "trace" ? "trace" : "observation") })}', { allowSourceKeys: ["The {itemType} is either still being processed or has been deleted."] });
@@ -477,7 +481,7 @@ export function adapt(context) {
   const csvColumns = "features/datasets/components/CsvColumnsCard.tsx";
   hook(csvColumns, "  columnCount: number;\n}) {");
   jsx(csvColumns, "CSV Columns", 't("CSV Columns")');
-  replace(csvColumns, '{columnCount} {columnCount === 1 ? "column" : "columns"}', '{t(columnCount === 1 ? "{count} column" : "{count} columns", { count: columnCount })}');
+  replace(csvColumns, '{columnCount} {columnCount === 1 ? "column" : "columns"}', '{t(columnCount === 1 ? "{count} column" : "{count} columns", { count: columnCount })}', { allowSourceKeys: ["{count} column", "{count} columns"] });
   jsx(csvColumns, "Tip:", 't("Tip:")');
   replace(csvColumns, "Drag columns from this\n            list to the mapping fields on the right.", '{t("Drag columns from this list to the mapping fields on the right.")}', { allowSourceKeys: ["Drag columns from this list to the mapping fields on the right."] });
 
@@ -495,7 +499,7 @@ export function adapt(context) {
   const csvValidation = "features/datasets/components/CsvImportValidationError.tsx";
   hook(csvValidation, "> = ({ errors }) => {");
   attribute(csvValidation, "title", "Schema validation failed", 't("Schema validation failed")');
-  replace(csvValidation, '? `${errorCount}+ items failed validation. Showing first ${errorCount} errors.`\n              : `${errorCount} item${errorCount === 1 ? "" : "s"} failed validation.`}', '? t("{count}+ items failed validation. Showing first {count} errors.", { count: errorCount })\n              : t(errorCount === 1 ? "{count} item failed validation." : "{count} items failed validation.", { count: errorCount })}', { allowSourceKeys: ["{count}+ items failed validation. Showing first {count} errors."] });
+  replace(csvValidation, '? `${errorCount}+ items failed validation. Showing first ${errorCount} errors.`\n              : `${errorCount} item${errorCount === 1 ? "" : "s"} failed validation.`}', '? t("{count}+ items failed validation. Showing first {count} errors.", { count: errorCount })\n              : t(errorCount === 1 ? "{count} item failed validation." : "{count} items failed validation.", { count: errorCount })}', { allowSourceKeys: ["{count}+ items failed validation. Showing first {count} errors.", "{count} item failed validation.", "{count} items failed validation."] });
   replace(csvValidation, "The CSV data does not match the required schema for this dataset.\n            Fix the errors in your CSV file and try importing again.", '{t("The CSV data does not match the required schema for this dataset. Fix the errors in your CSV file and try importing again.")}', { allowSourceKeys: ["The CSV data does not match the required schema for this dataset. Fix the errors in your CSV file and try importing again."] });
   attribute(csvValidation, "label", "Show error details", 't("Show error details")');
   attribute(csvValidation, "expandedLabel", "Hide error details", 't("Hide error details")');
@@ -506,7 +510,7 @@ export function adapt(context) {
   const schemaValidation = "features/datasets/components/DatasetSchemaValidationError.tsx";
   hook(schemaValidation, "> = ({ projectId, datasetId, errors }) => {");
   attribute(schemaValidation, "title", "Schema validation failed", 't("Schema validation failed")');
-  replace(schemaValidation, '? `More than 10 items failed validation. Showing first 10 errors.`\n              : `${errorCount} item${errorCount === 1 ? "" : "s"} failed validation.`}', '? t("More than 10 items failed validation. Showing first 10 errors.")\n              : t(errorCount === 1 ? "{count} item failed validation." : "{count} items failed validation.", { count: errorCount })}', { allowSourceKeys: ["More than 10 items failed validation. Showing first 10 errors."] });
+  replace(schemaValidation, '? `More than 10 items failed validation. Showing first 10 errors.`\n              : `${errorCount} item${errorCount === 1 ? "" : "s"} failed validation.`}', '? t("More than 10 items failed validation. Showing first 10 errors.")\n              : t(errorCount === 1 ? "{count} item failed validation." : "{count} items failed validation.", { count: errorCount })}', { allowSourceKeys: ["More than 10 items failed validation. Showing first 10 errors.", "{count} item failed validation.", "{count} items failed validation."] });
   attribute(schemaValidation, "label", "Show error details", 't("Show error details")');
   attribute(schemaValidation, "expandedLabel", "Hide error details", 't("Hide error details")');
   replace(schemaValidation, "Item: {error.datasetItemId}", '{t("Item:")} {error.datasetItemId}');
@@ -521,6 +525,7 @@ export function adapt(context) {
   const previewCsv = "features/datasets/components/PreviewCsvImport.tsx";
   hook(previewCsv, "  const capture = usePostHogClientCapture();");
   jsx(previewCsv, "Force Objects", 't("Force Objects")');
+  attribute(previewCsv, "label", 'When a single csv column is mapped to a dataset item field, wrap its value in an object instead of using the raw value. Example: {"columnName": "value"} instead of "value"', `t('When a single csv column is mapped to a dataset item field, wrap its value in an object instead of using the raw value. Example: {"columnName": "value"} instead of "value"')`);
   jsx(previewCsv, "Cancel", 't("Cancel")');
   replace(previewCsv, '? "Importing..."\n            : "Import"}', '? t("Importing...")\n            : t("Import")}');
 
@@ -596,13 +601,13 @@ export function adapt(context) {
   replace(itemsTable, "registry={DATASET_ITEMS_FIELD_REGISTRY}", "registry={createDatasetItemsFieldRegistry(t)}");
 
   const diffLabel = "features/datasets/components/DiffLabel.tsx";
-  hook(diffLabel, "}) {\n  if (diff.type === \"NUMERIC\") {");
+  hook(diffLabel, "  plain?: boolean;\n}) {");
   literal(diffLabel, "Varies", 't("Varies")', 1);
 
   const addObservations = "features/batch-actions/components/AddObservationsToDatasetDialog/AddObservationsToDatasetDialog.tsx";
   hook(addObservations, "  props: AddObservationsToDatasetDialogProps,\n) {");
   literal(addObservations, "Failed to schedule action", 't("Failed to schedule action")', 1);
-  replace(addObservations, '? "Create dataset"\n              : `Add ${count} observation${count === 1 ? "" : "s"} to dataset`}', '? t("Create dataset")\n              : t(count === 1 ? "Add {count} observation to dataset" : "Add {count} observations to dataset", { count })}');
+  replace(addObservations, '? "Create dataset"\n              : `Add ${count} observation${count === 1 ? "" : "s"} to dataset`}', '? t("Create dataset")\n              : t(count === 1 ? "Add {count} observation to dataset" : "Add {count} observations to dataset", { count })}', { allowSourceKeys: ["Add {count} observation to dataset", "Add {count} observations to dataset"] });
   replace(addObservations, '? "Create a dataset, then review the values to add."\n              : "Choose a dataset and review how each observation becomes a dataset item."}', '? t("Create a dataset, then review the values to add.")\n              : t("Choose a dataset and review how each observation becomes a dataset item.")}');
 
   const datasetMapping = "features/batch-actions/components/AddObservationsToDatasetDialog/DatasetMappingEditor.tsx";
@@ -616,8 +621,8 @@ export function adapt(context) {
   jsx(datasetMapping, "Create dataset", 't("Create dataset")');
   replace(datasetMapping, "previewDescription={`Sample from the first selected observation. The same mappings apply to all ${count} observations.`}", 'previewDescription={t("Sample from the first selected observation. The same mappings apply to all {count} observations.", { count })}', { allowSourceKeys: ["Sample from the first selected observation. The same mappings apply to all {count} observations."] });
   jsx(datasetMapping, "Cancel", 't("Cancel")');
-  replace(datasetMapping, "Add {count} observation{count === 1 ? \"\" : \"s\"}", '{t(count === 1 ? "Add {count} observation" : "Add {count} observations", { count })}');
-  hook(datasetMapping, "}) {\n  if (unavailable)");
+  replace(datasetMapping, "Add {count} observation{count === 1 ? \"\" : \"s\"}", '{t(count === 1 ? "Add {count} observation" : "Add {count} observations", { count })}', { allowSourceKeys: ["Add {count} observation", "Add {count} observations"] });
+  hook(datasetMapping, "  onRetry: () => void;\n}) {");
   jsx(datasetMapping, "Preview could not be loaded.", 't("Preview could not be loaded.")');
   jsx(datasetMapping, "Try again", 't("Try again")');
 

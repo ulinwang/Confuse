@@ -3,9 +3,9 @@ const technicalValue = "technical-value";
 const code = "code";
 
 export const coverage = {
-  pending: true,
-  status: "pending-quoted-source-keys",
-  notes: "All nine dataset routes, legacy runs, experiments, comparison, CSV/schema and version states are adapted. Three quoted UI messages await the shared M24 parser fix; data payloads and exact technical examples are reviewed ignores.",
+  pending: false,
+  status: "complete",
+  notes: "All nine dataset routes, legacy runs, experiments, comparison, CSV/schema and version states are covered. Quoted/entity messages use shared AST parsing; data payloads and exact technical examples are reviewed ignores.",
   reviewedIgnores: [
     {
       file: "features/datasets/components/NewDatasetItemForm.tsx",
