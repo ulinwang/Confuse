@@ -71,9 +71,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                         .map(|item| observation_wire(item, project, false))
                         .collect::<Vec<_>>()
                 );
-                let (corrections, scores): (Vec<_>, Vec<_>) = store
-                    .scores(project, Some(id), None, i64::MAX as usize, 0)?
-                    .0
+                let (corrections, scores): (Vec<_>, Vec<_>) = trace_scores(store, project, id)?
                     .into_iter()
                     .partition(|row| row["dataType"] == "CORRECTION");
                 wire["scores"] = json!(scores);
@@ -185,17 +183,9 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             let (rows, _) = store.observations(project, Some(id), None, 10_000, 0)?;
             json!(graph_nodes(&rows, from, to))
         }
-        "events.scoresForTrace" => json!(
-            store
-                .scores(
-                    project,
-                    Some(required(input, "traceId")?),
-                    None,
-                    i64::MAX as usize,
-                    0
-                )?
-                .0
-        ),
+        "events.scoresForTrace" => {
+            json!(trace_scores(store, project, required(input, "traceId")?)?)
+        }
         "events.batchIO" | "events.experimentBatchIO" => {
             let ids = input["observations"]
                 .as_array()
@@ -467,6 +457,14 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
         }
     };
     Ok(result)
+}
+
+fn trace_scores(store: &Store, project: &str, trace: &str) -> Result<Vec<Value>> {
+    let (mut rows, _) = store.scores(project, Some(trace), None, i64::MAX as usize, 0)?;
+    for row in &mut rows {
+        row["projectId"] = json!(project);
+    }
+    Ok(rows)
 }
 
 pub(super) fn observation(
@@ -885,7 +883,9 @@ fn session_observations(store: &Store, project: &str, session: &str) -> Result<V
         })? {
             let (trace, raw) = row?;
             if active_ids.contains(trace.as_str()) {
-                result.push(decode::<Value>(&raw)?);
+                let mut score: Value = decode(&raw)?;
+                score["projectId"] = json!(project);
+                result.push(score);
             }
         }
         Ok(result)
@@ -1398,6 +1398,7 @@ mod tests {
         assert_eq!(read["data"]["observations"][2]["traceName"], "Legacy");
         assert_eq!(read["data"]["scores"].as_array().unwrap().len(), 1);
         assert_eq!(read["data"]["corrections"][0]["id"], "fix");
+        assert_eq!(read["data"]["corrections"][0]["projectId"], "local");
         assert_eq!(
             read["data"]["corrections"][0]["longStringValue"],
             "updated replacement"
@@ -1487,6 +1488,22 @@ mod tests {
         assert_eq!(updated["data"]["id"], "trace-fix");
         assert_eq!(
             updated["data"]["longStringValue"],
+            "updated trace replacement"
+        );
+        let read = crate::langfuse::request(
+            &store,
+            &json!({
+                "procedure":"events.scoresForTrace",
+                "input":{"projectId":"local","traceId":"trace"},
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["data"][0]["projectId"], "local");
+        assert_eq!(read["data"][0]["id"], "trace-fix");
+        assert!(read["data"][0]["observationId"].is_null());
+        assert_eq!(
+            read["data"][0]["longStringValue"],
             "updated trace replacement"
         );
 
