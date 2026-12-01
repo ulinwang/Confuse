@@ -4,13 +4,14 @@ mod kimi;
 mod normalize;
 
 pub use discover::{Discovery, Installation};
+pub(crate) use kimi::migrate_tool_ids as migrate_kimi_tool_ids;
 
 use crate::{
     model::{Record, iso, now_ns},
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
-use normalize::Session;
+use normalize::{KimiTool, Session};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,7 +27,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
-const KIMI_HISTORY_VERSION: u8 = 2;
+const KIMI_HISTORY_VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -138,6 +139,7 @@ struct Counts {
 struct Batch {
     records: Vec<Record>,
     kimi_replacements: BTreeMap<String, usize>,
+    kimi_tools: BTreeMap<usize, KimiTool>,
 }
 
 struct Candidate {
@@ -470,6 +472,9 @@ impl Collector {
                                 batch.kimi_replacements.insert(alias, index);
                             }
                         }
+                        if let Some(tool) = normalized.kimi_tool {
+                            batch.kimi_tools.insert(batch.records.len(), tool);
+                        }
                         batch.records.push(record);
                     }
                 }
@@ -479,11 +484,11 @@ impl Collector {
             if processed >= ROWS_PER_TRANSACTION && !capture_baseline {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
-                self.commit(project, source, file, &cursor, &batch, replay)?;
+                counts.records += self.commit(project, source, file, &cursor, &batch, replay)?;
                 counts.replayed |= std::mem::take(&mut replay);
-                counts.records += batch.records.len();
                 batch.records.clear();
                 batch.kimi_replacements.clear();
+                batch.kimi_tools.clear();
                 processed = 0;
             }
         }
@@ -493,8 +498,7 @@ impl Collector {
             // A rewrite with fewer complete rows is ambiguous. Retain the logical watermark.
             counts.skipped += 1;
         }
-        self.commit(project, source, file, &cursor, &batch, replay)?;
-        counts.records += batch.records.len();
+        counts.records += self.commit(project, source, file, &cursor, &batch, replay)?;
         counts.replayed |= replay;
         Ok(())
     }
@@ -507,7 +511,7 @@ impl Collector {
         cursor: &Cursor,
         batch: &Batch,
         replay: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let agent = source.selection.agent.id();
         let root = source.selection.root.to_string_lossy();
         self.store.transaction(|tx| {
@@ -521,7 +525,7 @@ impl Collector {
                 .optional()?
                 .unwrap_or(false);
             if !active {
-                return Ok(());
+                return Ok(0);
             }
             if replay {
                 tx.execute(
@@ -529,18 +533,31 @@ impl Collector {
                     params![project, agent, root],
                 )?;
             }
-            if source.selection.agent == Agent::Codex {
-                codex::write_records(tx, project, &batch.records)?;
-            } else {
-                Store::write_records(tx, project, &batch.records)?;
-                if !batch.kimi_replacements.is_empty() {
+            let records = match source.selection.agent {
+                Agent::Codex => {
+                    codex::write_records(tx, project, &batch.records)?;
+                    batch.records.len()
+                }
+                Agent::KimiCode => {
+                    let records = kimi::write_records(
+                        tx,
+                        project,
+                        &batch.records,
+                        &batch.kimi_tools,
+                        source.selection.history,
+                    )?;
                     let replacements = batch
                         .kimi_replacements
                         .iter()
                         .map(|(id, &i)| (id.as_str(), &batch.records[i]));
                     kimi::reconcile_generations(tx, project, replacements)?;
+                    records
                 }
-            }
+                _ => {
+                    Store::write_records(tx, project, &batch.records)?;
+                    batch.records.len()
+                }
+            };
             tx.execute(
                 "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(project,agent,root,stream) DO UPDATE SET data=excluded.data",
@@ -552,7 +569,7 @@ impl Collector {
                     serde_json::to_string(cursor)?
                 ],
             )?;
-            Ok(())
+            Ok(records)
         })
     }
 }

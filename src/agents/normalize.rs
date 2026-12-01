@@ -56,12 +56,26 @@ struct Event {
     cost: Value,
     metadata: Value,
     error: Option<String>,
+    kimi_tool: Option<KimiToolKind>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KimiToolKind {
+    Call,
+    Result,
+    Mirror,
+}
+
+pub(super) struct KimiTool {
+    pub(super) kind: KimiToolKind,
+    pub(super) legacy_id: String,
 }
 
 pub(super) struct NormalizedRecord {
     pub record: Record,
     pub identified_kimi_generation: bool,
     pub observation_alias: Option<String>,
+    pub kimi_tool: Option<KimiTool>,
 }
 
 impl Session {
@@ -161,7 +175,7 @@ impl Session {
         let turn = event
             .turn
             .or_else(|| {
-                if event.role == "user" {
+                if event.role == "user" || event.kimi_tool.is_some() {
                     None
                 } else {
                     event
@@ -178,10 +192,21 @@ impl Session {
                     self.turn.clone()
                 }
             });
-        if agent != Agent::Codex || event.metadata["toolResult"] != true || self.turn.is_empty() {
+        let late_result = if kimi_wire
+            && matches!(
+                event.kimi_tool,
+                Some(KimiToolKind::Result | KimiToolKind::Mirror)
+            ) {
+            self.kimi_wire
+                .latest_turn()
+                .is_some_and(|current| current != turn)
+        } else {
+            agent == Agent::Codex && event.metadata["toolResult"] == true
+        };
+        if !late_result || self.turn.is_empty() {
             self.turn = turn.clone();
         }
-        if event.role != "turn_end" {
+        if event.role != "turn_end" && event.kimi_tool.is_none() {
             self.entry_turns.insert(id.clone(), turn.clone());
         }
         if event.role == "user" {
@@ -205,13 +230,28 @@ impl Session {
         let scope = if kimi_wire { fallback_id } else { session };
         let session_id = format!("{}:{session}", agent.id());
         let trace_id = stable_id(&[agent.id(), scope, &turn], 16);
-        let observation_id = stable_id(&[agent.id(), scope, &id], 8);
+        let legacy_id = stable_id(&[agent.id(), scope, &id], 8);
+        let observation_id = if event.kimi_tool.is_some() {
+            super::kimi::tool_id(&trace_id, &legacy_id)
+        } else {
+            legacy_id.clone()
+        };
         let observation_alias = event
             .observation_alias
             .map(|alias| stable_id(&[agent.id(), scope, &alias], 8));
         let parent = event
             .parent
-            .map(|value| stable_id(&[agent.id(), scope, &value], 8))
+            .map(|value| {
+                let id = stable_id(&[agent.id(), scope, &value], 8);
+                if matches!(
+                    event.kimi_tool,
+                    Some(KimiToolKind::Result | KimiToolKind::Mirror)
+                ) {
+                    super::kimi::tool_id(&trace_id, &id)
+                } else {
+                    id
+                }
+            })
             .or_else(|| (agent == Agent::Codex).then(|| super::codex::turn_span_id(&trace_id)));
         let label = event.label.unwrap_or_else(|| match event.role {
             "user" => "User message".to_owned(),
@@ -285,6 +325,7 @@ impl Session {
             },
             identified_kimi_generation,
             observation_alias,
+            kimi_tool: event.kimi_tool.map(|kind| KimiTool { kind, legacy_id }),
         })
     }
 
@@ -528,6 +569,11 @@ impl Session {
                 let id = string(payload, "tool_call_id").or_else(|| string(payload, "id"));
                 Some(Event {
                     role: "tool",
+                    kimi_tool: Some(if kind == "ToolResult" {
+                        KimiToolKind::Result
+                    } else {
+                        KimiToolKind::Call
+                    }),
                     id: id.as_ref().map(|id| format!("{kind}:{id}")),
                     parent: if kind == "ToolResult" {
                         id.map(|id| format!("ToolCall:{id}"))

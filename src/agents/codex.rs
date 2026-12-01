@@ -308,7 +308,7 @@ fn move_tool_result(
     } else {
         Store::write_observation(tx, project, &obs.trace_id, obs)?;
     }
-    Store::remove_moved_observation(tx, project, old_trace, &obs.id, obs)?;
+    Store::remove_moved_observation(tx, project, (old_trace, &obs.id), (&obs.trace_id, &obs.id))?;
     Ok(true)
 }
 

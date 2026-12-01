@@ -580,7 +580,141 @@ mod tests {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn trace_deletion_preserves_media_moved_to_another_trace() {
+        use crate::model::{Observation, Record, Trace};
+        let content = b"moved-media";
+        let project = crate::store::DEFAULT_PROJECT;
+        for bulk in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("legacy.sqlite");
+            let store = Store::open(&path).unwrap();
+            store
+                .ingest(
+                    project,
+                    &[
+                        Record {
+                            trace: Trace {
+                                id: "old".to_owned(),
+                                ..Default::default()
+                            },
+                            observation: None,
+                            root: false,
+                        },
+                        Record {
+                            trace: Trace {
+                                id: "new".to_owned(),
+                                ..Default::default()
+                            },
+                            observation: Some(Observation {
+                                id: "moved".to_owned(),
+                                trace_id: "new".to_owned(),
+                                ..Default::default()
+                            }),
+                            root: false,
+                        },
+                    ],
+                )
+                .unwrap();
+            store
+                .transaction(|tx| {
+                    tx.execute_batch(
+                        "DROP TRIGGER delete_trace_media;
+                     CREATE TRIGGER delete_trace_media AFTER DELETE ON traces
+                     BEGIN DELETE FROM media WHERE project=old.project AND trace=old.id; END;
+                     DELETE FROM settings WHERE key='store:observation-relocations';",
+                    )?;
+                    tx.execute(
+                    "INSERT INTO media(project,id,trace,mime,size,digest,grant,expires_ns,bytes)
+                     VALUES(?1,'attachment','old','image/png',?2,'digest','upload',?3,?4),
+                           (?1,'old-only','old','image/png',?2,'digest','old-upload',?3,?4)",
+                    params![project, content.len() as i64, i64::MAX, content],
+                )?;
+                    tx.execute(
+                    "INSERT INTO media_trace_links VALUES(?1,'attachment','new','moved','output'),
+                                                         (?1,'attachment','old','','input')",
+                    [project],
+                )?;
+                    tx.execute(
+                        "INSERT INTO media_read_grants VALUES('original',?1,'attachment',?2)",
+                        params![project, i64::MAX],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            drop(store);
+
+            let store = Store::open(&path).unwrap();
+            let app = crate::api::router(store.clone());
+            if bulk {
+                let response = request(
+                    &store,
+                    &json!({"procedure":"traces.deleteMany",
+                    "input":{"projectId":project,"traceIds":["old"]}}),
+                )
+                .await
+                .unwrap();
+                assert!(response.get("error").is_none(), "{response}");
+            } else {
+                let key = store.create_key(project, "sdk").unwrap();
+                let auth = STANDARD.encode(format!("{}:{}", key.public_key, key.secret_key));
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::delete("/api/public/traces/old")
+                            .header("authorization", format!("Basic {auth}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            assert!(store.trace(project, "old").unwrap().is_none());
+            assert!(media_by_id(&store, project, &json!({"mediaId":"old-only"})).is_err());
+            assert_eq!(
+                trace_media(&store, project, &json!({"traceId":"old"})).unwrap(),
+                json!([])
+            );
+            let rows = trace_media(
+                &store,
+                project,
+                &json!({"traceId":"new","observationId":"moved"}),
+            )
+            .unwrap();
+            assert_eq!(rows[0]["mediaId"], "attachment");
+            let grant = rows[0]["url"].as_str().unwrap().rsplit('/').next().unwrap();
+            for grant in ["original", grant] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/media-object/{grant}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    to_bytes(response.into_body(), 128).await.unwrap().as_ref(),
+                    content
+                );
+            }
+            assert!(store.delete_trace(project, "new").unwrap());
+            let response = app
+                .oneshot(
+                    Request::get("/media-object/original")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
 
     #[tokio::test]
     async fn signed_media_is_read_only_and_scoped_to_its_trace_and_observation() {

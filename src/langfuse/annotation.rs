@@ -1,4 +1,4 @@
-use super::{comments::object_exists, fail, tracing::paginate};
+use super::{comments::resolve_object_id, fail, tracing::paginate};
 use crate::{
     desktop::required,
     model::{iso, now_ns, parse_time},
@@ -228,14 +228,16 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             {
                 bail!("Select 1 to 1000 items to add to the annotation queue");
             }
-            for id in &ids {
-                if !object_exists(store, project, kind, id)? {
-                    return Err(fail("NOT_FOUND", "Annotation target not found"));
-                }
-            }
-            let count = ids.len();
+            let resolved = ids
+                .iter()
+                .map(|id| {
+                    resolve_object_id(store, project, kind, id)?
+                        .ok_or_else(|| fail("NOT_FOUND", "Annotation target not found"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let count = resolved.len();
             store.transaction(|tx| {
-                for id in ids {
+                for id in resolved {
                     Store::write_resource(tx,project,ITEMS,json!({
                         "queueId":queue["id"],"objectType":kind,"objectId":id,"status":"PENDING",
                         "completedAt":null,"annotatorUserId":null,"lockedAt":null,"lockedByUserId":null,

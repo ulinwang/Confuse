@@ -9,10 +9,8 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
     match name {
         "comments.create" => {
             let kind = required(input, "objectType")?;
-            let id = required(input, "objectId")?;
-            if !object_exists(store, project, kind, id)? {
-                return Err(fail("NOT_FOUND", "Comment target not found"));
-            }
+            let id = resolve_object_id(store, project, kind, required(input, "objectId")?)?
+                .ok_or_else(|| fail("NOT_FOUND", "Comment target not found"))?;
             let content = required(input, "content")?;
             if content.len() > 50_000 {
                 bail!("Comment is too long");
@@ -118,10 +116,19 @@ pub(super) fn counts(rows: &[Value]) -> Value {
     json!(counts.into_iter().collect::<Vec<_>>())
 }
 
-pub(super) fn object_exists(store: &Store, project: &str, kind: &str, id: &str) -> Result<bool> {
-    Ok(match kind {
+pub(super) fn resolve_object_id(
+    store: &Store,
+    project: &str,
+    kind: &str,
+    id: &str,
+) -> Result<Option<String>> {
+    let exists = match kind {
         "TRACE" => store.trace(project, id)?.is_some(),
-        "OBSERVATION" => store.observation(project, id)?.is_some(),
+        "OBSERVATION" => {
+            return Ok(store
+                .observation(project, id)?
+                .map(|observation| observation.id));
+        }
         "SESSION" => {
             store
                 .traces(
@@ -141,5 +148,6 @@ pub(super) fn object_exists(store: &Store, project: &str, kind: &str, id: &str) 
         "DATASET_ITEM" => store.resource(project, "dataset-items", id)?.is_some(),
         "SCORE" => store.score(project, id)?.is_some(),
         _ => bail!("Unknown comment target"),
-    })
+    };
+    Ok(exists.then(|| id.to_owned()))
 }

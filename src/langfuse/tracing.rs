@@ -235,7 +235,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             let item = if id == format!("t-{trace}") {
                 store.trace(project, trace)?.as_ref().map(trace_observation)
             } else {
-                observation(store, project, trace, id)?
+                store.find_observation(project, Some(trace), id)?
             };
             let row = item.ok_or_else(|| fail("NOT_FOUND", "Observation not found"))?;
             let mut data = observation_wire(&row, project, true);

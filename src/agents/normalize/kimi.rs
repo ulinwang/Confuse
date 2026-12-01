@@ -1,6 +1,7 @@
-use super::{Event, Session, string};
+use super::{Event, KimiToolKind, Session, string};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const MAX_OUTPUT: usize = 512_000;
 
@@ -15,10 +16,22 @@ pub(super) enum Capture {
 pub(super) struct Wire {
     turn: Option<String>,
     #[serde(default)]
+    last_turn: Option<String>,
+    #[serde(default)]
+    loop_turns: BTreeMap<String, String>,
+    #[serde(default)]
+    tool_calls: BTreeMap<String, WireCall>,
+    #[serde(default)]
     prompt: Option<String>,
     step: Option<Step>,
     #[serde(default = "unknown_history")]
     skipped_history: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct WireCall {
+    id: String,
+    turn: String,
 }
 
 fn unknown_history() -> bool {
@@ -50,11 +63,15 @@ impl Session {
         self.kimi_wire.skipped_history |= !emit;
         match line["type"].as_str()? {
             "agent.turn.started" => {
-                self.kimi_wire = Wire {
-                    turn: string(line, "turnId"),
-                    skipped_history: self.kimi_wire.skipped_history,
-                    ..Default::default()
-                };
+                let turn = string(line, "turnId");
+                let wire = &mut self.kimi_wire;
+                wire.turn.clone_from(&turn);
+                if let Some(turn) = &turn {
+                    wire.loop_turns.insert(turn.clone(), turn.clone());
+                }
+                wire.last_turn = Some(turn.unwrap_or_else(|| format!("started:{index}")));
+                wire.prompt = None;
+                wire.step = None;
                 None
             }
             "turn.prompt" => {
@@ -63,7 +80,9 @@ impl Session {
                     .or_else(|| self.kimi_wire.turn.clone())
                     .unwrap_or_else(|| format!("prompt:{prompt}"));
                 let prompt = format!("prompt:{prompt}");
+                self.kimi_wire.loop_turns.insert(turn.clone(), turn.clone());
                 self.kimi_wire.turn = Some(turn.clone());
+                self.kimi_wire.last_turn = Some(turn.clone());
                 self.kimi_wire.prompt = emit.then(|| prompt.clone());
                 self.kimi_wire.step = None;
                 emit.then(|| Event {
@@ -77,13 +96,14 @@ impl Session {
             "turn.ended" | "agent.turn.ended" => {
                 let prompt = self.kimi_wire.prompt.take();
                 let turn = self.kimi_wire.turn.take()?;
+                self.kimi_wire.last_turn = Some(turn.clone());
                 (emit && (prompt.is_some() || self.turn == turn)).then_some(Event {
                     role: "turn_end",
                     turn: Some(turn),
                     ..Default::default()
                 })
             }
-            "context.append_loop_event" => self.kimi_loop(&line["event"], time, capture),
+            "context.append_loop_event" => self.kimi_loop(&line["event"], index, time, capture),
             _ if !emit => None,
             "llm.request" if line["kind"] == "loop" => {
                 self.model = string(line, "model").or_else(|| self.model.clone());
@@ -98,17 +118,27 @@ impl Session {
             "agent.message.appended" => self.kimi_message(
                 &line["message"]["message"],
                 &line["message"]["meta"],
+                line,
+                index,
                 false,
                 capture,
             ),
-            "context.append_message" if self.kimi_wire.turn.is_none() => {
-                self.kimi_message(&line["message"], &Value::Null, true, capture)
+            "context.append_message"
+                if self.kimi_wire.turn.is_none() || line["message"]["role"] == "tool" =>
+            {
+                self.kimi_message(&line["message"], &Value::Null, line, index, true, capture)
             }
             _ => None,
         }
     }
 
-    fn kimi_loop(&mut self, event: &Value, time: i64, capture: Capture) -> Option<Event> {
+    fn kimi_loop(
+        &mut self,
+        event: &Value,
+        index: u64,
+        time: i64,
+        capture: Capture,
+    ) -> Option<Event> {
         let emit = capture != Capture::Baseline;
         // Loop events can use an internal turn ID that differs from turn.prompt.
         let turn = self
@@ -119,6 +149,9 @@ impl Session {
             .or_else(|| (!self.turn.is_empty()).then(|| self.turn.clone()));
         match event["type"].as_str()? {
             "step.begin" => {
+                if let Some(turn) = &turn {
+                    self.kimi_wire.remember_loop_turn(event, turn);
+                }
                 self.kimi_wire.turn = turn.clone();
                 self.kimi_wire.step = Some(Step {
                     id: string(event, "uuid")?,
@@ -154,30 +187,62 @@ impl Session {
                 }
                 step.generation(self.model.clone())
             }
-            // Baseline reads retain the turn and step IDs without importing content or usage.
-            _ if !emit => None,
             "tool.call" => {
                 let id = string(event, "toolCallId")?;
+                let uuid = string(event, "uuid");
+                let turn = self.kimi_tool_turn(string(event, "turnId"), index);
+                self.kimi_wire.remember_loop_turn(event, &turn);
+                if let Some(uuid) = &uuid {
+                    self.kimi_wire.tool_calls.insert(
+                        uuid.clone(),
+                        WireCall {
+                            id: id.clone(),
+                            turn: turn.clone(),
+                        },
+                    );
+                }
+                if !emit {
+                    return None;
+                }
                 let parent = string(event, "stepUuid")
                     .map(|uuid| format!("step:{uuid}"))
-                    .filter(|id| self.entry_turns.contains_key(id))
-                    .or_else(|| self.kimi_wire.prompt.clone());
+                    .filter(|id| self.entry_turns.get(id) == Some(&turn))
+                    .or_else(|| {
+                        self.kimi_wire
+                            .prompt
+                            .clone()
+                            .filter(|id| self.entry_turns.get(id) == Some(&turn))
+                    });
                 Some(Event {
                     role: "tool",
+                    kimi_tool: Some(KimiToolKind::Call),
                     id: Some(format!("tool-call:{id}")),
-                    turn,
+                    turn: Some(turn),
                     parent,
                     label: string(event, "name"),
                     input: event.get("args").or_else(|| event.get("argsRaw")).cloned(),
-                    metadata: json!({"toolCallId":id}),
+                    metadata: json!({"toolCallId":id,"toolCallUuid":uuid}),
                     ..Default::default()
                 })
             }
-            "tool.result" => Some(self.kimi_tool_result(
-                &string(event, "toolCallId")?,
-                event["result"]["output"].clone(),
-                event["result"]["isError"] == true,
-            )),
+            "tool.result" if emit => {
+                let id = string(event, "toolCallId")?;
+                let parent_uuid = string(event, "parentUuid");
+                let turn = self.kimi_result_turn(
+                    &id,
+                    parent_uuid.as_deref(),
+                    string(event, "turnId"),
+                    index,
+                );
+                Some(tool_result(
+                    &id,
+                    turn,
+                    parent_uuid,
+                    event["result"]["output"].clone(),
+                    event["result"]["isError"] == true,
+                    KimiToolKind::Result,
+                ))
+            }
             _ => None,
         }
     }
@@ -186,18 +251,24 @@ impl Session {
         &mut self,
         message: &Value,
         meta: &Value,
+        envelope: &Value,
+        index: u64,
         context: bool,
         capture: Capture,
     ) -> Option<Event> {
         match message["role"].as_str()? {
             // Agent messages mirror turn.prompt. Context-only streams can have
             // genuine user messages as well as injected context with role "user".
-            "user" if context && message["origin"]["kind"] == "user" => Some(Event {
-                role: "user",
-                id: string(message, "id"),
-                content: text_content(&message["content"]),
-                ..Default::default()
-            }),
+            "user" if context && message["origin"]["kind"] == "user" => {
+                let id = string(message, "id");
+                self.kimi_wire.last_turn = id.clone().or_else(|| Some(index.to_string()));
+                Some(Event {
+                    role: "user",
+                    id,
+                    content: text_content(&message["content"]),
+                    ..Default::default()
+                })
+            }
             "assistant" => {
                 let id = string(meta, "messageId").or_else(|| string(message, "id"));
                 let model = string(&meta["model"], "model").or_else(|| self.model.clone());
@@ -239,54 +310,85 @@ impl Session {
             }
             "tool" => {
                 let id = string(message, "toolCallId")?;
-                let turn = self
-                    .kimi_wire
-                    .turn
-                    .as_ref()
-                    .or_else(|| (!self.turn.is_empty()).then_some(&self.turn));
-                if turn.is_some_and(|turn| {
-                    self.entry_turns.get(&format!("tool-result:{id}")) == Some(turn)
-                }) {
-                    return None;
-                }
-                let mut result = self.kimi_tool_result(
+                let parent_uuid =
+                    string(meta, "parentUuid").or_else(|| string(message, "parentUuid"));
+                let raw_turn = string(meta, "turnId")
+                    .or_else(|| string(envelope, "turnId"))
+                    .or_else(|| string(message, "turnId"));
+                let turn = self.kimi_result_turn(&id, parent_uuid.as_deref(), raw_turn, index);
+                Some(tool_result(
                     &id,
+                    turn,
+                    parent_uuid,
                     text_content(&message["content"]),
                     message["isError"] == true,
-                );
-                if let Some(turn) = turn {
-                    result.parent = result
-                        .parent
-                        .filter(|parent| self.entry_turns.get(parent) == Some(turn));
-                    result.turn = Some(turn.clone());
-                }
-                Some(result)
+                    KimiToolKind::Mirror,
+                ))
             }
             _ => None,
         }
     }
 
-    fn kimi_tool_result(&self, id: &str, output: Value, is_error: bool) -> Event {
-        let call = format!("tool-call:{id}");
-        let parent = self.entry_turns.contains_key(&call).then_some(call);
-        Event {
-            role: "tool",
-            id: Some(format!("tool-result:{id}")),
-            turn: if parent.is_none() {
-                self.kimi_wire.turn.clone()
-            } else {
-                None
-            },
-            parent,
-            content: output,
-            metadata: json!({"toolCallId":id}),
-            error: is_error.then(|| "Tool failed".to_owned()),
-            ..Default::default()
-        }
+    fn kimi_tool_turn(&self, raw: Option<String>, index: u64) -> String {
+        let wire = &self.kimi_wire;
+        raw.as_ref()
+            .and_then(|id| wire.loop_turns.get(id).cloned())
+            .or_else(|| wire.turn.clone())
+            .or(raw)
+            .or_else(|| wire.last_turn.clone())
+            .or_else(|| (!self.turn.is_empty()).then(|| self.turn.clone()))
+            .unwrap_or_else(|| format!("tool:{index}"))
+    }
+
+    fn kimi_result_turn(
+        &self,
+        id: &str,
+        parent_uuid: Option<&str>,
+        raw_turn: Option<String>,
+        index: u64,
+    ) -> String {
+        parent_uuid
+            .and_then(|uuid| self.kimi_wire.tool_calls.get(uuid))
+            .filter(|call| call.id == id)
+            .map(|call| call.turn.clone())
+            .unwrap_or_else(|| self.kimi_tool_turn(raw_turn, index))
+    }
+}
+
+fn tool_result(
+    id: &str,
+    turn: String,
+    parent_uuid: Option<String>,
+    output: Value,
+    is_error: bool,
+    kind: KimiToolKind,
+) -> Event {
+    Event {
+        role: "tool",
+        kimi_tool: Some(kind),
+        id: Some(format!("tool-result:{id}")),
+        turn: Some(turn),
+        parent: Some(format!("tool-call:{id}")),
+        content: output,
+        metadata: json!({"toolCallId":id,"parentUuid":parent_uuid,"wireToolResult":true}),
+        error: is_error.then(|| "Tool failed".to_owned()),
+        ..Default::default()
     }
 }
 
 impl Wire {
+    pub(super) fn latest_turn(&self) -> Option<&str> {
+        self.turn.as_deref().or(self.last_turn.as_deref())
+    }
+
+    fn remember_loop_turn(&mut self, event: &Value, turn: &str) {
+        if let Some(raw_turn) = string(event, "turnId") {
+            self.loop_turns
+                .entry(raw_turn)
+                .or_insert_with(|| turn.to_owned());
+        }
+    }
+
     pub(super) fn unverified() -> Self {
         Self {
             skipped_history: true,
