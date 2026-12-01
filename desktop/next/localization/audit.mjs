@@ -306,6 +306,25 @@ export function auditLocalization(options = {}) {
     resolvedDynamicKeys.push({ ...dynamic, keyCount: declaration.keys.length });
   }
 
+  const adaptationReport = path.join(root, ".workspace/web/confuse-localization.json");
+  if (existsSync(adaptationReport)) {
+    const report = JSON.parse(readFileSync(adaptationReport, "utf8"));
+    for (const domain of report.domains) {
+      const entry = localizationDomains.find((candidate) => candidate.domain === domain.domain);
+      if (!entry) {
+        errors.push(`Adaptation report has unknown domain: ${domain.domain}`);
+        continue;
+      }
+      for (const key of domain.sourceKeys) {
+        if (![catalogs[domain.domain], catalogs.common].filter(Boolean).some((catalog) => Object.hasOwn(catalog, key))) {
+          errors.push(`Adapted source key is absent from domain/common catalogs: ${domain.domain}/${key}`);
+        } else {
+          sourceKeys.add(key);
+        }
+      }
+    }
+  }
+
   for (const [domain, catalog] of Object.entries(catalogs)) {
     for (const key of Object.keys(catalog)) {
       if (!Object.hasOwn(legacy, key) && !sourceKeys.has(key)) {
@@ -323,22 +342,6 @@ export function auditLocalization(options = {}) {
     }
     for (const owner of routeOwners) {
       if (!stagedRoutes.includes(owner.route)) errors.push(`Owned route missing from staged source: ${owner.route}`);
-    }
-  }
-  const adaptationReport = path.join(root, ".workspace/web/confuse-localization.json");
-  if (existsSync(adaptationReport)) {
-    const report = JSON.parse(readFileSync(adaptationReport, "utf8"));
-    for (const domain of report.domains) {
-      const entry = localizationDomains.find((candidate) => candidate.domain === domain.domain);
-      if (!entry) {
-        errors.push(`Adaptation report has unknown domain: ${domain.domain}`);
-        continue;
-      }
-      for (const key of domain.sourceKeys) {
-        if (![catalogs[domain.domain], catalogs.common].filter(Boolean).some((catalog) => Object.hasOwn(catalog, key))) {
-          errors.push(`Adapted source key is absent from domain/common catalogs: ${domain.domain}/${key}`);
-        }
-      }
     }
   }
 

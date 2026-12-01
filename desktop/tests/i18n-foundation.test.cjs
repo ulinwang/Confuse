@@ -448,3 +448,59 @@ test("resolved finite dynamic keys provide stale-catalog provenance", async () =
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("generated adapter reports provide validated stale-catalog provenance", async () => {
+  const { createAdapterContext } = await import(`${localization}/adapt.mjs`);
+  const { auditLocalization } = await import(`${localization}/audit.mjs`);
+  const directory = createLocalizationFixture();
+  const source = path.join(directory, "generated-source");
+  const file = path.join(source, "feature/page.tsx");
+  const catalogFile = path.join(directory, "overlay/src/confuse/i18n/catalogs/zh-CN/settings-account.json");
+  const reportFile = path.join(directory, ".workspace/web/confuse-localization.json");
+  const descriptorKey = '{count} generated "items"';
+  const descriptorOne = '{count} generated "item"';
+  const enumKey = 'Generated organization\'s "Ready"';
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    const original = `const loading = "Loading...";\nconst descriptor = { key: ${JSON.stringify(descriptorKey)}, one: ${JSON.stringify(descriptorOne)}, other: ${JSON.stringify(descriptorKey)} };\nconst label = ${JSON.stringify(enumKey)};`;
+    const transformed = `const loading = t("Loading...");\nconst descriptor = t({ key: ${JSON.stringify(descriptorKey)}, one: ${JSON.stringify(descriptorOne)}, other: ${JSON.stringify(descriptorKey)} }, { count });\nconst label = enumLabel("READY", { READY: ${JSON.stringify(enumKey)} });`;
+    writeFileSync(file, original);
+    const context = createAdapterContext({ src: source, domain: "settings-account", targets: ["feature/**"] });
+    context.replace("feature/page.tsx", original, transformed);
+    const generated = context.report();
+    assert.deepEqual(generated.sourceKeys, ["Loading...", descriptorKey, enumKey].sort());
+
+    updateJson(catalogFile, (catalog) => {
+      catalog["Loading..."] = "加载中...";
+      catalog[descriptorKey] = "{count} 个生成项";
+      catalog[enumKey] = "已就绪";
+    });
+    mkdirSync(path.dirname(reportFile), { recursive: true });
+    writeFileSync(reportFile, JSON.stringify({ domains: [generated] }));
+    const valid = auditLocalization({ root: directory });
+    assert.equal(valid.ok, true, valid.errors.join("\n"));
+
+    updateJson(catalogFile, (catalog) => {
+      catalog[descriptorKey] = "生成项";
+      catalog["Unreported generated"] = "未报告";
+    });
+    writeFileSync(reportFile, JSON.stringify({ domains: [
+      { ...generated, sourceKeys: [...generated.sourceKeys, "Missing generated"] },
+      { domain: "unknown", sourceKeys: ["Unreported generated"] },
+    ] }));
+    const invalid = auditLocalization({ root: directory });
+    for (const expected of [
+      `Placeholder mismatch: settings-account/${descriptorKey}`,
+      "Adapted source key is absent from domain/common catalogs: settings-account/Missing generated",
+      "Adaptation report has unknown domain: unknown",
+      "Stale catalog key: settings-account/Unreported generated",
+    ]) {
+      assert(invalid.errors.includes(expected), `${expected}\n${invalid.errors.join("\n")}`);
+    }
+    assert(!invalid.errors.includes("Stale catalog key: settings-account/Loading..."));
+    assert(!invalid.errors.includes(`Stale catalog key: settings-account/${descriptorKey}`));
+    assert(!invalid.errors.includes(`Stale catalog key: settings-account/${enumKey}`));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
