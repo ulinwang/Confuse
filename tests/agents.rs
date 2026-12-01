@@ -649,17 +649,29 @@ fn antigravity_history_opt_out_survives_transcript_rewrites_and_restart() {
 
 #[test]
 fn antigravity_imports_an_in_flight_step_after_connecting_without_history() {
+    check_antigravity_connection_baseline(Agent::Antigravity, "DONE", false);
+    check_antigravity_connection_baseline(Agent::AntigravityIde, "ERROR", true);
+}
+
+fn check_antigravity_connection_baseline(agent: Agent, terminal: &str, restart: bool) {
     let temp = tempdir().unwrap();
     let db = temp.path().join("test.sqlite");
     let root = temp.path().join("antigravity");
     let transcript = antigravity_log(&root.join("brain"), "transcript_full.jsonl");
     let old_reply = antigravity_step(1, "PLANNER_RESPONSE", TIME, "completed before connection");
+    let mut earlier_revision = old_reply.clone();
+    earlier_revision["status"] = json!("RUNNING");
     let old_prompt = antigravity_step(2, "USER_INPUT", TIME, "prompt before connection");
     let mut pending = antigravity_step(3, "PLANNER_RESPONSE", TIME, "in progress");
     pending["status"] = json!("RUNNING");
     lines(
         &transcript,
-        &[old_reply.clone(), old_prompt.clone(), pending.clone()],
+        &[
+            earlier_revision,
+            old_reply.clone(),
+            old_prompt.clone(),
+            pending.clone(),
+        ],
     );
 
     let store = Store::open(&db).unwrap();
@@ -668,13 +680,12 @@ fn antigravity_imports_an_in_flight_step_after_connecting_without_history() {
         .select(
             DEFAULT_PROJECT,
             &[Selection {
-                agent: Agent::Antigravity,
+                agent,
                 root,
                 history: false,
             }],
         )
         .unwrap();
-    collector.update(DEFAULT_PROJECT).unwrap();
     assert_eq!(
         store
             .observations(DEFAULT_PROJECT, None, None, 20, 0)
@@ -682,19 +693,29 @@ fn antigravity_imports_an_in_flight_step_after_connecting_without_history() {
             .1,
         0
     );
-    drop(collector);
-    drop(store);
-
-    pending["status"] = json!("DONE");
+    pending["status"] = json!(terminal);
     pending["content"] = json!("completed after connection");
     fs::write(
         &transcript,
         format!("{old_reply}\n{old_prompt}\n{pending}\n"),
     )
     .unwrap();
-    let store = Store::open(&db).unwrap();
-    let collector = Collector::new(store.clone());
+    let (store, collector) = if restart {
+        drop(collector);
+        drop(store);
+        let reopened = Store::open(&db).unwrap();
+        (reopened.clone(), Collector::new(reopened))
+    } else {
+        (store, collector)
+    };
     collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(
+        store
+            .observations(DEFAULT_PROJECT, None, None, 20, 0)
+            .unwrap()
+            .1,
+        1
+    );
 
     pending["output_tokens"] = json!(9);
     fs::write(
@@ -714,8 +735,137 @@ fn antigravity_imports_an_in_flight_step_after_connecting_without_history() {
         .trace(DEFAULT_PROJECT, &observations[0].trace_id)
         .unwrap()
         .unwrap();
-    assert_eq!(trace.output, "completed after connection");
+    if terminal == "ERROR" {
+        assert_eq!(observations[0].level, "ERROR");
+        assert!(trace.output.is_null());
+    } else {
+        assert_eq!(trace.output, "completed after connection");
+    }
     assert!(trace.input.is_null());
+}
+
+#[test]
+fn antigravity_prompt_only_snapshot_refreshes_stored_generations() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity");
+    let full = antigravity_log(&root.join("brain"), "transcript_full.jsonl");
+    let compact = antigravity_log(&root.join("brain"), "transcript.jsonl");
+    let start = parse_time(&json!(TIME)).unwrap();
+    let revised_start = start + 2_000_000_000;
+    let reply_time = iso(start + 5_000_000_000);
+    let prompt = antigravity_step(10, "USER_INPUT", TIME, "original prompt");
+    let mut reply = antigravity_step(11, "PLANNER_RESPONSE", &reply_time, "recorded reply");
+    reply["step_index"] = json!("reply-11");
+    reply["output_tokens"] = json!(9);
+    lines(&full, &[prompt, reply]);
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    let project = DEFAULT_PROJECT;
+    collector
+        .select(
+            project,
+            &[Selection {
+                agent: Agent::Antigravity,
+                root,
+                history: true,
+            }],
+        )
+        .unwrap();
+    collector.update(project).unwrap();
+    let original = store
+        .observations(project, None, Some("GENERATION"), 10, 0)
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+    store
+        .put_score(
+            project,
+            json!({"traceId":original.trace_id, "observationId":original.id, "name":"quality", "value":1}),
+        )
+        .unwrap();
+
+    fs::remove_file(full).unwrap();
+    lines(
+        &compact,
+        &[antigravity_step(
+            10,
+            "USER_INPUT",
+            &iso(revised_start),
+            "revised prompt",
+        )],
+    );
+    let sql = Connection::open(&db).unwrap();
+    let verify = || {
+        let trace = store.trace(project, &original.trace_id).unwrap().unwrap();
+        assert_eq!(trace.input, "revised prompt");
+        assert_eq!(trace.output, original.output);
+        let updated = store.observation(project, &original.id).unwrap().unwrap();
+        assert_eq!(updated.trace_id, original.trace_id);
+        assert_eq!(updated.input, trace.input);
+        assert_eq!(updated.start_ns, revised_start);
+        assert_eq!(updated.end_ns, original.end_ns);
+        assert_eq!(updated.output, original.output);
+        assert_eq!(updated.usage, original.usage);
+        let indexed_start: i64 = sql
+            .query_row(
+                "SELECT start_ns FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+                params![project, original.trace_id, original.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_start, revised_start);
+        let (scores, count) = store
+            .scores(project, Some(&original.trace_id), Some("quality"), 10, 0)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(scores[0]["observationId"], original.id);
+    };
+    collector.update(project).unwrap();
+    verify();
+
+    // An older build already saw this exact prompt revision but left its reply stale.
+    sql.execute(
+        "UPDATE observations SET start_ns=?4,data=json_set(data,'$.start_ns',?4,'$.input',json(?5))
+         WHERE project=?1 AND trace=?2 AND id=?3",
+        params![
+            project,
+            original.trace_id,
+            original.id,
+            start,
+            original.input.to_string()
+        ],
+    )
+    .unwrap();
+    sql.execute(
+        "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',4)",
+        [],
+    )
+    .unwrap();
+    collector.update(project).unwrap();
+    verify();
+
+    let mut redacted = antigravity_step(10, "USER_INPUT", &iso(revised_start), "");
+    redacted["content"] = json!([{"type":"reasoning","text":"filtered fixture"}]);
+    fs::write(&compact, format!("{redacted}\n")).unwrap();
+    collector.update(project).unwrap();
+    assert!(
+        store
+            .trace(project, &original.trace_id)
+            .unwrap()
+            .unwrap()
+            .input
+            .is_null()
+    );
+    assert!(
+        store
+            .observation(project, &original.id)
+            .unwrap()
+            .unwrap()
+            .input
+            .is_null()
+    );
 }
 
 #[test]

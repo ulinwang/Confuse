@@ -212,7 +212,9 @@ impl Desktop {
                 if selections.len() > Agent::ALL.len() {
                     bail!("Too many Agents selected");
                 }
-                collector.select(project, &selections)?;
+                let project = project.to_owned();
+                tokio::task::spawn_blocking(move || collector.select(&project, &selections))
+                    .await??;
                 if channel == "desktop.complete-onboarding" {
                     self.store.access(|conn| {
                         conn.execute(
@@ -239,7 +241,9 @@ impl Desktop {
                     .find(|s| s.selection.agent == agent && s.active)
                     .map(|source| source.selection)
                     .context("Select a session directory first")?;
-                collector.select(project, &[selection])?;
+                let project = project.to_owned();
+                tokio::task::spawn_blocking(move || collector.select(&project, &[selection]))
+                    .await??;
                 json!(true)
             }
             "notifications.list" => json!(self.store.notifications(project)?),

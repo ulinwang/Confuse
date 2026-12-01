@@ -10,10 +10,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use normalize::{Session, antigravity_step_id};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
@@ -25,7 +26,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
-const TRANSCRIPT_VERSION: u8 = 4;
+const TRANSCRIPT_VERSION: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -161,6 +162,31 @@ struct Cursor {
 }
 
 impl Cursor {
+    fn load(conn: &Connection, key: [&str; 4]) -> Result<Option<Self>> {
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM agent_cursors WHERE project=?1 AND agent=?2 AND root=?3 AND stream=?4",
+                key,
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.as_deref().map(decode).transpose()
+    }
+
+    fn save(&self, conn: &Connection, [project, agent, root, stream]: [&str; 4]) -> Result<()> {
+        conn.execute(
+            "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(project,agent,root,stream) DO UPDATE SET data=excluded.data",
+            params![project, agent, root, stream, serde_json::to_string(self)?],
+        )?;
+        Ok(())
+    }
+
+    fn merge_live_steps(&mut self, steps: BTreeSet<String>) {
+        self.caught_up &= steps.is_subset(&self.live_transcript_steps);
+        self.live_transcript_steps.extend(steps);
+    }
+
     fn excludes_transcript_step(&mut self, event: &Value, initial_ns: i64) -> bool {
         if event
             .get("created_at")
@@ -231,17 +257,46 @@ impl Collector {
 
     pub fn select(&self, project: &str, selections: &[Selection]) -> Result<()> {
         let now = now_ns();
+        let mut prepared = Vec::with_capacity(selections.len());
+        for selection in selections {
+            if !selection.root.is_absolute() {
+                bail!("Choose an absolute Agent directory");
+            }
+            let selection = Selection {
+                root: selection
+                    .root
+                    .canonicalize()
+                    .unwrap_or_else(|_| selection.root.clone()),
+                ..selection.clone()
+            };
+            let live = if selection.agent.is_antigravity() && !selection.history {
+                antigravity_connection_baseline(&selection.root)
+            } else {
+                Vec::new()
+            };
+            prepared.push((selection, live));
+        }
+        // A newly active source must already have its in-flight steps on disk.
         self.store.transaction(|tx| {
-            for selection in selections {
-                if !selection.root.is_absolute() {bail!("Choose an absolute Agent directory");}
-                let selection=Selection{root:selection.root.canonicalize().unwrap_or_else(|_|selection.root.clone()),..selection.clone()};
-                let root=selection.root.to_str().context("Agent directory must be UTF-8")?;
-                tx.execute("INSERT INTO agent_sources(project,agent,root,selection,initial_ns,pending,active)
-                    VALUES(?1,?2,?3,?4,?5,1,1) ON CONFLICT(project,agent,root)
-                    DO UPDATE SET selection=excluded.selection,pending=1,active=1",
-                    params![project,selection.agent.id(),root,serde_json::to_string(&selection)?,now])?;
-                tx.execute("UPDATE agent_sources SET active=0 WHERE project=?1 AND agent=?2 AND root<>?3",
-                    params![project,selection.agent.id(),root])?;
+            for (selection, live) in prepared {
+                let root = selection.root.to_str().context("Agent directory must be UTF-8")?;
+                let agent = selection.agent.id();
+                tx.execute(
+                    "INSERT INTO agent_sources(project,agent,root,selection,initial_ns,pending,active)
+                     VALUES(?1,?2,?3,?4,?5,1,1) ON CONFLICT(project,agent,root)
+                     DO UPDATE SET selection=excluded.selection,pending=1,active=1",
+                    params![project, agent, root, serde_json::to_string(&selection)?, now],
+                )?;
+                tx.execute(
+                    "UPDATE agent_sources SET active=0 WHERE project=?1 AND agent=?2 AND root<>?3",
+                    params![project, agent, root],
+                )?;
+                for (stream, steps) in live {
+                    let key = [project, agent, root, &stream];
+                    let mut cursor = Cursor::load(tx, key)?.unwrap_or_default();
+                    cursor.merge_live_steps(steps);
+                    cursor.save(tx, key)?;
+                }
             }
             Ok(())
         })
@@ -401,11 +456,7 @@ impl Collector {
         let agent = source.selection.agent;
         let snapshot = agent.is_antigravity();
         let root = source.selection.root.to_string_lossy();
-        let canonical = file.path.canonicalize()?;
-        if !canonical.starts_with(source.selection.root.canonicalize()?) {
-            bail!("Session path escaped its selected directory");
-        }
-        let handle = open_regular(&file.path)?;
+        let handle = open_session(&source.selection.root, &file.path)?;
         let metadata = handle.metadata()?;
         let len = metadata.len();
         let modified = metadata
@@ -414,15 +465,11 @@ impl Collector {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .and_then(|time| i64::try_from(time.as_nanos()).ok())
             .unwrap_or_default();
-        let persistent:Option<String>=self.store.access(|conn|Ok(conn.query_row(
-            "SELECT data FROM agent_cursors WHERE project=?1 AND agent=?2 AND root=?3 AND stream=?4",
-            params![project,agent.id(),root,file.key],|row|row.get(0)
-        ).optional()?))?;
-        let mut cursor: Cursor = persistent
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default();
+        let saved = self
+            .store
+            .access(|conn| Cursor::load(conn, [project, agent.id(), &root, &file.key]))?;
+        let has_cursor = saved.is_some();
+        let mut cursor = saved.unwrap_or_default();
         let same_inode = cursor.device == metadata.dev() && cursor.inode == metadata.ino();
         if same_inode
             && cursor.caught_up
@@ -432,10 +479,8 @@ impl Collector {
         {
             return Ok(());
         }
-        let capture_baseline = !snapshot
-            && persistent.is_none()
-            && !source.selection.history
-            && modified <= source.initial_ns;
+        let capture_baseline =
+            !snapshot && !has_cursor && !source.selection.history && modified <= source.initial_ns;
         let mut handle = handle;
         // Antigravity rewrites step snapshots. A byte offset can miss changes to earlier steps.
         let seekable = !snapshot
@@ -454,7 +499,7 @@ impl Collector {
         let mut observed_lines = if seekable { cursor.lines } else { 0 };
         let mut observed_bytes = if seekable { cursor.bytes } else { 0 };
         let prev_line = cursor.lines;
-        let mut position_is_prefix = !snapshot && !seekable && persistent.is_some();
+        let mut position_is_prefix = !snapshot && !seekable && has_cursor;
         if !snapshot && !seekable && !file.compressed && same_inode && cursor.bytes > len {
             cursor = Cursor::default();
             position_is_prefix = false;
@@ -470,17 +515,24 @@ impl Collector {
         }
         let mut records = Vec::new();
         let repair_transcript_links =
-            snapshot && persistent.is_some() && cursor.transcript_version < TRANSCRIPT_VERSION;
+            snapshot && has_cursor && cursor.transcript_version < TRANSCRIPT_VERSION;
         let mut line = Vec::new();
         let mut processed = 0;
         loop {
-            line.clear();
-            let amount = reader
-                .by_ref()
-                .take(MAX_LINE as u64)
-                .read_until(b'\n', &mut line);
-            let amount = match amount {
-                Ok(amount) => amount,
+            let amount = match read_session_line(&mut reader, &mut line) {
+                Ok(SessionLine::Complete(amount)) => amount,
+                Ok(SessionLine::Oversized) => {
+                    let remaining = reader.skip_until(b'\n')?;
+                    observed_bytes = observed_bytes.saturating_add((remaining + MAX_LINE) as u64);
+                    observed_lines += 1;
+                    counts.skipped += 1;
+                    continue;
+                }
+                Ok(SessionLine::End) => {
+                    cursor.caught_up = true;
+                    break;
+                }
+                Ok(SessionLine::Incomplete) => break,
                 Err(error)
                     if file.compressed
                         && matches!(
@@ -496,20 +548,6 @@ impl Collector {
                 }
                 Err(error) => return Err(error.into()),
             };
-            if amount == 0 {
-                cursor.caught_up = true;
-                break;
-            }
-            if !line.ends_with(b"\n") {
-                if amount == MAX_LINE {
-                    let remaining = reader.skip_until(b'\n')?;
-                    observed_bytes = observed_bytes.saturating_add((remaining + amount) as u64);
-                    observed_lines += 1;
-                    counts.skipped += 1;
-                    continue;
-                }
-                break;
-            }
             observed_lines += 1;
             observed_bytes += u64::try_from(amount)?;
             if position_is_prefix && observed_lines <= prev_line {
@@ -521,7 +559,7 @@ impl Collector {
                         && if snapshot {
                             cursor.excludes_transcript_step(&event, source.initial_ns)
                         } else {
-                            persistent.is_none()
+                            !has_cursor
                                 && event
                                     .get("timestamp")
                                     .or_else(|| event.get("time"))
@@ -561,9 +599,6 @@ impl Collector {
             counts.skipped += 1;
         }
         counts.records += records.len();
-        if snapshot && cursor.caught_up {
-            cursor.transcript_version = TRANSCRIPT_VERSION;
-        }
         self.commit(
             project,
             source,
@@ -586,6 +621,7 @@ impl Collector {
     ) -> Result<()> {
         let agent = source.selection.agent.id();
         let root = source.selection.root.to_string_lossy();
+        let key = [project, agent, &root, &file.key];
         self.store.transaction(|tx| {
             let active = tx
                 .query_row(
@@ -599,7 +635,24 @@ impl Collector {
             if !active {
                 return Ok(());
             }
+            let mut cursor = Cow::Borrowed(cursor);
             if source.selection.agent.is_antigravity() {
+                // A connection may have saved new live steps while this snapshot was being read.
+                let live: Option<String> = tx
+                    .query_row(
+                        "SELECT data->'$.live_transcript_steps' FROM agent_cursors
+                         WHERE project=?1 AND agent=?2 AND root=?3 AND stream=?4",
+                        key,
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(live) = live {
+                    let steps: BTreeSet<String> = decode(&live)?;
+                    if !steps.is_subset(&cursor.live_transcript_steps) {
+                        cursor.to_mut().merge_live_steps(steps);
+                    }
+                }
                 if !records.is_empty() {
                     antigravity::write_records(tx, project, records)?;
                 }
@@ -611,24 +664,81 @@ impl Collector {
                         &file.key,
                         repair_transcript_links,
                     )?;
+                    if cursor.transcript_version != TRANSCRIPT_VERSION {
+                        cursor.to_mut().transcript_version = TRANSCRIPT_VERSION;
+                    }
                 }
             } else {
                 Store::write_records(tx, project, records)?;
             }
-            tx.execute(
-                "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,?2,?3,?4,?5)
-                ON CONFLICT(project,agent,root,stream) DO UPDATE SET data=excluded.data",
-                params![
-                    project,
-                    agent,
-                    root,
-                    file.key,
-                    serde_json::to_string(cursor)?
-                ],
-            )?;
-            Ok(())
+            cursor.save(tx, key)
         })
     }
+}
+
+fn antigravity_connection_baseline(root: &Path) -> Vec<(String, BTreeSet<String>)> {
+    // The regular scan reports directory and permission errors through the source status.
+    find_antigravity_sessions(root, &mut Counts::default())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|file| {
+            let steps = in_flight_steps(root, &file.path).ok()?;
+            (!steps.is_empty()).then_some((file.key, steps))
+        })
+        .collect()
+}
+
+fn in_flight_steps(root: &Path, path: &Path) -> Result<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct StepState {
+        step_index: Value,
+        status: String,
+    }
+
+    let file = open_session(root, path)?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::new(file.take(len));
+    let mut line = Vec::new();
+    let mut steps = BTreeSet::new();
+    loop {
+        match read_session_line(&mut reader, &mut line)? {
+            SessionLine::Complete(_) => {}
+            SessionLine::Oversized => {
+                reader.skip_until(b'\n')?;
+                continue;
+            }
+            SessionLine::Incomplete | SessionLine::End => return Ok(steps),
+        }
+        let Ok(step) = serde_json::from_slice::<StepState>(&line) else {
+            continue;
+        };
+        let Some(id) = antigravity_step_id(&step.step_index) else {
+            continue;
+        };
+        if step.status == "RUNNING" {
+            steps.insert(id);
+        } else {
+            steps.remove(&id);
+        }
+    }
+}
+
+enum SessionLine {
+    Complete(usize),
+    Oversized,
+    Incomplete,
+    End,
+}
+
+fn read_session_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<SessionLine> {
+    line.clear();
+    let amount = reader.take(MAX_LINE as u64).read_until(b'\n', line)?;
+    Ok(match amount {
+        0 => SessionLine::End,
+        _ if line.ends_with(b"\n") => SessionLine::Complete(amount),
+        MAX_LINE => SessionLine::Oversized,
+        _ => SessionLine::Incomplete,
+    })
 }
 
 fn find_sessions(agent: Agent, root: &Path, counts: &mut Counts) -> Result<Vec<Candidate>> {
@@ -786,7 +896,10 @@ fn visit(root: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn open_regular(path: &Path) -> Result<File> {
+fn open_session(root: &Path, path: &Path) -> Result<File> {
+    if !path.canonicalize()?.starts_with(root.canonicalize()?) {
+        bail!("Session path escaped its selected directory");
+    }
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -848,5 +961,65 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::DEFAULT_PROJECT;
+
+    #[test]
+    fn stale_scan_keeps_the_new_connection_baseline_and_replays() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profile");
+        let logs = root.join("brain/conversation/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let store = Store::open(temp.path().join("test.sqlite")).unwrap();
+        let collector = Collector::new(store.clone());
+        let project = DEFAULT_PROJECT;
+        let selections = [Selection {
+            agent: Agent::Antigravity,
+            root,
+            history: false,
+        }];
+        collector.select(project, &selections).unwrap();
+        let source = collector.sources(project).unwrap().pop().unwrap();
+        let root = &source.selection.root;
+        let stale = Cursor {
+            caught_up: true,
+            transcript_version: TRANSCRIPT_VERSION - 1,
+            ..Cursor::default()
+        };
+        fs::write(
+            logs.join("transcript.jsonl"),
+            "{\"step_index\":3,\"status\":\"RUNNING\"}\n",
+        )
+        .unwrap();
+        collector.select(project, &selections).unwrap();
+        let file = find_antigravity_sessions(root, &mut Counts::default())
+            .unwrap()
+            .pop()
+            .unwrap();
+        collector
+            .commit(project, &source, &file, &stale, &[], true)
+            .unwrap();
+        let saved = store
+            .access(|conn| {
+                Cursor::load(
+                    conn,
+                    [
+                        project,
+                        source.selection.agent.id(),
+                        root.to_str().unwrap(),
+                        &file.key,
+                    ],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert!(saved.live_transcript_steps.contains("3"));
+        assert!(!saved.caught_up);
+        assert_eq!(saved.transcript_version, stale.transcript_version);
     }
 }
