@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCoverageManifest } from "./coverage-manifest.mjs";
 import { localizationDomains, routeAliases, routeRedirects, routeOwners } from "./manifest.mjs";
 import { ownersForStagedFile, requiredSharedTargets } from "./ownership.mjs";
-import { collectRouteCoverage, dynamicDeclarationKeys, evaluateRouteCoverage } from "./route-coverage.mjs";
+import { collectRouteCoverage, dynamicDeclarationKeys, evaluateRouteCoverage, parseLocalizationSource } from "./route-coverage.mjs";
 
 const expectedOwnerCounts = {
   home: 1,
@@ -110,6 +110,7 @@ function extractSourceKeys(root) {
   const literal = [];
   const dynamic = new Map();
   const callSitePlaceholders = [];
+  const invalid = [];
   const files = localizationDomains.map((entry) => ({
     domain: entry.domain,
     file: path.join(root, "localization/adapters", `${entry.domain}.mjs`),
@@ -120,33 +121,31 @@ function extractSourceKeys(root) {
   }
   for (const { domain, file, scoped } of files) {
     if (!existsSync(file)) continue;
-    const source = readFileSync(file, "utf8");
-    for (const match of source.matchAll(/\bt\(\s*(["'])((?:\\.|(?!\1).)*)\1/g)) {
-      const key = match[2];
-      if (!key.includes("${")) literal.push({ domain, key, file, scoped });
-    }
-    for (const match of source.matchAll(/\bt\(\s*([A-Za-z_$][\w$]*(?:\.[\w$]+)?)/g)) {
-      const expression = match[1];
-      const call = source.slice(match.index, source.indexOf(")", match.index) + 1);
-      const finiteKeys = [...call.matchAll(/\?\s*["']([^"']+)["']\s*:\s*["']([^"']+)["']/g)]
-        .flatMap((item) => [item[1], item[2]]);
-      if (finiteKeys.length) {
-        for (const key of finiteKeys) literal.push({ domain, key, file, scoped });
-      } else {
-        dynamic.set(`${file}:${expression}`, { domain, expression, file: path.basename(file) });
+    const pending = [readFileSync(file, "utf8")];
+    const parsed = new Set();
+    while (pending.length) {
+      const text = pending.pop();
+      if (parsed.has(text)) continue;
+      parsed.add(text);
+      const analysis = parseLocalizationSource(file, text);
+      pending.push(...analysis.literals);
+      for (const call of analysis.calls) {
+        if (call.invalid) invalid.push({ domain, file, message: call.invalid });
+        if (call.dynamic) {
+          dynamic.set(`${file}:${call.dynamic}`, { domain, expression: call.dynamic, file: path.basename(file) });
+          continue;
+        }
+        if (typeof call.key !== "string") continue;
+        literal.push({ domain, key: call.key, file, scoped });
+        if (call.substitutions) {
+          callSitePlaceholders.push({
+            domain, key: call.key, forms: call.forms ?? [call.key], values: call.substitutions, file,
+          });
+        }
       }
     }
-    for (const match of source.matchAll(/\bt\(\s*(["'])((?:\\.|(?!\1).)*)\1\s*,\s*\{([^}]*)\}/g)) {
-      const key = match[2];
-      if (key.includes("${")) continue;
-      callSitePlaceholders.push({
-        domain, key, file,
-        values: [...new Set(match[3].split(",").map((part) =>
-          part.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(?::|$)/)?.[1]).filter(Boolean))].sort(),
-      });
-    }
   }
-  return { literal, dynamic: [...dynamic.values()], callSitePlaceholders };
+  return { literal, dynamic: [...dynamic.values()], callSitePlaceholders, invalid };
 }
 
 export function auditLocalization(options = {}) {
@@ -267,18 +266,21 @@ export function auditLocalization(options = {}) {
       errors.push(`Missing catalog key for ${item.domain}: ${item.key}`);
     }
   }
+  for (const call of source.invalid) {
+    errors.push(`${call.message} for ${call.domain} in ${path.basename(call.file)}`);
+  }
   for (const call of source.callSitePlaceholders) {
-    if (placeholders(call.key).join("\0") !== call.values.join("\0")) {
+    const expected = [...new Set(call.forms.flatMap((form) => placeholders(form)))].sort();
+    if (expected.join("\0") !== call.values.join("\0")) {
       errors.push(`Call-site placeholder mismatch for ${call.key} in ${path.basename(call.file)}`);
     }
-  }
-  for (const [domain, catalog] of Object.entries(catalogs)) {
-    for (const key of Object.keys(catalog)) {
-      if (!Object.hasOwn(legacy, key) && !source.literal.some((item) => item.key === key)) {
-        errors.push(`Stale catalog key: ${domain}/${key}`);
+    for (const form of call.forms) {
+      if (placeholders(form).join("\0") !== expected.join("\0")) {
+        errors.push(`Descriptor placeholder mismatch for ${call.key} in ${path.basename(call.file)}`);
       }
     }
   }
+  const sourceKeys = new Set(source.literal.map((item) => item.key));
   const dynamicRules = localizationDomains.flatMap((entry) => entry.coverage.dynamicKeys ?? []);
   const resolvedDynamicKeys = [];
   const unresolvedDynamicKeys = [];
@@ -298,22 +300,12 @@ export function auditLocalization(options = {}) {
       continue;
     }
     for (const key of declaration.keys) {
+      sourceKeys.add(key);
       if (!keyOwners.has(key)) errors.push(`Dynamic key is absent from catalogs: ${dynamic.domain}/${key}`);
     }
     resolvedDynamicKeys.push({ ...dynamic, keyCount: declaration.keys.length });
   }
 
-  const stagedCatalog = path.join(root, ".workspace/web/confuse-upstream.json");
-  if (existsSync(stagedCatalog)) {
-    const staged = JSON.parse(readFileSync(stagedCatalog, "utf8"));
-    const stagedRoutes = Object.keys(staged.entries).filter((file) => !file.startsWith("_"));
-    for (const route of stagedRoutes) {
-      if (!routeOwners.some((owner) => owner.route === route)) errors.push(`Unowned staged route: ${route}`);
-    }
-    for (const owner of routeOwners) {
-      if (!stagedRoutes.includes(owner.route)) errors.push(`Owned route missing from staged source: ${owner.route}`);
-    }
-  }
   const adaptationReport = path.join(root, ".workspace/web/confuse-localization.json");
   if (existsSync(adaptationReport)) {
     const report = JSON.parse(readFileSync(adaptationReport, "utf8"));
@@ -326,8 +318,30 @@ export function auditLocalization(options = {}) {
       for (const key of domain.sourceKeys) {
         if (![catalogs[domain.domain], catalogs.common].filter(Boolean).some((catalog) => Object.hasOwn(catalog, key))) {
           errors.push(`Adapted source key is absent from domain/common catalogs: ${domain.domain}/${key}`);
+        } else {
+          sourceKeys.add(key);
         }
       }
+    }
+  }
+
+  for (const [domain, catalog] of Object.entries(catalogs)) {
+    for (const key of Object.keys(catalog)) {
+      if (!Object.hasOwn(legacy, key) && !sourceKeys.has(key)) {
+        errors.push(`Stale catalog key: ${domain}/${key}`);
+      }
+    }
+  }
+
+  const stagedCatalog = path.join(root, ".workspace/web/confuse-upstream.json");
+  if (existsSync(stagedCatalog)) {
+    const staged = JSON.parse(readFileSync(stagedCatalog, "utf8"));
+    const stagedRoutes = Object.keys(staged.entries).filter((file) => !file.startsWith("_"));
+    for (const route of stagedRoutes) {
+      if (!routeOwners.some((owner) => owner.route === route)) errors.push(`Unowned staged route: ${route}`);
+    }
+    for (const owner of routeOwners) {
+      if (!stagedRoutes.includes(owner.route)) errors.push(`Owned route missing from staged source: ${owner.route}`);
     }
   }
 

@@ -165,6 +165,36 @@ async function withDynamicRules(rules, run) {
   }
 }
 
+async function withReviewedIgnores(rules, run) {
+  const { localizationDomains } = await import("../next/localization/manifest.mjs");
+  const home = localizationDomains.find((entry) => entry.domain === "home");
+  const previous = home.coverage.reviewedIgnores;
+  home.coverage.reviewedIgnores = rules;
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete home.coverage.reviewedIgnores;
+    else home.coverage.reviewedIgnores = previous;
+  }
+}
+
+test("isolated fixtures exempt unrelated ignores but reject stale ignores in their closure", async () => {
+  const files = [{ file: "fixture.tsx", owners: ["home"], candidates: [], calls: [] }];
+  const catalogs = { home: {}, common: {} };
+  const unrelated = [{
+    file: "packages/shared/src/domain/home-dashboard.ts",
+    text: "Overview of traces, costs, scores, usage, and latencies in this project. Shown on the project home page.",
+    kind: "property:description",
+    reason: "managed-template",
+  }];
+  const isolated = await withReviewedIgnores(unrelated, () => evaluate(files, catalogs));
+  assert.deepEqual(isolated.errors, []);
+
+  const stale = [{ file: "fixture.tsx", text: "Removed source text", reason: "technical-value" }];
+  const result = await withReviewedIgnores(stale, () => evaluate(files, catalogs));
+  assert(result.errors.includes("Stale reviewed-ignore: home/fixture.tsx/Removed source text"));
+});
+
 test("strict rejects empty, unbounded and expressionless dynamic declarations", async () => {
   const analysis = await analyzed(`const { t } = useDesktopLocale("evaluators"); t(serverValue);`);
   const files = [{ file: "fixture.tsx", owners: ["evaluators"], candidates: [], calls: analysis.calls }];
