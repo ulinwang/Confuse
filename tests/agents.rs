@@ -907,10 +907,8 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
     let db = temp.path().join("test.sqlite");
     let root = temp.path().join("antigravity-ide");
     let transcript = antigravity_log(&root.join("brain"), "transcript.jsonl");
-    lines(
-        &transcript,
-        &[antigravity_step(10, "USER_INPUT", TIME, "old prompt")],
-    );
+    let prompt = antigravity_step(10, "USER_INPUT", TIME, "old prompt");
+    lines(&transcript, std::slice::from_ref(&prompt));
     let mut selection = Selection {
         agent: Agent::AntigravityIde,
         root,
@@ -979,6 +977,8 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
     drop(collector);
     drop(store);
 
+    // The compact snapshot has the original prompt, but omits every previously collected step.
+    fs::write(&transcript, format!("{prompt}\n")).unwrap();
     let store = Store::open(&db).unwrap();
     let collector = Collector::new(store.clone());
     selection.history = true;
@@ -1006,6 +1006,13 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
             .unwrap();
         assert_eq!(moved.trace_id, reunited.id);
         assert_eq!(moved.output, earlier.output);
+        assert_eq!(moved.end_ns, earlier.end_ns);
+        if moved.kind == "GENERATION" {
+            assert_eq!(moved.input, "old prompt");
+            assert_eq!(moved.start_ns, reunited.start_ns);
+        } else {
+            assert_eq!(moved.start_ns, earlier.start_ns);
+        }
     }
     assert!(store.trace(DEFAULT_PROJECT, &orphan.id).unwrap().is_none());
     let (scores, count) = store

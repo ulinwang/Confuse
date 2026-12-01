@@ -1,6 +1,6 @@
-use super::{Agent, normalize::antigravity_step_id};
+use super::{Agent, ROWS_PER_TRANSACTION, normalize::antigravity_step_id};
 use crate::{
-    model::{Record, stable_id},
+    model::{Observation, Record, Trace, stable_id},
     store::{Store, decode},
 };
 use anyhow::Result;
@@ -16,12 +16,99 @@ pub(super) fn reconcile_snapshot(
     repair_links: bool,
 ) -> Result<()> {
     let session = format!("{}:{conversation}", agent.id());
+    reattach_stored_steps(tx, project, &session, agent.label())?;
     if repair_links {
         let mut previous = repair_observation_references(tx, project, &session, agent.label())?;
         repair_experiment_references(tx, project, agent, conversation, &session, &mut previous)?;
         remove_empty_traces(tx, project, previous)?;
     }
     reconcile_outputs(tx, project, &session, agent.label())
+}
+
+fn reattach_stored_steps(
+    tx: &Transaction,
+    project: &str,
+    session: &str,
+    source: &str,
+) -> Result<()> {
+    let mut query = tx.prepare_cached(
+        "SELECT o.id,o.trace,o.data->'$.metadata.stepIndex',o.data->>'$.metadata.type',t.received_ns
+         FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
+         WHERE t.project=?1 AND t.session=?2 AND t.source=?3
+         AND o.data->>'$.metadata.stepIndex' IS NOT NULL AND o.data->>'$.metadata.type' IS NOT NULL
+         ORDER BY t.received_ns DESC,o.trace,o.id",
+    )?;
+    let mut rows = query.query(params![project, session, source])?;
+    let mut prompts = BTreeMap::new();
+    let mut steps = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: Value = decode(&row.get::<_, String>(2)?)?;
+        let Some(index) = antigravity_step_id(&raw).and_then(|id| id.parse::<u64>().ok()) else {
+            continue;
+        };
+        let id: String = row.get(0)?;
+        let trace: String = row.get(1)?;
+        if row.get::<_, String>(3)? == "USER_INPUT" {
+            prompts
+                .entry(index)
+                .and_modify(|prompt| *prompt = None)
+                .or_insert(Some((trace, id)));
+        } else {
+            steps.push((index, trace, id, row.get::<_, i64>(4)?));
+        }
+    }
+    drop(rows);
+    let mut read_move = tx.prepare_cached(
+        "SELECT t.data,prompt.start_ns,coalesce(prompt.data->'$.input','null'),o.data
+         FROM traces t JOIN observations prompt ON prompt.project=t.project AND prompt.trace=t.id AND prompt.id=?3
+         JOIN observations o ON o.project=t.project AND o.id=?4 AND o.trace IN (?5,t.id)
+         WHERE t.project=?1 AND t.id=?2
+         ORDER BY (o.trace=t.id) DESC LIMIT 1",
+    )?;
+    let mut moved = BTreeSet::new();
+    let mut records = Vec::new();
+    for (index, previous, id, received) in &steps {
+        let Some((_, Some((target, prompt)))) = prompts.range(..*index).next_back() else {
+            continue;
+        };
+        if previous == target || !moved.insert(id) {
+            continue;
+        }
+        // A fresh copy in the destination takes precedence over an older duplicate.
+        let (trace, start, input, observation) =
+            read_move.query_row(params![project, target, prompt, id, previous], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+        let mut trace: Trace = decode(&trace)?;
+        let mut observation: Observation = decode(&observation)?;
+        observation.trace_id = target.clone();
+        if observation.metadata["type"] == "PLANNER_RESPONSE" {
+            observation.input = decode(&input)?;
+            observation.start_ns = start;
+        }
+        observation.end_ns = observation.end_ns.max(start);
+        trace.end_ns = trace.end_ns.max(observation.end_ns);
+        trace.received_ns = trace.received_ns.max(*received);
+        trace.output = Value::Null;
+        records.push(Record {
+            trace,
+            observation: Some(observation),
+            root: false,
+        });
+        if records.len() == ROWS_PER_TRANSACTION {
+            write_records(tx, project, &records)?;
+            records.clear();
+        }
+    }
+    if !records.is_empty() {
+        write_records(tx, project, &records)?;
+    }
+    Ok(())
 }
 
 fn reconcile_outputs(tx: &Transaction, project: &str, session: &str, source: &str) -> Result<()> {
@@ -189,23 +276,20 @@ fn repair_experiment_references(
     }
     // A temporary trace ID was derived from the first step it contained.
     let mut observations = tx.prepare_cached(
-        "SELECT o.trace,o.id,o.kind,o.data->'$.metadata.stepIndex'
+        "SELECT o.trace,o.id,o.data->'$.metadata.stepIndex'
          FROM traces t JOIN observations o ON o.project=t.project AND o.trace=t.id
          WHERE t.project=?1 AND t.session=?2 AND t.source=?3 AND o.data->>'$.metadata.stepIndex' IS NOT NULL",
     )?;
     let mut rows = observations.query(scope)?;
     let mut destinations = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let step: Value = decode(&row.get::<_, String>(3)?)?;
+        let step: Value = decode(&row.get::<_, String>(2)?)?;
         let Some(id) = antigravity_step_id(&step) else {
             continue;
         };
         let previous = stable_id(&[agent.id(), conversation, &id], 16);
         if empty.contains(&previous) {
-            let observation = (row.get::<_, String>(2)? == "GENERATION")
-                .then(|| row.get::<_, String>(1))
-                .transpose()?;
-            let target = Some((row.get::<_, String>(0)?, observation));
+            let target = Some((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
             destinations
                 .entry(previous)
                 .and_modify(|existing| *existing = None)

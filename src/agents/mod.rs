@@ -25,7 +25,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
-const TRANSCRIPT_VERSION: u8 = 2;
+const TRANSCRIPT_VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

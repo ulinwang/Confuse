@@ -168,6 +168,15 @@ mod tests {
 
     #[tokio::test]
     async fn backfill_keeps_public_experiment_results_on_their_original_observation() {
+        check_antigravity_comparison_repair("PLANNER_RESPONSE").await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_upgrade_pins_the_original_tool_observation() {
+        check_antigravity_comparison_repair("GENERIC").await;
+    }
+
+    async fn check_antigravity_comparison_repair(live_kind: &str) {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("test.sqlite");
         let profile = root.path().join("profile");
@@ -180,8 +189,12 @@ mod tests {
         };
         let old_time = "2026-09-01T12:00:00Z";
         let prompt = step(0, "USER_INPUT", old_time, "past prompt");
-        let earlier = step(9, "PLANNER_RESPONSE", old_time, "past reply");
-        fs::write(&transcript, format!("{prompt}\n{earlier}\n")).unwrap();
+        let mut history = format!("{prompt}\n");
+        if live_kind == "PLANNER_RESPONSE" {
+            let earlier = step(9, "PLANNER_RESPONSE", old_time, "past reply");
+            history.push_str(&format!("{earlier}\n"));
+        }
+        fs::write(&transcript, &history).unwrap();
         let store = Store::open(&db).unwrap();
         let collector = Collector::new(store.clone());
         let project = DEFAULT_PROJECT;
@@ -196,16 +209,23 @@ mod tests {
         collector.update(project).unwrap();
         let live = step(
             10,
-            "PLANNER_RESPONSE",
+            live_kind,
             &iso(now_ns() + 1_000_000_000),
             "recorded reply",
         );
-        fs::write(&transcript, format!("{prompt}\n{earlier}\n{live}\n")).unwrap();
+        fs::write(&transcript, format!("{history}{live}\n")).unwrap();
         collector.update(project).unwrap();
         let (before, count) = store.observations(project, None, None, 20, 0).unwrap();
         assert_eq!(count, 1);
         let original = &before[0];
         let previous = store.trace(project, &original.trace_id).unwrap().unwrap();
+        store
+            .put_score(
+                project,
+                json!({"traceId":previous.id, "observationId":original.id,
+            "name":"quality", "value":0.75}),
+            )
+            .unwrap();
         let key = store.create_key(project, "sdk").unwrap();
         let credentials = STANDARD.encode(format!("{}:{}", key.public_key, key.secret_key));
         let fixture = json!({"id":"experiment-result","experimentId":"run","datasetItemId":"test-item",
@@ -246,6 +266,20 @@ mod tests {
         assert_eq!(io[0]["outputs"][0]["observationId"], original.id);
 
         // Simulate an older backfill that moved the observation while leaving the result behind.
+        if live_kind == "GENERIC" {
+            let mut tool = store.observation(project, &original.id).unwrap().unwrap();
+            tool.end_ns = tool.start_ns + 2_000_000_000;
+            store
+                .ingest(
+                    project,
+                    &[Record {
+                        trace: store.trace(project, &trace).unwrap().unwrap(),
+                        observation: Some(tool),
+                        root: false,
+                    }],
+                )
+                .unwrap();
+        }
         store
             .ingest(
                 project,
@@ -270,10 +304,16 @@ mod tests {
             .unwrap();
         collector.update(project).unwrap();
         let repaired = comparisons();
-        assert_eq!(repaired["data"][0]["experiments"][0]["traceId"], trace);
+        let result = &repaired["data"][0]["experiments"][0];
+        assert_eq!(result["traceId"], trace);
+        assert_eq!(result["observationId"], original.id);
         assert_eq!(
-            repaired["data"][0]["experiments"][0]["observationId"],
-            original.id
+            result["observationScores"]["quality-API-NUMERIC"]["average"],
+            0.75
         );
+        if live_kind == "GENERIC" {
+            assert_eq!(result["startTime"], iso(original.start_ns));
+            assert_eq!(result["latencyMs"], 2000.0);
+        }
     }
 }
