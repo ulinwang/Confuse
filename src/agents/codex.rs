@@ -8,7 +8,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MIGRATION: &str = "agent:codex:turn-spans";
-const MIGRATION_VERSION: i64 = 3;
+const MIGRATION_VERSION: i64 = 4;
 
 struct StoredTool {
     trace: String,
@@ -132,9 +132,13 @@ pub(crate) fn migrate_turn_spans(store: &Store) -> Result<()> {
                 repair_tool_results(tx, &project, &session)?;
             }
         } else {
-            // Version 2 moved results without updating the start of either turn.
             for (project, trace) in codex_traces(tx)? {
-                refresh_turn_bounds(tx, &project, &trace)?;
+                if version == 2 {
+                    // Version 2 moved results without updating the start of either turn.
+                    refresh_turn_bounds(tx, &project, &trace)?;
+                } else {
+                    remove_empty_turn(tx, &project, &trace)?;
+                }
             }
         }
         tx.execute(
@@ -241,7 +245,7 @@ fn refresh_turn_bounds(tx: &Transaction, project: &str, trace: &str) -> Result<(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let Some(start) = start else {
-        return Ok(());
+        return remove_empty_turn(tx, project, trace);
     };
     let end = end.unwrap_or(start).max(start);
     let changed = tx.execute(
@@ -253,6 +257,19 @@ fn refresh_turn_bounds(tx: &Transaction, project: &str, trace: &str) -> Result<(
     if changed > 0 {
         write_turn_span(tx, project, trace)?;
     }
+    Ok(())
+}
+
+fn remove_empty_turn(tx: &Transaction, project: &str, trace: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM traces WHERE project=?1 AND id=?2
+         AND json_extract(data,'$.input') IS NULL AND json_extract(data,'$.output') IS NULL
+         AND EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id=?3
+                     AND kind='SPAN' AND parent IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id<>?3)
+         AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)",
+        params![project, trace, turn_span_id(trace)],
+    )?;
     Ok(())
 }
 
@@ -298,15 +315,7 @@ fn move_tool_result(
     } else {
         Store::write_observation(tx, project, &obs.trace_id, obs)?;
     }
-    tx.execute(
-        "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4)
-         WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
-        params![project, old_trace, obs.id, obs.trace_id],
-    )?;
-    tx.execute(
-        "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
-        params![project, old_trace, obs.id],
-    )?;
+    Store::remove_moved_observation(tx, project, old_trace, &obs.id, obs)?;
     Ok(true)
 }
 

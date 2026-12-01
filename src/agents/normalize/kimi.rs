@@ -24,7 +24,13 @@ struct Step {
 }
 
 impl Session {
-    pub(super) fn kimi_wire(&mut self, line: &Value, index: u64, time: i64) -> Option<Event> {
+    pub(super) fn kimi_wire(
+        &mut self,
+        line: &Value,
+        index: u64,
+        time: i64,
+        emit: bool,
+    ) -> Option<Event> {
         match line["type"].as_str()? {
             "agent.turn.started" => {
                 self.kimi_wire = Wire {
@@ -40,9 +46,9 @@ impl Session {
                     .unwrap_or_else(|| format!("prompt:{prompt}"));
                 let prompt = format!("prompt:{prompt}");
                 self.kimi_wire.turn = Some(turn.clone());
-                self.kimi_wire.prompt = Some(prompt.clone());
+                self.kimi_wire.prompt = emit.then(|| prompt.clone());
                 self.kimi_wire.step = None;
-                Some(Event {
+                emit.then(|| Event {
                     role: "user",
                     id: Some(prompt),
                     turn: Some(turn),
@@ -51,13 +57,16 @@ impl Session {
                 })
             }
             "turn.ended" | "agent.turn.ended" => {
-                self.kimi_wire.prompt = None;
-                Some(Event {
+                let prompt = self.kimi_wire.prompt.take();
+                let turn = self.kimi_wire.turn.take()?;
+                (emit && (prompt.is_some() || self.turn == turn)).then_some(Event {
                     role: "turn_end",
-                    turn: Some(self.kimi_wire.turn.take()?),
+                    turn: Some(turn),
                     ..Default::default()
                 })
             }
+            "context.append_loop_event" => self.kimi_loop(&line["event"], time, emit),
+            _ if !emit => None,
             "llm.request" if line["kind"] == "loop" => {
                 self.model = string(line, "model").or_else(|| self.model.clone());
                 None
@@ -68,7 +77,6 @@ impl Session {
                 step.usage = token_usage(&line["usage"]);
                 step.generation(self.model.clone())
             }
-            "context.append_loop_event" => self.kimi_loop(&line["event"], time),
             "agent.message.appended" => {
                 self.kimi_message(&line["message"]["message"], &line["message"]["meta"], false)
             }
@@ -79,7 +87,7 @@ impl Session {
         }
     }
 
-    fn kimi_loop(&mut self, event: &Value, time: i64) -> Option<Event> {
+    fn kimi_loop(&mut self, event: &Value, time: i64, emit: bool) -> Option<Event> {
         // Loop events can use an internal turn ID that differs from turn.prompt.
         let turn = self
             .kimi_wire
@@ -98,21 +106,26 @@ impl Session {
                 });
                 None
             }
+            "step.end" => {
+                let step = self.kimi_wire.step(string(event, "uuid")?, turn, time);
+                step.ended = true;
+                step.message_id = string(event, "messageId");
+                if !emit {
+                    return None;
+                }
+                if let Some(tokens) = event.get("usage") {
+                    step.usage = token_usage(tokens);
+                }
+                step.generation(self.model.clone())
+            }
+            // Baseline reads retain the turn and step IDs without importing content or usage.
+            _ if !emit => None,
             "content.part" if event["part"]["type"] == "text" => {
                 let delta = event["part"]["text"].as_str()?;
                 let step = self.kimi_wire.step(string(event, "stepUuid")?, turn, time);
                 if step.output.len() + delta.len() <= MAX_OUTPUT {
                     step.output.push_str(delta);
                 }
-                step.generation(self.model.clone())
-            }
-            "step.end" => {
-                let step = self.kimi_wire.step(string(event, "uuid")?, turn, time);
-                if let Some(tokens) = event.get("usage") {
-                    step.usage = token_usage(tokens);
-                }
-                step.ended = true;
-                step.message_id = string(event, "messageId");
                 step.generation(self.model.clone())
             }
             "tool.call" => {
@@ -162,14 +175,7 @@ impl Session {
                     .as_ref()
                     .filter(|step| id.is_some() && step.message_id == id)
                 {
-                    let mut event = step.generation(model.clone()).unwrap_or_else(|| Event {
-                        role: "assistant",
-                        id: Some(format!("step:{}", step.id)),
-                        turn: step.turn.clone(),
-                        start_ns: Some(step.start_ns),
-                        model,
-                        ..Default::default()
-                    });
+                    let mut event = step.response(model);
                     if !content.is_null() {
                         event.content = content;
                     }
@@ -239,12 +245,14 @@ impl Wire {
 
 impl Step {
     fn generation(&self, model: Option<String>) -> Option<Event> {
-        if self.output.is_empty() && self.usage.is_null() {
-            return None;
-        }
-        Some(Event {
+        (!self.output.is_empty() || !self.usage.is_null()).then(|| self.response(model))
+    }
+
+    fn response(&self, model: Option<String>) -> Event {
+        Event {
             role: "assistant",
             id: Some(format!("step:{}", self.id)),
+            observation_alias: self.message_id.as_ref().map(|id| format!("message:{id}")),
             turn: self.turn.clone(),
             start_ns: Some(self.start_ns),
             content: if self.output.is_empty() {
@@ -255,7 +263,7 @@ impl Step {
             model,
             usage: self.usage.clone(),
             ..Default::default()
-        })
+        }
     }
 }
 

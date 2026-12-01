@@ -26,6 +26,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
+const KIMI_HISTORY_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -105,7 +106,7 @@ struct Cursor {
     compressed: bool,
     caught_up: bool,
     #[serde(default)]
-    kimi_wire_history: bool,
+    kimi_history_version: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kimi_scope: Option<String>,
     session: Session,
@@ -117,6 +118,12 @@ struct Counts {
     records: usize,
     skipped: usize,
     replayed: bool,
+}
+
+#[derive(Default)]
+struct Batch {
+    records: Vec<Record>,
+    kimi_replacements: BTreeMap<(String, Option<i64>), usize>,
 }
 
 struct Candidate {
@@ -234,11 +241,27 @@ impl Collector {
                 "error",
             ),
         };
-        self.store.transaction(|tx|{
-            let changed=tx.execute("UPDATE agent_sources SET pending=0 WHERE project=?1 AND agent=?2 AND root=?3 AND active=1 AND pending=1",
-                params![project,agent.id(),source.selection.root.to_string_lossy()])?;
-            if changed>0 {
-                Store::write_notification(tx,project,agent.label(),&message,level,Some(agent.id()),true)?;
+        self.store.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE agent_sources SET pending=0 WHERE project=?1 AND agent=?2 AND root=?3
+                     AND active=1 AND pending=1 AND json_extract(selection,'$.history')=?4",
+                params![
+                    project,
+                    agent.id(),
+                    source.selection.root.to_string_lossy(),
+                    source.selection.history
+                ],
+            )?;
+            if changed > 0 {
+                Store::write_notification(
+                    tx,
+                    project,
+                    agent.label(),
+                    &message,
+                    level,
+                    Some(agent.id()),
+                    true,
+                )?;
             }
             Ok(())
         })
@@ -277,7 +300,9 @@ impl Collector {
             .unwrap_or_default();
         let kimi_scope = cursor.kimi_scope.take();
         let kimi_history = agent == Agent::KimiCode && source.selection.history;
-        let mut replay = kimi_history && persistent.is_some() && !cursor.kimi_wire_history;
+        let mut replay = kimi_history
+            && persistent.is_some()
+            && cursor.kimi_history_version < KIMI_HISTORY_VERSION;
         if replay {
             cursor = Cursor::default();
         }
@@ -327,8 +352,10 @@ impl Collector {
         cursor.snapshot_len = len;
         cursor.snapshot_modified = modified;
         cursor.caught_up = false;
-        cursor.kimi_wire_history |= kimi_history;
-        let mut records = Vec::new();
+        if kimi_history {
+            cursor.kimi_history_version = KIMI_HISTORY_VERSION;
+        }
+        let mut batch = Batch::default();
         let mut line = Vec::new();
         let mut processed = 0;
         loop {
@@ -383,13 +410,34 @@ impl Collector {
                             .and_then(crate::model::parse_time)
                             .is_some_and(|time| time < source.initial_ns);
                     if capture_baseline || old_event {
-                        cursor.session.learn_header(&event);
-                    } else if let Some(record) =
+                        cursor.session.learn_baseline(
+                            agent,
+                            &event,
+                            observed_lines,
+                            source.initial_ns,
+                        );
+                    } else if let Some(normalized) =
                         cursor
                             .session
                             .normalize(agent, &event, observed_lines, stream, now_ns())
                     {
-                        records.push(record);
+                        let record = normalized.record;
+                        if normalized.kimi_wire
+                            && let Some(obs) = &record.observation
+                        {
+                            let index = batch.records.len();
+                            if kimi_history {
+                                // Generation deltas share a step ID. Other Wire events can reuse IDs.
+                                let start = (obs.kind != "GENERATION").then_some(obs.start_ns);
+                                batch
+                                    .kimi_replacements
+                                    .insert((obs.id.clone(), start), index);
+                            }
+                            if let Some(alias) = normalized.observation_alias {
+                                batch.kimi_replacements.insert((alias, None), index);
+                            }
+                        }
+                        batch.records.push(record);
                     }
                 }
                 Err(_) => counts.skipped += 1,
@@ -398,10 +446,11 @@ impl Collector {
             if processed >= ROWS_PER_TRANSACTION && !capture_baseline {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
-                self.commit(project, source, file, &cursor, &records, replay)?;
+                self.commit(project, source, file, &cursor, &batch, replay)?;
                 counts.replayed |= std::mem::take(&mut replay);
-                counts.records += records.len();
-                records.clear();
+                counts.records += batch.records.len();
+                batch.records.clear();
+                batch.kimi_replacements.clear();
                 processed = 0;
             }
         }
@@ -411,8 +460,8 @@ impl Collector {
             // A rewrite with fewer complete rows is ambiguous. Retain the logical watermark.
             counts.skipped += 1;
         }
-        self.commit(project, source, file, &cursor, &records, replay)?;
-        counts.records += records.len();
+        self.commit(project, source, file, &cursor, &batch, replay)?;
+        counts.records += batch.records.len();
         counts.replayed |= replay;
         Ok(())
     }
@@ -423,7 +472,7 @@ impl Collector {
         source: &Source,
         file: &Candidate,
         cursor: &Cursor,
-        records: &[Record],
+        batch: &Batch,
         replay: bool,
     ) -> Result<()> {
         let agent = source.selection.agent.id();
@@ -431,8 +480,9 @@ impl Collector {
         self.store.transaction(|tx| {
             let active = tx
                 .query_row(
-                    "SELECT active FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3",
-                    params![project, agent, root],
+                    "SELECT active FROM agent_sources WHERE project=?1 AND agent=?2 AND root=?3
+                     AND json_extract(selection,'$.history')=?4",
+                    params![project, agent, root, source.selection.history],
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?
@@ -447,9 +497,16 @@ impl Collector {
                 )?;
             }
             if source.selection.agent == Agent::Codex {
-                codex::write_records(tx, project, records)?;
+                codex::write_records(tx, project, &batch.records)?;
             } else {
-                Store::write_records(tx, project, records)?;
+                Store::write_records(tx, project, &batch.records)?;
+                if !batch.kimi_replacements.is_empty() {
+                    let replacements = batch
+                        .kimi_replacements
+                        .iter()
+                        .map(|((id, start), &i)| (id.as_str(), *start, &batch.records[i]));
+                    kimi::reconcile_observations(tx, project, replacements)?;
+                }
             }
             tx.execute(
                 "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,?2,?3,?4,?5)

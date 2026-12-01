@@ -1,7 +1,54 @@
-use crate::store::Store;
+use crate::{model::Record, store::Store};
 use anyhow::Result;
-use rusqlite::{Connection, params};
-use std::path::Path;
+use rusqlite::{Connection, Transaction, params};
+use std::{collections::BTreeSet, path::Path};
+
+pub(super) fn reconcile_observations<'a>(
+    tx: &Transaction,
+    project: &str,
+    replacements: impl Iterator<Item = (&'a str, Option<i64>, &'a Record)>,
+) -> Result<()> {
+    let mut duplicates = tx.prepare(
+        "SELECT o.trace FROM observations o JOIN traces t ON t.project=o.project AND t.id=o.trace
+         WHERE o.project=?1 AND o.id=?2 AND (o.trace<>?3 OR o.id<>?7) AND o.kind=?4
+           AND t.source='Kimi Code' AND t.session=?5
+           AND (?6 IS NULL OR o.start_ns=?6)",
+    )?;
+    let mut old_traces = BTreeSet::new();
+    // A live-only cursor may have used the internal turn or saved a step's mirrored message.
+    for (old_id, start, record) in replacements {
+        let Some(obs) = &record.observation else {
+            continue;
+        };
+        let traces = duplicates
+            .query_map(
+                params![
+                    project,
+                    old_id,
+                    obs.trace_id,
+                    obs.kind,
+                    record.trace.session_id,
+                    start,
+                    obs.id,
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for old_trace in traces {
+            Store::remove_moved_observation(tx, project, &old_trace, old_id, obs)?;
+            old_traces.insert(old_trace);
+        }
+    }
+    for trace in old_traces {
+        tx.execute(
+            "DELETE FROM traces WHERE project=?1 AND id=?2
+             AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)",
+            params![project, trace],
+        )?;
+    }
+    Ok(())
+}
 
 pub(super) fn session_id(stream: &str) -> &str {
     Path::new(stream)

@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+fn is_kimi_wire(line: &Value) -> bool {
+    line["type"].as_str().is_some_and(|kind| kind.contains('.'))
+}
+
+fn event_time(line: &Value, received: i64) -> i64 {
+    line.get("timestamp")
+        .or_else(|| line.get("time"))
+        .or_else(|| line["message"].get("timestamp"))
+        .and_then(parse_time)
+        .unwrap_or(received)
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Session {
     pub id: String,
@@ -32,6 +44,7 @@ pub struct Session {
 struct Event {
     role: &'static str,
     id: Option<String>,
+    observation_alias: Option<String>,
     parent: Option<String>,
     turn: Option<String>,
     label: Option<String>,
@@ -43,6 +56,12 @@ struct Event {
     cost: Value,
     metadata: Value,
     error: Option<String>,
+}
+
+pub(super) struct NormalizedRecord {
+    pub record: Record,
+    pub kimi_wire: bool,
+    pub observation_alias: Option<String>,
 }
 
 impl Session {
@@ -68,7 +87,7 @@ impl Session {
         Ok(())
     }
 
-    pub fn learn_header(&mut self, line: &Value) {
+    fn learn_header(&mut self, line: &Value) {
         match line.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
                 if let Some(id) = string(&line["payload"], "id") {
@@ -87,27 +106,28 @@ impl Session {
         }
     }
 
-    pub fn normalize(
+    pub(super) fn learn_baseline(&mut self, agent: Agent, line: &Value, index: u64, cutoff: i64) {
+        self.learn_header(line);
+        if agent == Agent::KimiCode && is_kimi_wire(line) {
+            self.kimi_wire(line, index, event_time(line, cutoff), false);
+        }
+    }
+
+    pub(super) fn normalize(
         &mut self,
         agent: Agent,
         line: &Value,
         index: u64,
         fallback_id: &str,
         received: i64,
-    ) -> Option<Record> {
+    ) -> Option<NormalizedRecord> {
         self.learn_header(line);
-        let time = line
-            .get("timestamp")
-            .or_else(|| line.get("time"))
-            .or_else(|| line["message"].get("timestamp"))
-            .and_then(parse_time)
-            .unwrap_or(received);
-        let kimi_wire = agent == Agent::KimiCode
-            && line["type"].as_str().is_some_and(|kind| kind.contains('.'));
+        let time = event_time(line, received);
+        let kimi_wire = agent == Agent::KimiCode && is_kimi_wire(line);
         let event = match agent {
             Agent::Pi | Agent::ClaudeCode => self.message(agent, line)?,
             Agent::Codex => self.codex(line)?,
-            Agent::KimiCode if kimi_wire => self.kimi_wire(line, index, time)?,
+            Agent::KimiCode if kimi_wire => self.kimi_wire(line, index, time, true)?,
             Agent::KimiCode => self.kimi_legacy(line)?,
             Agent::DeepSeekHarness => self.dsh(line)?,
         };
@@ -167,6 +187,9 @@ impl Session {
         let session_id = format!("{}:{session}", agent.id());
         let trace_id = stable_id(&[agent.id(), scope, &turn], 16);
         let observation_id = stable_id(&[agent.id(), scope, &id], 8);
+        let observation_alias = event
+            .observation_alias
+            .map(|alias| stable_id(&[agent.id(), scope, &alias], 8));
         let parent = event
             .parent
             .map(|value| stable_id(&[agent.id(), scope, &value], 8))
@@ -235,10 +258,14 @@ impl Session {
             end_ns: time.max(start),
             ..Default::default()
         });
-        Some(Record {
-            trace,
-            observation,
-            root: matches!(event.role, "user" | "assistant"),
+        Some(NormalizedRecord {
+            record: Record {
+                trace,
+                observation,
+                root: matches!(event.role, "user" | "assistant"),
+            },
+            kimi_wire,
+            observation_alias,
         })
     }
 

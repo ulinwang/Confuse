@@ -372,6 +372,25 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn remove_moved_observation(
+        tx: &Transaction,
+        project: &str,
+        old_trace: &str,
+        old_id: &str,
+        obs: &Observation,
+    ) -> Result<()> {
+        tx.execute(
+            "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4,'$.observationId',?5)
+             WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
+            params![project, old_trace, old_id, obs.trace_id, obs.id],
+        )?;
+        tx.execute(
+            "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+            params![project, old_trace, old_id],
+        )?;
+        Ok(())
+    }
+
     pub fn trace(&self, project: &str, id: &str) -> Result<Option<Trace>> {
         self.access(|conn| {
             let data: Option<String> = conn
