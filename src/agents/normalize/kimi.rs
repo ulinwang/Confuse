@@ -1,7 +1,6 @@
 use super::{Event, Session, string};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
 
 const MAX_OUTPUT: usize = 512_000;
 
@@ -22,17 +21,6 @@ struct Step {
     usage: Value,
     ended: bool,
     message_id: Option<String>,
-}
-
-pub(super) fn session_id(stream: &str) -> &str {
-    Path::new(stream)
-        .ancestors()
-        .nth(2)
-        .filter(|directory| directory.ends_with("agents"))
-        .and_then(Path::parent)
-        .and_then(Path::to_str)
-        .filter(|directory| !directory.is_empty())
-        .unwrap_or(stream)
 }
 
 impl Session {

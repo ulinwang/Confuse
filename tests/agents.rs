@@ -491,6 +491,107 @@ fn kimi_wire_history_replays_exhausted_cursors_and_resumes_an_open_step() {
         parse_time(&json!(at + 12)).unwrap()
     );
     assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 2);
+
+    for root in [root.join("sessions"), session, root] {
+        collector
+            .select(
+                DEFAULT_PROJECT,
+                &[Selection {
+                    agent: Agent::KimiCode,
+                    root,
+                    history: true,
+                }],
+            )
+            .unwrap();
+        collector.update(DEFAULT_PROJECT).unwrap();
+        let (traces, count) = store
+            .traces(DEFAULT_PROJECT, &TraceFilter::default(), 10, 0)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(traces.iter().all(|trace| trace.session_id.as_deref()
+            == Some("kimi-code:sessions/wm_fixture/session_fixture")));
+        let (rows, _) = store
+            .observations(DEFAULT_PROJECT, None, Some("GENERATION"), 10, 0)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (&rows[0].trace_id, &rows[0].id),
+            (&trace_id, &generation_id)
+        );
+        assert_eq!(usage_total(&rows[0].usage), Some(14));
+    }
+}
+
+#[test]
+fn kimi_root_switch_preserves_history_imported_before_stream_scopes() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("confuse.sqlite");
+    let root = temp.path().join("kimi");
+    let narrow = root.join("sessions");
+    let session = "wm_fixture/session_fixture";
+    let prior_stream = format!("{session}/agents/main/wire");
+    for agent in ["main", "agent-0"] {
+        lines(
+            &narrow.join(format!("{session}/agents/{agent}/wire.jsonl")),
+            &[
+                json!({"type":"turn.prompt","time":TIME,"turnId":"turn","promptId":"prompt",
+                "input":[{"type":"text","text":agent}]}),
+            ],
+        );
+    }
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    let select = |root| {
+        collector
+            .select(
+                DEFAULT_PROJECT,
+                &[Selection {
+                    agent: Agent::KimiCode,
+                    root,
+                    history: true,
+                }],
+            )
+            .unwrap()
+    };
+    select(narrow.clone());
+    let trace_id = stable_id(&["kimi-code", &prior_stream, "turn"], 16);
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[Record {
+                trace: Trace {
+                    id: trace_id.clone(),
+                    name: "Kimi Code".to_owned(),
+                    source: "Kimi Code".to_owned(),
+                    session_id: Some(format!("kimi-code:{session}")),
+                    start_ns: parse_time(&json!(TIME)).unwrap(),
+                    end_ns: parse_time(&json!(TIME)).unwrap(),
+                    ..Default::default()
+                },
+                observation: None,
+                root: false,
+            }],
+        )
+        .unwrap();
+    // The old cursor used the stream path relative to the selected sessions directory.
+    Connection::open(&db).unwrap().execute(
+        "INSERT INTO agent_cursors(project,agent,root,stream,data) VALUES(?1,'kimi-code',?2,?3,?4)",
+        (DEFAULT_PROJECT, narrow.canonicalize().unwrap().to_str().unwrap(),
+            &prior_stream, json!({"session":{"turn":"turn"}}).to_string()),
+    ).unwrap();
+
+    select(root);
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (traces, count) = store
+        .traces(DEFAULT_PROJECT, &TraceFilter::default(), 10, 0)
+        .unwrap();
+    assert_eq!(count, 2);
+    assert!(traces.iter().any(|trace| trace.id == trace_id));
+    assert!(
+        traces.iter().all(
+            |trace| trace.session_id.as_deref() == Some("kimi-code:wm_fixture/session_fixture")
+        )
+    );
 }
 
 #[test]
@@ -698,7 +799,9 @@ fn codex_upgrade_repairs_observations_without_original_rollouts() {
 
 #[test]
 fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
-    for migrated in [false, true] {
+    for (version, result_end) in [(0, 350), (1, 211), (2, 211)] {
+        let migrated = version != 0;
+        let moved = version == 2;
         let temp = tempdir().unwrap();
         let db = temp.path().join("confuse.sqlite");
         let original = Trace {
@@ -706,38 +809,45 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
             session_id: Some("codex:fixture".to_owned()),
             source: "Codex".to_owned(),
             start_ns: 100,
-            end_ns: 200,
+            end_ns: if moved { result_end } else { 200 },
             ..Default::default()
         };
         let next = Trace {
             id: "a-next-turn".to_owned(),
-            start_ns: 210,
-            end_ns: 350,
+            start_ns: if result_end < 240 {
+                result_end - 1
+            } else {
+                239
+            },
+            end_ns: 240.max(result_end),
             ..original.clone()
         };
         let span = |trace: &Trace| stable_id(&["codex", &trace.id, "turn"], 8);
-        let entry = |trace: &Trace, id: &str, kind: &str, parent_id, end_ns, metadata| Record {
-            trace: trace.clone(),
-            observation: Some(Observation {
-                id: id.to_owned(),
-                trace_id: trace.id.clone(),
-                kind: kind.to_owned(),
-                parent_id,
-                start_ns: end_ns - 1,
-                end_ns,
-                metadata,
-                ..Default::default()
-            }),
-            root: false,
-        };
+        let entry =
+            |trace: &Trace, id: &str, kind: &str, parent_id, start_ns, end_ns, metadata| Record {
+                trace: trace.clone(),
+                observation: Some(Observation {
+                    id: id.to_owned(),
+                    trace_id: trace.id.clone(),
+                    kind: kind.to_owned(),
+                    parent_id,
+                    start_ns,
+                    end_ns,
+                    metadata,
+                    ..Default::default()
+                }),
+                root: false,
+            };
         {
             let store = Store::open(&db).unwrap();
+            let result_trace = if moved { &original } else { &next };
             let mut records = vec![
                 entry(
                     &original,
                     "call",
                     "TOOL",
                     migrated.then(|| span(&original)),
+                    100,
                     200,
                     json!({"toolCallId":"fixture-call"}),
                 ),
@@ -746,19 +856,23 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
                     "next-message",
                     "EVENT",
                     migrated.then(|| span(&next)),
+                    239,
                     240,
                     Value::Null,
                 ),
                 entry(
-                    &next,
+                    result_trace,
                     "saved-result",
                     "TOOL",
-                    Some(if migrated {
+                    Some(if moved {
+                        "call".to_owned()
+                    } else if migrated {
                         span(&next)
                     } else {
                         "wrong-parent".to_owned()
                     }),
-                    350,
+                    result_end - 1,
+                    result_end,
                     if migrated {
                         json!({"toolCallId":"fixture-call","toolResult":true})
                     } else {
@@ -773,6 +887,7 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
                         &span(trace),
                         "SPAN",
                         None,
+                        trace.start_ns,
                         trace.end_ns,
                         Value::Null,
                     ));
@@ -781,6 +896,8 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
             let other = Trace {
                 id: "decoy".to_owned(),
                 session_id: Some("codex:unrelated".to_owned()),
+                start_ns: 204,
+                end_ns: 205,
                 ..next.clone()
             };
             records.push(entry(
@@ -788,6 +905,7 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
                 "wrong-parent",
                 "TOOL",
                 migrated.then(|| span(&other)),
+                other.start_ns,
                 205,
                 json!({"toolCallId":"fixture-call"}),
             ));
@@ -797,20 +915,21 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
                     &span(&other),
                     "SPAN",
                     None,
+                    other.start_ns,
                     other.end_ns,
                     Value::Null,
                 ));
             }
             store.ingest(DEFAULT_PROJECT, &records).unwrap();
             store.put_score(DEFAULT_PROJECT, json!({
-                "id":"result-score","name":"test","value":1,"traceId":next.id,"observationId":"saved-result",
+                "id":"result-score","name":"test","value":1,"traceId":result_trace.id,"observationId":"saved-result",
             })).unwrap();
         }
         let conn = Connection::open(&db).unwrap();
         if migrated {
             conn.execute(
-                "UPDATE settings SET value=1 WHERE key='agent:codex:turn-spans'",
-                [],
+                "UPDATE settings SET value=?1 WHERE key='agent:codex:turn-spans'",
+                [version],
             )
             .unwrap();
         } else {
@@ -827,34 +946,41 @@ fn codex_upgrade_moves_previously_saved_late_results_to_the_call_trace() {
             let (previous_rows, count) = store
                 .observations(DEFAULT_PROJECT, Some(&original.id), None, 10, 0)
                 .unwrap();
-            assert_eq!(count, 3, "previous migration applied: {migrated}");
+            assert_eq!(count, 3, "previous migration version: {version}");
             let result = previous_rows
                 .iter()
                 .find(|row| row.id == "saved-result")
                 .unwrap();
             assert_eq!(result.trace_id, original.id);
             assert_eq!(result.parent_id.as_deref(), Some("call"));
-            assert_eq!(result.end_ns, 350);
+            assert_eq!(result.end_ns, result_end);
             assert_eq!(
                 previous_rows
                     .iter()
                     .find(|row| row.kind == "SPAN")
                     .unwrap()
                     .end_ns,
-                350
+                result_end
             );
             let (next_rows, count) = store
                 .observations(DEFAULT_PROJECT, Some(&next.id), None, 10, 0)
                 .unwrap();
             assert_eq!(count, 2);
+            let next_span = next_rows.iter().find(|row| row.kind == "SPAN").unwrap();
+            let next_trace = store.trace(DEFAULT_PROJECT, &next.id).unwrap().unwrap();
             assert_eq!(
-                next_rows
-                    .iter()
-                    .find(|row| row.kind == "SPAN")
-                    .unwrap()
-                    .end_ns,
-                240
+                (next_trace.start_ns, next_trace.end_ns),
+                (239, 240),
+                "version {version}"
             );
+            assert_eq!((next_span.start_ns, next_span.end_ns), (239, 240));
+            let sql_starts = Connection::open(&db).unwrap().query_row(
+                "SELECT t.start_ns,o.start_ns FROM traces t JOIN observations o
+                 ON o.project=t.project AND o.trace=t.id WHERE t.project=?1 AND t.id=?2 AND o.id=?3",
+                (DEFAULT_PROJECT, &next.id, &next_span.id),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            ).unwrap();
+            assert_eq!(sql_starts, (239, 239));
             assert_eq!(
                 store
                     .score(DEFAULT_PROJECT, "result-score")

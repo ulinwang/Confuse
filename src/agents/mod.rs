@@ -1,5 +1,6 @@
 pub(crate) mod codex;
 mod discover;
+mod kimi;
 mod normalize;
 
 pub use discover::{Discovery, Installation};
@@ -105,6 +106,8 @@ struct Cursor {
     caught_up: bool,
     #[serde(default)]
     kimi_wire_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kimi_scope: Option<String>,
     session: Session,
 }
 
@@ -272,6 +275,7 @@ impl Collector {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
+        let kimi_scope = cursor.kimi_scope.take();
         let kimi_history = agent == Agent::KimiCode && source.selection.history;
         let mut replay = kimi_history && persistent.is_some() && !cursor.kimi_wire_history;
         if replay {
@@ -310,6 +314,13 @@ impl Collector {
                 .session
                 .restore_codex_tool_ids(&self.store, project, &file.key)?;
         }
+        if agent == Agent::KimiCode {
+            cursor.kimi_scope = Some(match kimi_scope {
+                Some(scope) => scope,
+                None => kimi::stream_scope(&self.store, project, &canonical)?,
+            });
+        }
+        let stream = cursor.kimi_scope.as_deref().unwrap_or(&file.key);
         cursor.device = metadata.dev();
         cursor.inode = metadata.ino();
         cursor.compressed = file.compressed;
@@ -376,7 +387,7 @@ impl Collector {
                     } else if let Some(record) =
                         cursor
                             .session
-                            .normalize(agent, &event, observed_lines, &file.key, now_ns())
+                            .normalize(agent, &event, observed_lines, stream, now_ns())
                     {
                         records.push(record);
                     }

@@ -156,7 +156,7 @@ impl Session {
             .unwrap_or((Value::Null, event.start_ns.unwrap_or(time)));
         let session = if self.id.is_empty() {
             if kimi_wire {
-                kimi::session_id(fallback_id)
+                super::kimi::session_id(fallback_id)
             } else {
                 fallback_id
             }

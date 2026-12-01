@@ -8,7 +8,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MIGRATION: &str = "agent:codex:turn-spans";
-const MIGRATION_VERSION: i64 = 2;
+const MIGRATION_VERSION: i64 = 3;
 
 struct StoredTool {
     trace: String,
@@ -115,20 +115,27 @@ pub(crate) fn migrate_turn_spans(store: &Store) -> Result<()> {
         if version >= MIGRATION_VERSION {
             return Ok(());
         }
-        if version == 0 {
-            migrate_roots(tx)?;
-        }
-        let mut stmt = tx.prepare(
-            "SELECT DISTINCT project,session FROM traces
-             WHERE source='Codex' AND substr(session,1,6)='codex:'",
-        )?;
-        let sessions = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (project, session) in sessions {
-            repair_tool_results(tx, &project, &session)?;
+        if version < 2 {
+            if version == 0 {
+                migrate_roots(tx)?;
+            }
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT project,session FROM traces
+                 WHERE source='Codex' AND substr(session,1,6)='codex:'",
+            )?;
+            let sessions = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (project, session) in sessions {
+                repair_tool_results(tx, &project, &session)?;
+            }
+        } else {
+            // Version 2 moved results without updating the start of either turn.
+            for (project, trace) in codex_traces(tx)? {
+                refresh_turn_bounds(tx, &project, &trace)?;
+            }
         }
         tx.execute(
             "INSERT INTO settings(key,value) VALUES(?1,?2)
@@ -139,16 +146,19 @@ pub(crate) fn migrate_turn_spans(store: &Store) -> Result<()> {
     })
 }
 
-fn migrate_roots(tx: &Transaction) -> Result<()> {
+fn codex_traces(tx: &Transaction) -> Result<Vec<(String, String)>> {
     let mut stmt = tx.prepare(
         "SELECT project,id FROM traces WHERE source='Codex' AND substr(session,1,6)='codex:'",
     )?;
-    let traces = stmt
+    Ok(stmt
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (project, trace_id) in traces {
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn migrate_roots(tx: &Transaction) -> Result<()> {
+    for (project, trace_id) in codex_traces(tx)? {
         let span = turn_span_id(&trace_id);
         let mut stmt =
             tx.prepare("SELECT data FROM observations WHERE project=?1 AND trace=?2 AND id<>?3")?;
@@ -218,15 +228,30 @@ fn repair_tool_results(tx: &Transaction, project: &str, session: &str) -> Result
         }
     }
     for trace in touched {
-        tx.execute(
-            "UPDATE traces SET data=json_set(data,'$.end_ns',MAX(start_ns,COALESCE((
-                SELECT MAX(json_extract(data,'$.end_ns')) FROM observations
-                WHERE project=?1 AND trace=?2 AND id<>?3
-             ),json_extract(traces.data,'$.end_ns'))))
-             WHERE project=?1 AND id=?2",
-            params![project, trace, turn_span_id(&trace)],
-        )?;
-        write_turn_span(tx, project, &trace)?;
+        refresh_turn_bounds(tx, project, &trace)?;
+    }
+    Ok(())
+}
+
+fn refresh_turn_bounds(tx: &Transaction, project: &str, trace: &str) -> Result<()> {
+    let (start, end): (Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT MIN(start_ns),MAX(json_extract(data,'$.end_ns')) FROM observations
+         WHERE project=?1 AND trace=?2 AND id<>?3",
+        params![project, trace, turn_span_id(trace)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some(start) = start else {
+        return Ok(());
+    };
+    let end = end.unwrap_or(start).max(start);
+    let changed = tx.execute(
+        "UPDATE traces SET start_ns=?3,data=json_set(data,'$.start_ns',?3,'$.end_ns',?4)
+         WHERE project=?1 AND id=?2 AND (start_ns<>?3 OR json_extract(data,'$.start_ns') IS NOT ?3
+           OR json_extract(data,'$.end_ns') IS NOT ?4)",
+        params![project, trace, start, end],
+    )?;
+    if changed > 0 {
+        write_turn_span(tx, project, trace)?;
     }
     Ok(())
 }
