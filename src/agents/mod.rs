@@ -8,7 +8,7 @@ use crate::{
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
-use normalize::Session;
+use normalize::{Session, antigravity_step_id};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ use std::{
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
+const TRANSCRIPT_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -151,12 +152,33 @@ struct Cursor {
     session: Session,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     transcript_steps: BTreeMap<String, String>,
-    // Cursors created before trace outputs were reconciled need one full scan.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    live_transcript_steps: BTreeSet<String>,
+    // Older cursors need a full scan even if their transcript has not changed.
     #[serde(default)]
-    transcript_reconciled: bool,
+    transcript_version: u8,
 }
 
 impl Cursor {
+    fn excludes_transcript_step(&mut self, event: &Value, initial_ns: i64) -> bool {
+        if event
+            .get("created_at")
+            .and_then(parse_time)
+            .is_some_and(|time| time >= initial_ns)
+        {
+            return false;
+        }
+        let Some(id) = antigravity_step_id(event) else {
+            return true;
+        };
+        if event["status"] == "RUNNING" {
+            // Keep eligibility across restarts and later revisions of the completed step.
+            self.live_transcript_steps.insert(id);
+            return true;
+        }
+        !self.live_transcript_steps.contains(&id)
+    }
+
     fn is_changed_transcript_step(&mut self, line: &[u8], record: &Record) -> Result<bool> {
         let Some(observation) = &record.observation else {
             return Ok(true);
@@ -170,6 +192,35 @@ impl Cursor {
         self.transcript_steps
             .insert(observation.id.clone(), revision);
         Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct TranscriptUpdate {
+    outputs: BTreeMap<String, Value>,
+    repair_links: bool,
+}
+
+impl TranscriptUpdate {
+    fn observe(&mut self, record: &mut Record) {
+        let output = std::mem::take(&mut record.trace.output);
+        let Some(observation) = &record.observation else {
+            return;
+        };
+        if observation.metadata["type"] != "PLANNER_RESPONSE" {
+            return;
+        }
+        // Unchanged steps still determine the final reply for their turn.
+        if observation.level != "ERROR"
+            && !output.is_null()
+            && !output.as_str().is_some_and(|text| text.trim().is_empty())
+        {
+            self.outputs.insert(record.trace.id.clone(), output);
+        } else {
+            self.outputs
+                .entry(record.trace.id.clone())
+                .or_insert(Value::Null);
+        }
     }
 }
 
@@ -405,7 +456,7 @@ impl Collector {
             && cursor.caught_up
             && cursor.snapshot_len == len
             && cursor.snapshot_modified == modified
-            && (!snapshot || (cursor.transcript_reconciled && !source.pending))
+            && (!snapshot || (cursor.transcript_version == TRANSCRIPT_VERSION && !source.pending))
         {
             return Ok(());
         }
@@ -446,7 +497,12 @@ impl Collector {
             cursor.session.begin_antigravity_snapshot();
         }
         let mut records = Vec::new();
-        let mut transcript_outputs = BTreeMap::new();
+        let mut transcript = TranscriptUpdate {
+            repair_links: snapshot
+                && persistent.is_some()
+                && cursor.transcript_version < TRANSCRIPT_VERSION,
+            ..Default::default()
+        };
         let mut line = Vec::new();
         let mut processed = 0;
         loop {
@@ -495,10 +551,7 @@ impl Collector {
                 Ok(event) => {
                     let old_event = !source.selection.history
                         && if snapshot {
-                            event
-                                .get("created_at")
-                                .and_then(parse_time)
-                                .is_none_or(|time| time < source.initial_ns)
+                            cursor.excludes_transcript_step(&event, source.initial_ns)
                         } else {
                             persistent.is_none()
                                 && event
@@ -515,17 +568,7 @@ impl Collector {
                             .normalize(agent, &event, observed_lines, &file.key, now_ns())
                     {
                         if snapshot {
-                            // Unchanged steps still determine the final reply for their turn.
-                            let output = std::mem::take(&mut record.trace.output);
-                            if !output.is_null()
-                                && !output.as_str().is_some_and(|text| text.trim().is_empty())
-                                && record
-                                    .observation
-                                    .as_ref()
-                                    .is_some_and(|row| row.level != "ERROR")
-                            {
-                                transcript_outputs.insert(record.trace.id.clone(), output);
-                            }
+                            transcript.observe(&mut record);
                         }
                         if !snapshot || cursor.is_changed_transcript_step(&line, &record)? {
                             records.push(record);
@@ -554,14 +597,17 @@ impl Collector {
             counts.skipped += 1;
         }
         counts.records += records.len();
-        cursor.transcript_reconciled = snapshot && cursor.caught_up;
+        let complete_snapshot = snapshot && cursor.caught_up;
+        if complete_snapshot {
+            cursor.transcript_version = TRANSCRIPT_VERSION;
+        }
         self.commit(
             project,
             source,
             file,
             &cursor,
             &records,
-            cursor.transcript_reconciled.then_some(&transcript_outputs),
+            complete_snapshot.then_some(&transcript),
         )?;
         Ok(())
     }
@@ -573,7 +619,7 @@ impl Collector {
         file: &Candidate,
         cursor: &Cursor,
         records: &[Record],
-        transcript_outputs: Option<&BTreeMap<String, Value>>,
+        transcript: Option<&TranscriptUpdate>,
     ) -> Result<()> {
         let agent = source.selection.agent.id();
         let root = source.selection.root.to_string_lossy();
@@ -594,12 +640,21 @@ impl Collector {
             if source.selection.agent.is_antigravity() && !records.is_empty() {
                 move_antigravity_observations(tx, project, records)?;
             }
-            if let Some(outputs) = transcript_outputs {
+            if let Some(transcript) = transcript {
+                if transcript.repair_links {
+                    let session = format!("{agent}:{}", file.key);
+                    repair_antigravity_observation_references(tx, project, &session, source.selection.agent.label())?;
+                }
+                // An omitted reply in a compact snapshot still backs the saved output.
                 let mut update = tx.prepare_cached(
                     "UPDATE traces SET data=json_set(data,'$.output',json(?3))
-                     WHERE project=?1 AND id=?2 AND data->'$.output' IS NOT ?3",
+                     WHERE project=?1 AND id=?2 AND data->'$.output' IS NOT ?3
+                     AND (?3<>'null' OR NOT EXISTS(
+                         SELECT 1 FROM observations o WHERE o.project=?1 AND o.trace=?2 AND o.kind='GENERATION'
+                         AND json_extract(o.data,'$.metadata.type')='PLANNER_RESPONSE'
+                         AND json_extract(o.data,'$.level')<>'ERROR' AND o.data->'$.output'=traces.data->'$.output'))",
                 )?;
-                for (trace, output) in outputs {
+                for (trace, output) in &transcript.outputs {
                     update.execute(params![project, trace, serde_json::to_string(output)?])?;
                 }
             }
@@ -646,14 +701,62 @@ fn move_antigravity_observations(
         )?;
         for trace in previous {
             let trace = trace?;
-            tx.execute(
-                "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4)
-                 WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
-                params![project, trace, observation.id, record.trace.id],
+            Store::move_observation_references(
+                tx,
+                project,
+                &observation.id,
+                &trace,
+                &record.trace.id,
             )?;
             previous_traces.insert(trace);
         }
     }
+    remove_empty_antigravity_traces(tx, project, previous_traces)
+}
+
+fn repair_antigravity_observation_references(
+    tx: &rusqlite::Transaction,
+    project: &str,
+    session: &str,
+    source: &str,
+) -> Result<()> {
+    // Older backfills can have removed the original observation while leaving its links behind.
+    let mut links = tx.prepare(
+        "WITH session_traces AS (SELECT id FROM traces WHERE project=?1 AND session=?2 AND source=?3),
+         stale(trace,observation) AS (
+             SELECT t.id,json_extract(r.data,'$.sourceObservationId') FROM session_traces t
+             JOIN resources r ON r.project=?1 AND r.kind='dataset-items' AND json_extract(r.data,'$.sourceTraceId')=t.id
+             UNION
+             SELECT l.trace,l.observation FROM session_traces t JOIN media_trace_links l ON l.project=?1 AND l.trace=t.id
+         )
+         SELECT stale.trace,stale.observation,min(o.trace) FROM stale
+         JOIN observations o ON o.project=?1 AND o.id=stale.observation AND o.trace<>stale.trace
+         JOIN session_traces target ON target.id=o.trace
+         WHERE NOT EXISTS(SELECT 1 FROM observations prior WHERE prior.project=?1 AND prior.trace=stale.trace AND prior.id=stale.observation)
+         GROUP BY stale.trace,stale.observation HAVING count(*)=1",
+    )?;
+    let moves = links
+        .query_map(params![project, session, source], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut previous_traces = BTreeSet::new();
+    for (previous, observation, trace) in moves {
+        Store::move_observation_references(tx, project, &observation, &previous, &trace)?;
+        previous_traces.insert(previous);
+    }
+    remove_empty_antigravity_traces(tx, project, previous_traces)
+}
+
+fn remove_empty_antigravity_traces(
+    tx: &rusqlite::Transaction,
+    project: &str,
+    previous_traces: BTreeSet<String>,
+) -> Result<()> {
     for trace in previous_traces {
         // Retain trace-level links when only individual observations can be reassigned.
         tx.execute(
@@ -662,6 +765,8 @@ fn move_antigravity_observations(
              AND NOT EXISTS(SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
              AND NOT EXISTS(SELECT 1 FROM media WHERE project=?1 AND trace=?2)
              AND NOT EXISTS(SELECT 1 FROM media_trace_links WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS(SELECT 1 FROM dataset_item_history WHERE project=?1 AND deleted=0
+                 AND json_extract(data,'$.sourceTraceId')=?2)
              AND NOT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND (
                  json_extract(data,'$.traceId')=?2 OR json_extract(data,'$.sourceTraceId')=?2
                  OR (json_extract(data,'$.objectType')='TRACE' AND json_extract(data,'$.objectId')=?2)))",

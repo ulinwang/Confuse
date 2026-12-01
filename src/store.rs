@@ -352,6 +352,52 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn move_observation_references(
+        tx: &Transaction,
+        project: &str,
+        observation: &str,
+        previous_trace: &str,
+        trace: &str,
+    ) -> Result<()> {
+        let scope = [project, previous_trace, observation, trace];
+        tx.execute(
+            "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4)
+             WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
+            scope,
+        )?;
+        // Older dataset versions still point to the same observation after it moves.
+        tx.execute(
+            "UPDATE dataset_item_history SET data=json_set(data,'$.sourceTraceId',?4)
+             WHERE project=?1 AND json_extract(data,'$.sourceTraceId')=?2
+             AND json_extract(data,'$.sourceObservationId')=?3",
+            scope,
+        )?;
+        tx.execute(
+            "UPDATE resources SET data=json_set(data,'$.sourceTraceId',?4,'$.updatedAt',?5)
+             WHERE project=?1 AND kind='dataset-items' AND json_extract(data,'$.sourceTraceId')=?2
+             AND json_extract(data,'$.sourceObservationId')=?3",
+            params![project, previous_trace, observation, trace, iso(now_ns())],
+        )?;
+        tx.execute(
+            "INSERT INTO media_trace_links(project,media_id,trace,observation,field)
+             SELECT project,media_id,?4,observation,field FROM media_trace_links
+             WHERE project=?1 AND trace=?2 AND observation=?3 ON CONFLICT DO NOTHING",
+            scope,
+        )?;
+        tx.execute(
+            "DELETE FROM media_trace_links WHERE project=?1 AND trace=?2 AND observation=?3",
+            [project, previous_trace, observation],
+        )?;
+        tx.execute(
+            "UPDATE media SET trace=?4 WHERE project=?1 AND trace=?2
+             AND EXISTS(SELECT 1 FROM media_trace_links l WHERE l.project=?1 AND l.media_id=media.id
+                        AND l.trace=?4 AND l.observation=?3)
+             AND NOT EXISTS(SELECT 1 FROM media_trace_links l WHERE l.project=?1 AND l.media_id=media.id AND l.trace=?2)",
+            scope,
+        )?;
+        Ok(())
+    }
+
     pub fn trace(&self, project: &str, id: &str) -> Result<Option<Trace>> {
         self.access(|conn| {
             let data: Option<String> = conn

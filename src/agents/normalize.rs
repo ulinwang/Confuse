@@ -226,7 +226,7 @@ impl Session {
             _ if line["source"] == "MODEL" => ("tool", Some(kind.to_owned())),
             _ => return None,
         };
-        let id = identifier(line, "step_index")?;
+        let id = antigravity_step_id(line)?;
         let step_index = id.parse::<u64>().ok();
         let turn = if role == "user" {
             Some(id.clone())
@@ -569,6 +569,10 @@ fn string(data: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+pub(super) fn antigravity_step_id(line: &Value) -> Option<String> {
+    identifier(line, "step_index")
 }
 
 fn identifier(data: &Value, key: &str) -> Option<String> {

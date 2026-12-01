@@ -72,6 +72,14 @@ CREATE TABLE IF NOT EXISTS batch_export_grants(
     export TEXT NOT NULL, expires_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS batch_export_grant_expiry ON batch_export_grants(expires_ns);
+CREATE TRIGGER IF NOT EXISTS retain_media_linked_to_other_traces BEFORE DELETE ON traces
+BEGIN
+    DELETE FROM media_trace_links WHERE project=old.project AND trace=old.id;
+    UPDATE media SET trace=(SELECT min(l.trace) FROM media_trace_links l
+        WHERE l.project=old.project AND l.media_id=media.id)
+    WHERE project=old.project AND trace=old.id AND EXISTS(
+        SELECT 1 FROM media_trace_links l WHERE l.project=old.project AND l.media_id=media.id);
+END;
 CREATE TRIGGER IF NOT EXISTS delete_trace_media AFTER DELETE ON traces
 BEGIN
     DELETE FROM media WHERE project=old.project AND trace=old.id;

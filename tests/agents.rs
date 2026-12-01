@@ -1,8 +1,9 @@
 use confuse::{
     agents::{Agent, Collector, Discovery, Selection},
-    model::{TraceFilter, iso, now_ns, parse_time, usage_total},
+    model::{Record, Trace, TraceFilter, iso, now_ns, parse_time, usage_total},
     store::{DEFAULT_PROJECT, Store},
 };
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -407,6 +408,20 @@ fn antigravity_step(index: u64, kind: &str, time: &str, text: &str) -> Value {
     })
 }
 
+fn antigravity_fixture_media(db: &Connection, trace: &str, observation: &str) {
+    db.execute(
+        "INSERT INTO media(project,id,trace,mime,size,digest,grant,expires_ns,bytes)
+         VALUES(?1,'fixture-media',?2,'image/png',1,'digest','fixture-grant',0,X'AB')",
+        params![DEFAULT_PROJECT, trace],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO media_trace_links VALUES(?1,'fixture-media',?2,?3,'output')",
+        params![DEFAULT_PROJECT, trace, observation],
+    )
+    .unwrap();
+}
+
 #[test]
 fn antigravity_imports_both_sources_with_the_same_conversation_id() {
     let temp = tempdir().unwrap();
@@ -633,6 +648,77 @@ fn antigravity_history_opt_out_survives_transcript_rewrites_and_restart() {
 }
 
 #[test]
+fn antigravity_imports_an_in_flight_step_after_connecting_without_history() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity");
+    let transcript = antigravity_log(&root.join("brain"), "transcript_full.jsonl");
+    let old_reply = antigravity_step(1, "PLANNER_RESPONSE", TIME, "completed before connection");
+    let old_prompt = antigravity_step(2, "USER_INPUT", TIME, "prompt before connection");
+    let mut pending = antigravity_step(3, "PLANNER_RESPONSE", TIME, "in progress");
+    pending["status"] = json!("RUNNING");
+    lines(
+        &transcript,
+        &[old_reply.clone(), old_prompt.clone(), pending.clone()],
+    );
+
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(
+            DEFAULT_PROJECT,
+            &[Selection {
+                agent: Agent::Antigravity,
+                root,
+                history: false,
+            }],
+        )
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(
+        store
+            .observations(DEFAULT_PROJECT, None, None, 20, 0)
+            .unwrap()
+            .1,
+        0
+    );
+    drop(collector);
+    drop(store);
+
+    pending["status"] = json!("DONE");
+    pending["content"] = json!("completed after connection");
+    fs::write(
+        &transcript,
+        format!("{old_reply}\n{old_prompt}\n{pending}\n"),
+    )
+    .unwrap();
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector.update(DEFAULT_PROJECT).unwrap();
+
+    pending["output_tokens"] = json!(9);
+    fs::write(
+        &transcript,
+        format!("{old_reply}\n{old_prompt}\n{pending}\n"),
+    )
+    .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (observations, count) = store
+        .observations(DEFAULT_PROJECT, None, None, 20, 0)
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(observations[0].output, "completed after connection");
+    assert_eq!(usage_total(&observations[0].usage), Some(9));
+    let trace = store
+        .trace(DEFAULT_PROJECT, &observations[0].trace_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(trace.output, "completed after connection");
+    assert!(trace.input.is_null());
+}
+
+#[test]
 fn antigravity_trace_uses_the_last_valid_reply_after_an_earlier_step_changes() {
     let temp = tempdir().unwrap();
     let db = temp.path().join("test.sqlite");
@@ -690,7 +776,7 @@ fn antigravity_trace_uses_the_last_valid_reply_after_an_earlier_step_changes() {
     let legacy = rusqlite::Connection::open(&db).unwrap();
     legacy
         .execute(
-            "UPDATE agent_cursors SET data=json_remove(data,'$.transcript_reconciled')",
+            "UPDATE agent_cursors SET data=json_remove(data,'$.transcript_version')",
             [],
         )
         .unwrap();
@@ -726,6 +812,87 @@ fn antigravity_trace_uses_the_last_valid_reply_after_an_earlier_step_changes() {
             .output,
         "final reply"
     );
+}
+
+#[test]
+fn antigravity_clears_the_trace_output_when_the_only_valid_reply_fails() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity");
+    let transcript = antigravity_log(&root.join("brain"), "transcript.jsonl");
+    let prompt = antigravity_step(0, "USER_INPUT", TIME, "prompt");
+    let mut earlier = antigravity_step(1, "PLANNER_RESPONSE", TIME, "earlier reply");
+    let mut final_reply = antigravity_step(2, "PLANNER_RESPONSE", TIME, "final reply");
+    lines(
+        &transcript,
+        &[prompt.clone(), earlier.clone(), final_reply.clone()],
+    );
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(
+            DEFAULT_PROJECT,
+            &[Selection {
+                agent: Agent::Antigravity,
+                root,
+                history: true,
+            }],
+        )
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    let (traces, count) = store
+        .traces(DEFAULT_PROJECT, &TraceFilter::default(), 20, 0)
+        .unwrap();
+    assert_eq!(count, 1);
+    let trace_id = &traces[0].id;
+    let output = || {
+        store
+            .trace(DEFAULT_PROJECT, trace_id)
+            .unwrap()
+            .unwrap()
+            .output
+    };
+    assert_eq!(output(), "final reply");
+
+    let mut unrelated = antigravity_step(3, "PLANNER_RESPONSE", TIME, "another failure");
+    unrelated["status"] = json!("ERROR");
+    fs::write(&transcript, format!("{prompt}\n{unrelated}\n")).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(output(), "final reply");
+
+    final_reply["status"] = json!("ERROR");
+    fs::write(&transcript, format!("{prompt}\n{earlier}\n{final_reply}\n")).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(output(), "earlier reply");
+
+    earlier["status"] = json!("ERROR");
+    fs::write(&transcript, format!("{prompt}\n{earlier}\n{final_reply}")).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert_eq!(output(), "earlier reply");
+    writeln!(OpenOptions::new().append(true).open(&transcript).unwrap()).unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert!(output().is_null());
+    let (observations, _) = store
+        .observations(DEFAULT_PROJECT, Some(trace_id), Some("GENERATION"), 20, 0)
+        .unwrap();
+    assert!(observations.iter().all(|row| row.level == "ERROR"));
+
+    // Old cursors may already have persisted the failed observations and the stale trace output.
+    let legacy = Connection::open(&db).unwrap();
+    legacy
+        .execute(
+            "UPDATE traces SET data=json_set(data,'$.output','stale reply')",
+            [],
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "UPDATE agent_cursors SET data=json_remove(data,'$.transcript_version')",
+            [],
+        )
+        .unwrap();
+    collector.update(DEFAULT_PROJECT).unwrap();
+    assert!(output().is_null());
 }
 
 #[test]
@@ -784,6 +951,25 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
         "observationId":scored.id, "name":"quality", "value":1}),
         )
         .unwrap();
+    let dataset = store
+        .put_resource(
+            DEFAULT_PROJECT,
+            "datasets",
+            json!({"name":"Backfill fixture"}),
+        )
+        .unwrap();
+    let item = store
+        .put_resource(
+            DEFAULT_PROJECT,
+            "dataset-items",
+            json!({"datasetId":dataset["id"],
+        "input":"Saved input", "sourceTraceId":orphan.id, "sourceObservationId":scored.id}),
+        )
+        .unwrap();
+    let item_id = item["id"].as_str().unwrap();
+    let media = Connection::open(&db).unwrap();
+    antigravity_fixture_media(&media, &orphan.id, &scored.id);
+    drop(media);
     drop(collector);
     drop(store);
 
@@ -822,11 +1008,140 @@ fn antigravity_backfill_moves_observations_to_the_imported_prompt_after_restart(
     assert_eq!(count, 1);
     assert_eq!(scores[0]["id"], "reply-score");
     assert_eq!(scores[0]["traceId"], reunited.id);
+    let saved_item = store
+        .resource(DEFAULT_PROJECT, "dataset-items", item_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_item["sourceTraceId"], reunited.id);
+    assert_eq!(
+        saved_item["sourceObservationId"],
+        item["sourceObservationId"]
+    );
+    assert_eq!(saved_item["input"], "Saved input");
+    let media = Connection::open(&db).unwrap();
+    let (owner, linked_trace, observation, bytes): (String, String, String, Vec<u8>) = media.query_row(
+        "SELECT m.trace,l.trace,l.observation,m.bytes FROM media m JOIN media_trace_links l ON l.project=m.project AND l.media_id=m.id
+         WHERE m.project=?1 AND m.id='fixture-media'", [DEFAULT_PROJECT], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
+    assert_eq!(owner, reunited.id);
+    assert_eq!(linked_trace, reunited.id);
+    assert_eq!(observation, item["sourceObservationId"]);
+    assert_eq!(bytes, [0xab]);
     assert!(
         after
             .iter()
             .any(|trace| trace.input == "next prompt" && trace.output == "next reply")
     );
+}
+
+#[test]
+fn antigravity_upgrades_stale_links_and_keeps_shared_media_readable() {
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("test.sqlite");
+    let root = temp.path().join("antigravity");
+    lines(
+        &antigravity_log(&root.join("brain"), "transcript.jsonl"),
+        &[
+            antigravity_step(0, "USER_INPUT", TIME, "prompt"),
+            antigravity_step(1, "PLANNER_RESPONSE", TIME, "reply"),
+        ],
+    );
+    let project = DEFAULT_PROJECT;
+    let store = Store::open(&db).unwrap();
+    let collector = Collector::new(store.clone());
+    collector
+        .select(
+            project,
+            &[Selection {
+                agent: Agent::Antigravity,
+                root,
+                history: true,
+            }],
+        )
+        .unwrap();
+    collector.update(project).unwrap();
+    let observations = store
+        .observations(project, None, Some("GENERATION"), 1, 0)
+        .unwrap()
+        .0;
+    let observation = &observations[0];
+    let trace = store
+        .trace(project, &observation.trace_id)
+        .unwrap()
+        .unwrap();
+    let previous = "legacy-orphan";
+    store
+        .ingest(
+            project,
+            &[Record {
+                trace: Trace {
+                    id: previous.to_owned(),
+                    ..trace.clone()
+                },
+                observation: None,
+                root: true,
+            }],
+        )
+        .unwrap();
+
+    let dataset = store
+        .put_resource(project, "datasets", json!({"name":"Versioned fixtures"}))
+        .unwrap();
+    let item = store
+        .put_resource(
+            project,
+            "dataset-items",
+            json!({"datasetId":dataset["id"], "input":"Original input",
+        "sourceTraceId":previous, "sourceObservationId":observation.id}),
+        )
+        .unwrap();
+    let item_id = item["id"].as_str().unwrap();
+    let legacy = Connection::open(&db).unwrap();
+    antigravity_fixture_media(&legacy, previous, &observation.id);
+    // The attachment is shared with the previous trace and already linked to the destination.
+    legacy.execute("INSERT INTO media_trace_links VALUES(?1,'fixture-media',?2,'','input'),(?1,'fixture-media',?3,?4,'output')",
+        params![project, previous, trace.id, observation.id]).unwrap();
+    let old_version: i64 = legacy
+        .query_row(
+            "SELECT min(version_ms) FROM dataset_item_history WHERE project=?1 AND item=?2",
+            params![project, item_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "UPDATE agent_cursors SET data=json_remove(data,'$.transcript_version')",
+            [],
+        )
+        .unwrap();
+    collector.update(project).unwrap();
+    collector.update(project).unwrap();
+
+    let saved = store
+        .resource(project, "dataset-items", item_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved["sourceTraceId"], trace.id);
+    let (source, input): (String, String) = legacy.query_row(
+        "SELECT data->>'$.sourceTraceId',data->>'$.input' FROM dataset_item_history WHERE project=?1 AND item=?2 AND version_ms=?3",
+        params![project, item_id, old_version], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+    assert_eq!(source, trace.id);
+    assert_eq!(input, "Original input");
+    let links: i64 = legacy
+        .query_row(
+            "SELECT count(*) FROM media_trace_links WHERE project=?1 AND observation=?2",
+            params![project, observation.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(links, 1);
+    assert!(store.trace(project, previous).unwrap().is_some());
+    assert!(store.delete_trace(project, previous).unwrap());
+    let (owner, linked_trace, bytes): (String, String, Vec<u8>) = legacy.query_row(
+        "SELECT m.trace,l.trace,m.bytes FROM media m JOIN media_trace_links l ON l.project=m.project AND l.media_id=m.id
+         WHERE m.project=?1 AND l.observation=?2", params![project, observation.id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+    assert_eq!(owner, trace.id);
+    assert_eq!(linked_trace, trace.id);
+    assert_eq!(bytes, [0xab]);
 }
 
 #[test]
