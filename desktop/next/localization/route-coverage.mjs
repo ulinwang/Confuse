@@ -91,9 +91,26 @@ export function dynamicDeclarationKeys(rule, legacy) {
   return { keys };
 }
 
+export function parseLocalizationSource(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const analysis = analyzeLocalizationFile(file, source);
+  if (analysis.calls.length > 0 || !/\b(?:t|rich|enumLabel)\s*\(/.test(text)) return analysis;
+  for (const wrappedText of [
+    `const __localization = (${text});`,
+    `const __localization = <div ${text} />;`,
+    `const __localization = (true ${text});`,
+  ]) {
+    const wrappedSource = ts.createSourceFile(file, wrappedText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const wrapped = analyzeLocalizationFile(file, wrappedSource);
+    if (wrapped.calls.length > 0) return { ...analysis, calls: wrapped.calls, literals: [...analysis.literals, ...wrapped.literals] };
+  }
+  return analysis;
+}
+
 export function analyzeLocalizationFile(file, source) {
   const candidates = [];
   const calls = [];
+  const literals = [];
   const dependencies = new Set();
   const hookDomains = [...source.text.matchAll(/useDesktopLocale\(\s*["']([^"']+)["']/g)].map((match) => match[1]);
   const scopeDomain = hookDomains.length === 1 ? hookDomains[0] : null;
@@ -166,6 +183,11 @@ export function analyzeLocalizationFile(file, source) {
   }
 
   function visit(node) {
+    if (ts.isStringLiteralLike(node)) literals.push(node.text);
+    if (ts.isJsxText(node)) {
+      literals.push(node.text.replaceAll("&quot;", '"').replaceAll("&apos;", "'")
+        .replaceAll("&#39;", "'").replaceAll("&#x27;", "'").replaceAll("&amp;", "&"));
+    }
     if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
       addDependency(node.moduleSpecifier);
     } else if (ts.isExportDeclaration(node) && !node.isTypeOnly) {
@@ -201,7 +223,7 @@ export function analyzeLocalizationFile(file, source) {
     ts.forEachChild(node, visit);
   }
   visit(source);
-  return { candidates, calls, dependencies: [...dependencies] };
+  return { candidates, calls, literals, dependencies: [...dependencies] };
 }
 
 export function collectRouteCoverage(web) {
@@ -401,8 +423,11 @@ export function evaluateRouteCoverage(closures, { catalogs, legacy }) {
       else dynamicCalls.push(item);
     }
   }
+  const closureFiles = new Set(closures.files.map((file) => file.file));
   for (const rule of ignoreRules) {
-    if (!usedIgnores.has(rule)) errors.push(`Stale reviewed-ignore: ${rule.owner}/${rule.file}/${rule.text}`);
+    if (closureFiles.has(rule.file) && !usedIgnores.has(rule)) {
+      errors.push(`Stale reviewed-ignore: ${rule.owner}/${rule.file}/${rule.text}`);
+    }
   }
 
   return { errors, unreviewed, unowned, dynamicCalls, resolvedDynamicCalls };

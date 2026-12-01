@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { parseLocalizationSource } from "./route-coverage.mjs";
 
 function patternRegex(pattern) {
   return new RegExp("^" + pattern.split("**").map((part) =>
@@ -34,16 +35,18 @@ export function createAdapterContext({ src, domain, targets, fallbackTargets = [
 
   function hasExactSourceKey(source, key) {
     const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return source.includes(JSON.stringify(key)) || source.includes(`'${key}'`) ||
+    return parseLocalizationSource(`${domain}-source.tsx`, source).literals.includes(key) ||
       source.trim() === key || new RegExp(`(?:^|>)\\s*${escaped}\\s*(?=<|\\{|$)`).test(source);
   }
 
-  function recordSourceKeys(before, after, allowedSourceKeys = []) {
-    for (const match of after.matchAll(/\bt\(\s*["']([^"']+)["']/g)) {
-      if (!hasExactSourceKey(before, match[1]) && !allowedSourceKeys.includes(match[1])) {
-        throw new Error(`${domain} adaptation introduced a translation key absent from its source: ${match[1]}`);
+  function recordSourceKeys(source, after, allowedSourceKeys = []) {
+    for (const call of parseLocalizationSource(`${domain}-adapted.tsx`, after).calls) {
+      if (call.invalid) throw new Error(`${domain} adaptation ${call.invalid}`);
+      if (call.dynamic || typeof call.key !== "string") continue;
+      if (!hasExactSourceKey(source, call.key) && !allowedSourceKeys.includes(call.key)) {
+        throw new Error(`${domain} adaptation introduced a translation key absent from its source: ${call.key}`);
       }
-      sourceKeys.add(match[1]);
+      sourceKeys.add(call.key);
     }
   }
 
@@ -53,7 +56,7 @@ export function createAdapterContext({ src, domain, targets, fallbackTargets = [
     if (original.indexOf(before) === -1 || original.indexOf(before) !== original.lastIndexOf(before)) {
       throw new Error(`Langfuse source adaptation did not match once in ${file}`);
     }
-    recordSourceKeys(before, after, options.allowSourceKeys);
+    recordSourceKeys(original, after, options.allowSourceKeys);
     writeFileSync(absolute, original.replace(before, after));
     replacements += 1;
   }
@@ -65,7 +68,7 @@ export function createAdapterContext({ src, domain, targets, fallbackTargets = [
     if (count === 0 || (expectedCount !== undefined && count !== expectedCount)) {
       throw new Error(`Langfuse source adaptation matched ${count} times in ${file}; expected ${expectedCount ?? "at least one"}`);
     }
-    recordSourceKeys(before, after);
+    recordSourceKeys(original, after);
     writeFileSync(absolute, original.replaceAll(before, after));
     replacements += count;
   }
