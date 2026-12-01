@@ -42,8 +42,8 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 .collect();
             if name == "annotationQueues.byObjectId" {
                 let object_type = required(input, "objectType")?;
-                let id =
-                    lookup_object_id(store, project, object_type, required(input, "objectId")?)?;
+                let requested_id = required(input, "objectId")?;
+                let id = lookup_object_id(store, project, object_type, requested_id)?;
                 let mut total = 0;
                 let mapped = rows
                     .into_iter()
@@ -51,7 +51,8 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                         let mut entries = items.iter().filter(|item| {
                             item["queueId"] == row["id"]
                                 && item["objectType"] == object_type
-                                && item["objectId"] == id.as_ref()
+                                && (item["objectId"] == id.as_ref()
+                                    || item["objectId"] == requested_id)
                         });
                         let mut result = json!({"id":row["id"],"name":row["name"]});
                         if let Some(item) = entries.next() {

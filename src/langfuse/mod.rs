@@ -690,6 +690,33 @@ mod tests {
         );
         let count = call(&store, "comments.getCountByObjectId", target("legacy")).await;
         assert_eq!(count["data"], json!([["legacy", 0]]));
+
+        // An older move could retain ID-only references at the original ID
+        // when other evidence of their assignment was still present.
+        let original = store.put_resource(DEFAULT_PROJECT, "comments", json!({
+            "objectType":"OBSERVATION","objectId":"legacy","content":"retained original comment",
+        })).unwrap();
+        assert_eq!(
+            call(&store, "comments.getByObjectId", target("legacy")).await["data"],
+            json!([original])
+        );
+        assert_eq!(
+            call(&store, "comments.getByObjectId", target("canonical")).await["data"],
+            json!([])
+        );
+        let mut delete = target("legacy");
+        delete["commentId"] = original["id"].clone();
+        assert!(
+            call(&store, "comments.delete", delete)
+                .await
+                .get("error")
+                .is_none()
+        );
+        store.put_resource(DEFAULT_PROJECT, "annotation-items", json!({
+            "objectType":"OBSERVATION","objectId":"legacy","queueId":"review","status":"PENDING",
+        })).unwrap();
+        let queues = call(&store, "annotationQueues.byObjectId", target("legacy")).await;
+        assert_eq!(queues["data"]["totalCount"], 2);
     }
 
     #[tokio::test]

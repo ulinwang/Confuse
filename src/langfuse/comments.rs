@@ -28,13 +28,15 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
         "comments.delete" => {
             let id = required(input, "commentId")?;
             let kind = required(input, "objectType")?;
-            let target = lookup_object_id(store, project, kind, required(input, "objectId")?)?;
+            let requested_id = required(input, "objectId")?;
+            let target = lookup_object_id(store, project, kind, requested_id)?;
             let comment = rows
                 .iter()
                 .find(|comment| {
                     comment["id"] == id
-                        && comment["objectId"] == target.as_ref()
                         && comment["objectType"] == kind
+                        && (comment["objectId"] == target.as_ref()
+                            || comment["objectId"] == requested_id)
                 })
                 .ok_or_else(|| fail("NOT_FOUND", "Comment not found"))?;
             if !comment["authorUserId"].is_null() && comment["authorUserId"] != "confuse-local" {
@@ -55,7 +57,9 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 .into_iter()
                 .filter(|comment| {
                     comment["objectType"] == kind
-                        && target.as_deref().is_none_or(|id| comment["objectId"] == id)
+                        && target.as_deref().is_none_or(|target| {
+                            comment["objectId"] == target || comment["objectId"].as_str() == id
+                        })
                 })
                 .collect();
             if name == "comments.getByObjectId" {
