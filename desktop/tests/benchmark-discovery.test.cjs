@@ -29,15 +29,17 @@ test("the launch catalog has 31 stable IDs and localized metadata", async () => 
   assert.equal(catalogSchema.safeParse({ ...benchmarkCatalog, entries: [...entries, entries[0]] }).success, false);
   const count = { one: "{count} benchmark", other: "{count} benchmarks" };
   assert.equal(translateMessage("en", count, { domain: "benchmarks", substitutions: { count: 1 } }), "1 benchmark");
-  assert.equal(translateMessage("zh-CN", count, { domain: "benchmarks", substitutions: { count: 31 } }), "31 项 Benchmark");
+  assert.equal(translateMessage("zh-CN", count, { domain: "benchmarks", substitutions: { count: 31 } }), "31 项基准");
 });
 
-test("the Chinese sidebar uses the short benchmark name and the page keeps its title", async () => {
+test("the Chinese benchmark title is shared by the sidebar, directory and detail breadcrumb", async () => {
   const { translateMessage } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
   assert.equal(translateMessage("zh-CN", "Benchmark Discovery"), "基准");
   assert.equal(translateMessage("zh-CN", "Benchmark Discovery", { domain: "shell" }), "基准");
-  assert.equal(translateMessage("zh-CN", "Benchmark Discovery", { domain: "benchmarks" }), "Benchmark 发现");
-  assert.equal(translateMessage("en", "Benchmark Discovery"), "Benchmark Discovery");
+  assert.equal(translateMessage("zh-CN", "Benchmark Discovery", { domain: "benchmarks" }), "基准");
+  assert.equal(translateMessage("zh-CN", "Back to benchmarks", { domain: "benchmarks" }), "返回基准列表");
+  assert.equal(translateMessage("zh-CN", "Search benchmarks", { domain: "benchmarks" }), "搜索基准");
+  assert.equal(translateMessage("en", "Benchmark Discovery", { domain: "benchmarks" }), "Benchmark Discovery");
 });
 
 test("search, combined filters and URL state preserve the selected results", async () => {

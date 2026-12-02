@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import Head from "next/head";
 import Link from "next/link";
 import { useRouter } from "next/router";
 import { ListFilter } from "@langfuse/icons";
@@ -56,9 +57,11 @@ export function BenchmarkListPage() {
   const filterCount = state.capability.length + Number(Boolean(state.kind)) + Number(Boolean(state.status));
   const entries = filterBenchmarks(benchmarkCatalog.entries, { ...state, q }, favorites);
   const noFavorites = state.view === "favorites" && !benchmarkCatalog.entries.some((entry) => favorites.has(entry.id));
+  const title = t("Benchmark Discovery");
 
   return (
-    <Page scrollable headerProps={{ title: t("Benchmark Discovery") }}>
+    <Page scrollable headerProps={{ title }}>
+      <Head><title>{`${title} | Langfuse`}</title></Head>
       <div className="@container mx-auto w-full max-w-7xl px-4 pt-3 pb-8 sm:px-5">
         <Tabs ref={tabsRef} value={state.view} onValueChange={(view) => updateQuery({ view: view === "favorites" ? view : undefined })}>
           <Tabs.List aria-label={t("Benchmark collection")} variant="underline" divider="line" layout="packed">

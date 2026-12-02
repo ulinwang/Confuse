@@ -1,3 +1,4 @@
+import Head from "next/head";
 import Link from "next/link";
 import { useRouter } from "next/router";
 import { SquareArrowOutUpRight } from "@langfuse/icons";
@@ -21,10 +22,12 @@ export function BenchmarkDetailPage() {
   const entry = benchmarkCatalog.entries.find((item) => item.id === benchmarkId);
   const listTitle = t("Benchmark Discovery");
   const listHref = benchmarkHref(typeof projectId === "string" ? projectId : "", readBenchmarkQuery(query));
+  const head = <Head><title>{`${listTitle} | Langfuse`}</title></Head>;
 
   if (!entry) {
     return (
       <Page scrollable headerProps={{ title: listTitle }}>
+        {head}
         {(isReady || benchmarkId) && (
           <EmptyState size="lg">
             <EmptyState.Title level="h2">{t("Benchmark not found")}</EmptyState.Title>
@@ -66,6 +69,7 @@ export function BenchmarkDetailPage() {
       breadcrumb: [{ name: listTitle, href: listHref }, { name: entry.name }],
       actionButtonsRight: <BookmarkButton id={entry.id} name={entry.name} saved={favorites.has(entry.id)} />,
     }}>
+      {head}
       <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-6 sm:py-7">
         <div className="space-y-3">
           <div className="flex flex-wrap gap-1.5">
