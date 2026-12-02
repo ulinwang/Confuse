@@ -1,22 +1,25 @@
 mod antigravity;
+pub(crate) mod codex;
 mod connection;
 mod discover;
+mod kimi;
 mod normalize;
 
 pub use discover::{Discovery, Installation};
+pub(crate) use kimi::migrate_tool_ids as migrate_kimi_tool_ids;
 
 use crate::{
     model::{Record, iso, now_ns, parse_time, stable_id},
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
-use normalize::{Session, antigravity_step_id};
+use normalize::{KimiTool, Session, antigravity_step_id};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -27,6 +30,7 @@ const MAX_LINE: usize = 8 * 1024 * 1024;
 const ROWS_PER_TRANSACTION: usize = 256;
 const MAX_DEPTH: usize = 10;
 const TRANSCRIPT_VERSION: u8 = 7;
+const KIMI_HISTORY_VERSION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -163,6 +167,10 @@ struct Cursor {
     snapshot_modified: i64,
     compressed: bool,
     caught_up: bool,
+    #[serde(default)]
+    kimi_history_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kimi_scope: Option<String>,
     session: Session,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     transcript_steps: BTreeMap<String, String>,
@@ -231,12 +239,27 @@ impl Cursor {
     }
 }
 
+impl Cursor {
+    fn matches_file(&self, metadata: &Metadata, compressed: bool) -> bool {
+        self.device == metadata.dev()
+            && self.inode == metadata.ino()
+            && self.compressed == compressed
+            && self.snapshot_len <= metadata.len()
+            && (compressed || self.bytes <= metadata.len())
+    }
+
+    fn progress(&self) -> (u64, u64, u8) {
+        (self.lines, self.bytes, self.kimi_history_version)
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     files: usize,
     records: usize,
     skipped: usize,
     import_error: Option<ImportError>,
+    replayed: bool,
 }
 
 impl Counts {
@@ -246,6 +269,14 @@ impl Counts {
             self.import_error = Some(error);
         }
     }
+}
+
+#[derive(Default)]
+struct Batch {
+    records: Vec<Record>,
+    kimi_replacements: BTreeMap<String, usize>,
+    kimi_tools: BTreeMap<usize, KimiTool>,
+    repair_transcript_links: bool,
 }
 
 struct Candidate {
@@ -332,7 +363,7 @@ impl Collector {
                     import_error: Some(ImportError::from_scan(&error)),
                     ..Default::default()
                 });
-            if source.pending || source.import_error != counts.import_error {
+            if source.pending || counts.replayed || source.import_error != counts.import_error {
                 self.finish_scan(project, &source, &counts)?;
             } else if counts.import_error.is_none() && counts.skipped > 0 {
                 self.store.notify(
@@ -397,7 +428,7 @@ impl Collector {
                     project,
                     agent.id(),
                     root,
-                    source.pending,
+                    source.pending || counts.replayed,
                     source.selection.history,
                     source.connection_id
                 ],
@@ -440,7 +471,7 @@ impl Collector {
         let agent = source.selection.agent;
         let snapshot = agent.is_antigravity();
         let root = source.selection.root.to_string_lossy();
-        let handle = open_session(&source.selection.root, &file.path)?;
+        let (handle, canonical) = open_session(&source.selection.root, &file.path)?;
         let metadata = handle.metadata()?;
         let len = metadata.len();
         let modified = metadata
@@ -452,10 +483,36 @@ impl Collector {
         let saved = self
             .store
             .access(|conn| Cursor::load(conn, [project, agent.id(), &root, &file.key]))?;
-        let has_cursor = saved.is_some();
+        let new_source_file = saved.is_none();
         let mut cursor = saved.unwrap_or_default();
+        let mut adopted = false;
+        if agent == Agent::KimiCode
+            && (new_source_file || source.pending)
+            && let Some(previous) = kimi::previous_cursor(
+                &self.store,
+                project,
+                &source.selection.root,
+                &canonical,
+                &metadata,
+                file.compressed,
+            )?
+            && (!cursor.matches_file(&metadata, file.compressed)
+                || previous.progress() > cursor.progress())
+        {
+            cursor = previous;
+            adopted = true;
+        }
+        let had_cursor = adopted || !new_source_file;
+        let kimi_scope = cursor.kimi_scope.take();
+        let kimi_history = agent == Agent::KimiCode && source.selection.history;
+        let mut replay =
+            kimi_history && had_cursor && cursor.kimi_history_version < KIMI_HISTORY_VERSION;
+        if replay {
+            cursor = Cursor::default();
+        }
         let same_inode = cursor.device == metadata.dev() && cursor.inode == metadata.ino();
-        if same_inode
+        if !adopted
+            && same_inode
             && cursor.caught_up
             && cursor.snapshot_len == len
             && cursor.snapshot_modified == modified
@@ -463,8 +520,10 @@ impl Collector {
         {
             return Ok(());
         }
-        let capture_baseline =
-            !snapshot && !has_cursor && !source.selection.history && modified <= source.initial_ns;
+        let capture_baseline = !snapshot
+            && new_source_file
+            && !source.selection.history
+            && modified <= source.initial_ns;
         let mut handle = handle;
         // Antigravity rewrites step snapshots. A byte offset can miss changes to earlier steps.
         let seekable = !snapshot
@@ -483,11 +542,24 @@ impl Collector {
         let mut observed_lines = if seekable { cursor.lines } else { 0 };
         let mut observed_bytes = if seekable { cursor.bytes } else { 0 };
         let prev_line = cursor.lines;
-        let mut position_is_prefix = !snapshot && !seekable && has_cursor;
+        let mut position_is_prefix = !snapshot && !seekable && had_cursor && !replay;
         if !snapshot && !seekable && !file.compressed && same_inode && cursor.bytes > len {
             cursor = Cursor::default();
             position_is_prefix = false;
         }
+        if agent == Agent::Codex {
+            cursor
+                .session
+                .restore_codex_tool_ids(&self.store, project, &file.key)?;
+        }
+        if agent == Agent::KimiCode {
+            cursor.kimi_scope = Some(match kimi_scope {
+                Some(scope) => scope,
+                None => kimi::stream_scope(&self.store, project, &canonical)?,
+            });
+        }
+        let scope = cursor.kimi_scope.clone();
+        let stream = scope.as_deref().unwrap_or(&file.key);
         cursor.device = metadata.dev();
         cursor.inode = metadata.ino();
         cursor.compressed = file.compressed;
@@ -497,9 +569,15 @@ impl Collector {
         if snapshot {
             cursor.session.begin_antigravity_snapshot();
         }
-        let mut records = Vec::new();
-        let repair_transcript_links =
-            snapshot && has_cursor && cursor.transcript_version < TRANSCRIPT_VERSION;
+        if kimi_history {
+            cursor.kimi_history_version = KIMI_HISTORY_VERSION;
+        }
+        let mut batch = Batch {
+            repair_transcript_links: snapshot
+                && had_cursor
+                && cursor.transcript_version < TRANSCRIPT_VERSION,
+            ..Batch::default()
+        };
         let mut line = Vec::new();
         let mut processed = 0;
         loop {
@@ -543,22 +621,56 @@ impl Collector {
                         && if snapshot {
                             cursor.excludes_transcript_step(&event, source.initial_ns)
                         } else {
-                            !has_cursor
+                            new_source_file
                                 && event
                                     .get("timestamp")
                                     .or_else(|| event.get("time"))
                                     .and_then(parse_time)
                                     .is_some_and(|time| time < source.initial_ns)
                         };
-                    if capture_baseline || old_event {
-                        cursor.session.learn_header(&event);
-                    } else if let Some(record) =
-                        cursor
-                            .session
-                            .normalize(agent, &event, observed_lines, &file.key, now_ns())
-                        && (!snapshot || cursor.is_changed_transcript_step(&line, &record)?)
+                    let baseline = capture_baseline || old_event;
+                    if !baseline && agent == Agent::KimiCode {
+                        cursor.session.restore_kimi_legacy_call_turn(
+                            &self.store,
+                            project,
+                            &event,
+                            stream,
+                        )?;
+                    }
+                    if baseline {
+                        cursor.kimi_history_version = 0;
+                        cursor.session.learn_baseline(
+                            agent,
+                            &event,
+                            observed_lines,
+                            source.initial_ns,
+                        );
+                    } else if let Some(normalized) = cursor.session.normalize(
+                        agent,
+                        &event,
+                        observed_lines,
+                        stream,
+                        now_ns(),
+                        kimi_history,
+                    ) && (!snapshot
+                        || cursor.is_changed_transcript_step(&line, &normalized.record)?)
                     {
-                        records.push(record);
+                        let record = normalized.record;
+                        if normalized.identified_kimi_generation
+                            && let Some(obs) = &record.observation
+                        {
+                            let index = batch.records.len();
+                            if kimi_history {
+                                batch.kimi_replacements.insert(obs.id.clone(), index);
+                            }
+                            if let Some(alias) = normalized.observation_alias {
+                                batch.kimi_replacements.insert(alias, index);
+                            }
+                        }
+                        if let Some(tool) = normalized.kimi_tool {
+                            batch.kimi_tools.insert(batch.records.len(), tool);
+                        }
+                        batch.records.push(record);
                     }
                 }
                 Err(_) => counts.skipped += 1,
@@ -566,20 +678,15 @@ impl Collector {
             processed += 1;
             if processed >= ROWS_PER_TRANSACTION
                 && !capture_baseline
-                && (!snapshot || !records.is_empty())
+                && (!snapshot || !batch.records.is_empty())
             {
                 cursor.lines = observed_lines;
                 cursor.bytes = observed_bytes;
-                self.commit(
-                    project,
-                    source,
-                    file,
-                    &cursor,
-                    &records,
-                    repair_transcript_links,
-                )?;
-                counts.records += records.len();
-                records.clear();
+                counts.records += self.commit(project, source, file, &cursor, &batch, replay)?;
+                counts.replayed |= std::mem::take(&mut replay);
+                batch.records.clear();
+                batch.kimi_replacements.clear();
+                batch.kimi_tools.clear();
                 processed = 0;
             }
         }
@@ -589,18 +696,11 @@ impl Collector {
             // A rewrite with fewer complete rows is ambiguous. Retain the logical watermark.
             counts.skipped += 1;
         }
-        counts.records += records.len();
         if snapshot && cursor.caught_up {
             cursor.transcript_version = TRANSCRIPT_VERSION;
         }
-        self.commit(
-            project,
-            source,
-            file,
-            &cursor,
-            &records,
-            repair_transcript_links,
-        )?;
+        counts.records += self.commit(project, source, file, &cursor, &batch, replay)?;
+        counts.replayed |= replay;
         Ok(())
     }
 
@@ -610,9 +710,9 @@ impl Collector {
         source: &Source,
         file: &Candidate,
         cursor: &Cursor,
-        records: &[Record],
-        repair_transcript_links: bool,
-    ) -> Result<()> {
+        batch: &Batch,
+        replay: bool,
+    ) -> Result<usize> {
         let agent = source.selection.agent.id();
         let root = source.selection.root.to_string_lossy();
         let key = [project, agent, &root, &file.key];
@@ -628,34 +728,60 @@ impl Collector {
                 .optional()?
                 .unwrap_or(false);
             if !active {
-                return Ok(());
+                return Ok(0);
             }
-            if source.selection.agent.is_antigravity() {
-                if repair_transcript_links {
-                    // Repair surviving legacy comparisons before a move can pin their fallback.
-                    antigravity::repair_experiment_references(
+            if replay {
+                tx.execute(
+                    "UPDATE agent_sources SET pending=1 WHERE project=?1 AND agent=?2 AND root=?3",
+                    params![project, agent, root],
+                )?;
+            }
+            let records = match source.selection.agent {
+                Agent::Codex => {
+                    codex::write_records(tx, project, &batch.records)?;
+                    batch.records.len()
+                }
+                Agent::KimiCode => {
+                    let records = kimi::write_records(
                         tx,
                         project,
-                        source.selection.agent,
-                        &file.key,
+                        &batch.records,
+                        &batch.kimi_tools,
+                        source.selection.history,
                     )?;
+                    let replacements = batch
+                        .kimi_replacements
+                        .iter()
+                        .map(|(id, &i)| (id.as_str(), &batch.records[i]));
+                    kimi::reconcile_generations(tx, project, replacements)?;
+                    records
                 }
-                if !records.is_empty() {
-                    antigravity::write_records(tx, project, records)?;
+                agent @ (Agent::Antigravity | Agent::AntigravityIde) => {
+                    if batch.repair_transcript_links {
+                        // Repair surviving legacy comparisons before a move can pin their fallback.
+                        antigravity::repair_experiment_references(tx, project, agent, &file.key)?;
+                    }
+                    if !batch.records.is_empty() {
+                        antigravity::write_records(tx, project, &batch.records)?;
+                    }
+                    if cursor.caught_up {
+                        antigravity::reconcile_snapshot(
+                            tx,
+                            project,
+                            agent,
+                            &file.key,
+                            batch.repair_transcript_links,
+                        )?;
+                    }
+                    batch.records.len()
                 }
-                if cursor.caught_up {
-                    antigravity::reconcile_snapshot(
-                        tx,
-                        project,
-                        source.selection.agent,
-                        &file.key,
-                        repair_transcript_links,
-                    )?;
+                _ => {
+                    Store::write_records(tx, project, &batch.records)?;
+                    batch.records.len()
                 }
-            } else {
-                Store::write_records(tx, project, records)?;
-            }
-            cursor.save(tx, key)
+            };
+            cursor.save(tx, key)?;
+            Ok(records)
         })
     }
 }
@@ -833,8 +959,9 @@ fn visit(root: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn open_session(root: &Path, path: &Path) -> Result<File> {
-    if !path.canonicalize()?.starts_with(root.canonicalize()?) {
+fn open_session(root: &Path, path: &Path) -> Result<(File, PathBuf)> {
+    let canonical = path.canonicalize()?;
+    if !canonical.starts_with(root.canonicalize()?) {
         bail!("Session path escaped its selected directory");
     }
     let file = fs::OpenOptions::new()
@@ -844,7 +971,7 @@ fn open_session(root: &Path, path: &Path) -> Result<File> {
     if !file.metadata()?.is_file() {
         bail!("Not a regular session file");
     }
-    Ok(file)
+    Ok((file, canonical))
 }
 
 impl Store {
@@ -939,7 +1066,7 @@ mod tests {
             .pop()
             .unwrap();
         collector
-            .commit(project, &source, &file, &stale, &[], true)
+            .commit(project, &source, &file, &stale, &Batch::default(), false)
             .unwrap();
         let saved = store
             .access(|conn| {

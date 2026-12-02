@@ -116,7 +116,7 @@ async function execute(backend, name, method, payload, projectTranscript) {
     }
     const result = await backend.request("langfuse.request", { procedure: name, input });
     if (result.error) throw new ProcedureError(Object.hasOwn(trpcCodes, result.error.code) ? result.error.code : "INTERNAL_SERVER_ERROR", result.error.message);
-    const { data, dates, bigints = [] } = result;
+    const { data, dates, bigints = [], decimals = [] } = result;
     if (name === "events.transcriptByTraceId") {
       const transcript = projectTranscript(data, input.traceId);
       return { httpStatus: 200, body: { result: { data: transcript } } };
@@ -124,6 +124,7 @@ async function execute(backend, name, method, payload, projectTranscript) {
     const annotations = {
       ...Object.fromEntries(dates.map(key => [key, ["Date"]])),
       ...Object.fromEntries(bigints.map(key => [key, ["bigint"]])),
+      ...Object.fromEntries(decimals.map(key => [key, [["custom", "decimal.js"]]])),
       ...(typeof output === "object" ? output : {}),
     };
     const values = output === "map" ? ["map"] : Object.keys(annotations).length ? annotations : undefined;

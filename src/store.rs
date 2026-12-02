@@ -56,16 +56,32 @@ impl Store {
         Self::initialize(Connection::open_in_memory()?)
     }
 
-    fn initialize(conn: Connection) -> Result<Self> {
+    fn initialize(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(include_str!("store.sql"))?;
         conn.execute_batch(include_str!("agents/store.sql"))?;
-        conn.execute_batch(include_str!("resources.sql"))?;
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES('store:observation-relocations',1)",
+            [],
+        )? != 0
+        {
+            // CREATE TRIGGER IF NOT EXISTS cannot replace the installed rules.
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS delete_trace_media;
+                 DROP TRIGGER IF EXISTS dataset_item_updated_history;",
+            )?;
+        }
+        tx.execute_batch(include_str!("resources.sql"))?;
+        tx.commit()?;
         conn.execute_batch(include_str!("topics.sql"))?;
         conn.execute(
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],
         )?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        let store = Self(Arc::new(Mutex::new(conn)));
+        crate::agents::codex::migrate_turn_spans(&store)?;
+        crate::agents::migrate_kimi_tool_ids(&store)?;
+        Ok(store)
     }
 
     pub(crate) fn access<T>(&self, action: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -340,65 +356,187 @@ impl Store {
                     trace.start_ns,trace.received_ns,serde_json::to_string(&trace)?],
             )?;
             if let Some(obs) = &record.observation {
-                tx.execute(
-                    "INSERT INTO observations(project, trace, id, parent, kind, start_ns, data)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7)
-                     ON CONFLICT(project,trace,id) DO UPDATE SET parent=excluded.parent,kind=excluded.kind,
-                     start_ns=excluded.start_ns,data=excluded.data",
-                    params![project,trace.id,obs.id,obs.parent_id,obs.kind,obs.start_ns,serde_json::to_string(obs)?],
-                )?;
+                Self::write_observation(tx, project, &trace.id, obs)?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn move_observation_references(
+    pub(crate) fn write_observation(
         tx: &Transaction,
         project: &str,
-        observation: &str,
-        previous_trace: &str,
         trace: &str,
+        obs: &Observation,
     ) -> Result<()> {
-        let scope = [project, previous_trace, observation, trace];
         tx.execute(
-            "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4)
+            "INSERT INTO observations(project, trace, id, parent, kind, start_ns, data)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(project,trace,id) DO UPDATE SET parent=excluded.parent,kind=excluded.kind,
+             start_ns=excluded.start_ns,data=excluded.data",
+            params![
+                project,
+                trace,
+                obs.id,
+                obs.parent_id,
+                obs.kind,
+                obs.start_ns,
+                serde_json::to_string(obs)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_moved_observation(
+        tx: &Transaction,
+        project: &str,
+        from: (&str, &str),
+        to: (&str, &str),
+    ) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        let (old_trace, old_id) = from;
+        let (trace, id) = to;
+        let move_params = params![project, old_trace, old_id, trace, id];
+        tx.execute(
+            "UPDATE observation_aliases SET trace=?4,id=?5
+             WHERE project=?1 AND trace=?2 AND id=?3",
+            move_params,
+        )?;
+        tx.execute(
+            "INSERT INTO observation_aliases(project,old_trace,old_id,trace,id) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(project,old_id,old_trace) DO UPDATE SET trace=excluded.trace,id=excluded.id",
+            move_params,
+        )?;
+        tx.execute(
+            "UPDATE scores SET trace=?4,data=json_set(data,'$.traceId',?4,'$.observationId',?5)
              WHERE project=?1 AND trace=?2 AND json_extract(data,'$.observationId')=?3",
-            scope,
+            move_params,
         )?;
         tx.execute(
-            "UPDATE resources SET data=json_set(data,'$.traceId',?4)
-             WHERE project=?1 AND kind='experiment-items' AND data->>'$.traceId'=?2 AND data->>'$.observationId'=?3",
-            scope,
-        )?;
-        // Older dataset versions still point to the same observation after it moves.
-        tx.execute(
-            "UPDATE dataset_item_history SET data=json_set(data,'$.sourceTraceId',?4)
-             WHERE project=?1 AND json_extract(data,'$.sourceTraceId')=?2
-             AND json_extract(data,'$.sourceObservationId')=?3",
-            scope,
-        )?;
-        tx.execute(
-            "UPDATE resources SET data=json_set(data,'$.sourceTraceId',?4,'$.updatedAt',?5)
-             WHERE project=?1 AND kind='dataset-items' AND json_extract(data,'$.sourceTraceId')=?2
-             AND json_extract(data,'$.sourceObservationId')=?3",
-            params![project, previous_trace, observation, trace, iso(now_ns())],
+            "UPDATE resources SET data=json_set(data,'$.traceId',?4,'$.observationId',?5)
+             WHERE project=?1 AND kind='experiment-items'
+               AND data->>'$.traceId'=?2 AND data->>'$.observationId'=?3",
+            move_params,
         )?;
         tx.execute(
             "INSERT INTO media_trace_links(project,media_id,trace,observation,field)
-             SELECT project,media_id,?4,observation,field FROM media_trace_links
-             WHERE project=?1 AND trace=?2 AND observation=?3 ON CONFLICT DO NOTHING",
-            scope,
+             SELECT project,media_id,?4,?5,field FROM media_trace_links
+             WHERE project=?1 AND trace=?2 AND observation=?3
+             ON CONFLICT(project,media_id,trace,observation,field) DO NOTHING",
+            move_params,
         )?;
         tx.execute(
             "DELETE FROM media_trace_links WHERE project=?1 AND trace=?2 AND observation=?3",
-            [project, previous_trace, observation],
+            params![project, old_trace, old_id],
         )?;
+        Self::move_dataset_sources(tx, project, from, to)?;
+        if old_trace == trace {
+            tx.execute(
+                "UPDATE observations SET parent=?4,data=json_set(data,'$.parent_id',?4)
+                 WHERE project=?1 AND trace=?2 AND parent=?3",
+                params![project, trace, old_id, id],
+            )?;
+        }
         tx.execute(
-            "UPDATE media SET trace=?4 WHERE project=?1 AND trace=?2
-             AND EXISTS(SELECT 1 FROM media_trace_links l WHERE l.project=?1 AND l.media_id=media.id
-                        AND l.trace=?4 AND l.observation=?3)
-             AND NOT EXISTS(SELECT 1 FROM media_trace_links l WHERE l.project=?1 AND l.media_id=media.id AND l.trace=?2)",
-            scope,
+            "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+            params![project, old_trace, old_id],
+        )?;
+        if old_id != id {
+            // ID-only resources can move when the qualified destinations agree.
+            tx.execute(
+                "UPDATE resources SET data=json_set(data,'$.objectId',?3)
+                 WHERE project=?1 AND kind IN ('comments','annotation-items')
+                   AND json_extract(data,'$.objectType')='OBSERVATION'
+                   AND json_extract(data,'$.objectId')=?2
+                   AND (SELECT count(*) FROM (
+                       SELECT trace,id FROM observations WHERE project=?1 AND id=?2
+                       UNION SELECT trace,id FROM observation_aliases WHERE project=?1 AND old_id=?2
+                   ))=1
+                   AND NOT EXISTS(SELECT 1 FROM scores WHERE project=?1 AND trace IS NOT NULL
+                                  AND json_extract(data,'$.observationId')=?2)
+                   AND NOT EXISTS(SELECT 1 FROM media_trace_links WHERE project=?1 AND observation=?2)
+                   AND NOT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND kind='dataset-items'
+                                  AND json_extract(data,'$.sourceObservationId')=?2)
+                   AND NOT EXISTS(SELECT 1 FROM dataset_item_history WHERE project=?1
+                                  AND json_extract(data,'$.sourceObservationId')=?2)",
+                params![project, old_id, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn move_dataset_sources(
+        tx: &Transaction,
+        project: &str,
+        (old_trace, old_id): (&str, &str),
+        (trace, id): (&str, &str),
+    ) -> Result<()> {
+        let key = params![project, old_trace, old_id, trace, id];
+        tx.execute(
+            "UPDATE dataset_item_history SET data=json_set(data,'$.sourceTraceId',?4,'$.sourceObservationId',?5)
+             WHERE project=?1 AND json_extract(data,'$.sourceTraceId')=?2
+               AND json_extract(data,'$.sourceObservationId')=?3",
+            key,
+        )?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND kind='dataset-items'
+                AND json_extract(data,'$.sourceTraceId')=?2 AND json_extract(data,'$.sourceObservationId')=?3)",
+            params![project, old_trace, old_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            // Suppress a dataset revision while repairing a source pointer.
+            // This flag is scoped to the transaction holding the write lock.
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES('store:relocating-observation',1)",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE resources SET data=json_set(data,'$.sourceTraceId',?4,'$.sourceObservationId',?5)
+                 WHERE project=?1 AND kind='dataset-items' AND json_extract(data,'$.sourceTraceId')=?2
+                   AND json_extract(data,'$.sourceObservationId')=?3",
+                key,
+            )?;
+            tx.execute(
+                "DELETE FROM settings WHERE key='store:relocating-observation'",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prune_empty_agent_trace(
+        tx: &Transaction,
+        project: &str,
+        trace: &str,
+        synthetic_span: Option<&str>,
+    ) -> Result<()> {
+        tx.execute(
+            "DELETE FROM traces WHERE project=?1 AND id=?2
+             AND (?3 IS NULL OR (
+                 json_extract(data,'$.input') IS NULL AND json_extract(data,'$.output') IS NULL
+                 AND EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id=?3
+                             AND kind='SPAN' AND parent IS NULL)))
+             AND NOT EXISTS (SELECT 1 FROM observations WHERE project=?1 AND trace=?2
+                             AND (?3 IS NULL OR id<>?3))
+             AND NOT EXISTS (SELECT 1 FROM scores WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='comments'
+                             AND json_extract(data,'$.objectType')='TRACE'
+                             AND json_extract(data,'$.objectId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='annotation-items'
+                             AND ((json_extract(data,'$.objectType')='TRACE'
+                                   AND json_extract(data,'$.objectId')=?2)
+                                  OR (json_extract(data,'$.objectId') IS NULL
+                                      AND json_extract(data,'$.traceId')=?2)))
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='dataset-items'
+                             AND json_extract(data,'$.sourceTraceId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='experiment-items'
+                             AND json_extract(data,'$.traceId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM dataset_item_history WHERE project=?1
+                             AND json_extract(data,'$.sourceTraceId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM media WHERE project=?1 AND trace=?2)
+             AND NOT EXISTS (SELECT 1 FROM media_trace_links WHERE project=?1 AND trace=?2)",
+            params![project, trace, synthetic_span],
         )?;
         Ok(())
     }
@@ -490,11 +628,32 @@ impl Store {
     }
 
     pub fn observation(&self, project: &str, id: &str) -> Result<Option<Observation>> {
+        self.find_observation(project, None, id)
+    }
+
+    pub(crate) fn find_observation(
+        &self,
+        project: &str,
+        trace: Option<&str>,
+        id: &str,
+    ) -> Result<Option<Observation>> {
         self.access(|conn| {
             let data: Option<String> = conn
                 .query_row(
-                    "SELECT data FROM observations WHERE project=?1 AND id=?2",
-                    params![project, id],
+                    "WITH aliases AS (
+                         SELECT trace,id FROM observation_aliases
+                         WHERE project=?1 AND old_id=?2
+                           AND ((?3 IS NULL AND id<>old_id) OR old_trace=?3)
+                     ), targets AS (
+                         SELECT trace,id FROM observations
+                         WHERE project=?1 AND id=?2 AND (?3 IS NULL OR trace=?3)
+                         UNION SELECT trace,id FROM aliases
+                     )
+                     SELECT o.data FROM targets t JOIN observations o
+                       ON o.project=?1 AND o.trace=t.trace AND o.id=t.id
+                     WHERE NOT EXISTS(SELECT 1 FROM aliases) OR (SELECT count(*) FROM targets)=1
+                     LIMIT 1",
+                    params![project, id, trace],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -531,8 +690,7 @@ impl Store {
     }
 
     pub fn put_score(&self, project: &str, mut data: Value) -> Result<Value> {
-        let name = data
-            .get("name")
+        data.get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.trim().is_empty())
             .context("score requires name")?;
@@ -541,10 +699,6 @@ impl Store {
             .filter(|value| value.is_number() || value.is_string() || value.is_boolean())
             .context("score requires a score value")?
             .clone();
-        let trace = data
-            .get("traceId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let id = data
             .get("id")
             .and_then(Value::as_str)
@@ -562,7 +716,6 @@ impl Store {
                 "CATEGORICAL"
             })
             .to_owned();
-        let name = name.to_owned();
         let now = now_ns();
         data["id"] = json!(id);
         data["dataType"] = json!(kind);
@@ -573,12 +726,23 @@ impl Store {
         if (kind == "CATEGORICAL" || kind == "TEXT") && data["stringValue"].is_null() {
             data["stringValue"] = value;
         }
-        self.access(|conn| {
-            conn.execute("INSERT INTO scores(project,id,trace,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)
-                ON CONFLICT(project,id) DO UPDATE SET trace=excluded.trace,name=excluded.name,data=excluded.data",
-                params![project,id,trace,name,now,serde_json::to_string(&data)?])?;
-            Ok(data)
-        })
+        self.access(|conn| Self::write_score(conn, project, &data, now))?;
+        Ok(data)
+    }
+
+    pub(crate) fn write_score(
+        conn: &Connection,
+        project: &str,
+        data: &Value,
+        created_ns: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO scores(project,id,trace,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(project,id) DO UPDATE SET trace=excluded.trace,name=excluded.name,data=excluded.data",
+            params![project,data["id"].as_str(),data["traceId"].as_str(),data["name"].as_str(),
+                created_ns,serde_json::to_string(data)?],
+        )?;
+        Ok(())
     }
 
     pub fn scores(

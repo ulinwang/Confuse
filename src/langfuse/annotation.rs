@@ -1,4 +1,8 @@
-use super::{comments::object_exists, fail, tracing::paginate};
+use super::{
+    comments::{lookup_object_id, resolve_object_id},
+    fail,
+    tracing::paginate,
+};
 use crate::{
     desktop::required,
     model::{iso, now_ns, parse_time},
@@ -37,8 +41,9 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 .map(item_defaults)
                 .collect();
             if name == "annotationQueues.byObjectId" {
-                let id = required(input, "objectId")?;
                 let object_type = required(input, "objectType")?;
+                let requested_id = required(input, "objectId")?;
+                let id = lookup_object_id(store, project, object_type, requested_id)?;
                 let mut total = 0;
                 let mapped = rows
                     .into_iter()
@@ -46,7 +51,8 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                         let mut entries = items.iter().filter(|item| {
                             item["queueId"] == row["id"]
                                 && item["objectType"] == object_type
-                                && item["objectId"] == id
+                                && (item["objectId"] == id.as_ref()
+                                    || item["objectId"] == requested_id)
                         });
                         let mut result = json!({"id":row["id"],"name":row["name"]});
                         if let Some(item) = entries.next() {
@@ -228,14 +234,16 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             {
                 bail!("Select 1 to 1000 items to add to the annotation queue");
             }
-            for id in &ids {
-                if !object_exists(store, project, kind, id)? {
-                    return Err(fail("NOT_FOUND", "Annotation target not found"));
-                }
-            }
-            let count = ids.len();
+            let resolved = ids
+                .iter()
+                .map(|id| {
+                    resolve_object_id(store, project, kind, id)?
+                        .ok_or_else(|| fail("NOT_FOUND", "Annotation target not found"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let count = resolved.len();
             store.transaction(|tx| {
-                for id in ids {
+                for id in resolved {
                     Store::write_resource(tx,project,ITEMS,json!({
                         "queueId":queue["id"],"objectType":kind,"objectId":id,"status":"PENDING",
                         "completedAt":null,"annotatorUserId":null,"lockedAt":null,"lockedByUserId":null,

@@ -367,7 +367,7 @@ fn read_transcript_baseline(
         status: String,
     }
 
-    let file = open_session(root, path)?;
+    let (file, _) = open_session(root, path)?;
     let len = file.metadata()?.len();
     let observed_ns = now_ns();
     let mut reader = BufReader::new(file.take(len));

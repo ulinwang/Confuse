@@ -243,11 +243,7 @@ pub(super) fn write_records(tx: &Transaction, project: &str, records: &[Record])
     }
     Store::write_records(tx, project, records)?;
     for (previous, observation, trace) in moves {
-        Store::move_observation_references(tx, project, observation, &previous, trace)?;
-        tx.execute(
-            "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
-            params![project, previous, observation],
-        )?;
+        move_observation(tx, project, observation, &previous, trace)?;
     }
     if !previous_traces.is_empty() {
         reconcile_outputs(
@@ -258,6 +254,25 @@ pub(super) fn write_records(tx: &Transaction, project: &str, records: &[Record])
         )?;
     }
     remove_empty_traces(tx, project, previous_traces)
+}
+
+fn move_observation(
+    tx: &Transaction,
+    project: &str,
+    observation: &str,
+    previous: &str,
+    trace: &str,
+) -> Result<()> {
+    Store::remove_moved_observation(tx, project, (previous, observation), (trace, observation))?;
+    // The previous trace may be pruned after its last attachment moves.
+    tx.execute(
+        "UPDATE media SET trace=?4 WHERE project=?1 AND trace=?2
+         AND EXISTS(SELECT 1 FROM media_trace_links l WHERE l.project=?1 AND l.media_id=media.id
+                    AND l.trace=?4 AND l.observation=?3)
+         AND NOT EXISTS(SELECT 1 FROM media_trace_links l WHERE l.project=?1 AND l.media_id=media.id AND l.trace=?2)",
+        params![project, previous, observation, trace],
+    )?;
+    Ok(())
 }
 
 fn pin_experiment_observations(tx: &Transaction, project: &str, trace: &str) -> Result<()> {
@@ -317,7 +332,7 @@ fn repair_observation_references(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut previous_traces = BTreeSet::new();
     for (previous, observation, trace) in moves {
-        Store::move_observation_references(tx, project, &observation, &previous, &trace)?;
+        move_observation(tx, project, &observation, &previous, &trace)?;
         previous_traces.insert(previous);
     }
     Ok(previous_traces)

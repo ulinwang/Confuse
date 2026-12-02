@@ -2,13 +2,18 @@ use super::{
     fail,
     tracing::{includes, paginate},
 };
-use crate::{desktop::required, model::TraceFilter, store::Store};
+use crate::{
+    desktop::required,
+    model::{TraceFilter, iso, now_ns, parse_time},
+    store::Store,
+};
 use anyhow::{Context, Result, bail};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const CONFIGS: &str = "score-configs";
+const CORRECTION_NAME: &str = "output";
 
 pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {
     if name.starts_with("scoreConfigs.") {
@@ -63,6 +68,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
         "scores.createAnnotationScore" | "scores.updateAnnotationScore" => {
             annotation(store, project, name, input)?
         }
+        "scores.upsertCorrection" => upsert_correction(store, project, input)?,
         "scores.deleteAnnotationScore" => {
             let id = required(input, "id")?;
             let row = store
@@ -148,6 +154,67 @@ fn score_wire(store: &Store, project: &str, mut row: Value) -> Result<Value> {
         row["authorUserName"] = json!("Local");
     }
     Ok(row)
+}
+
+fn upsert_correction(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    let trace = required(input, "traceId")?;
+    let requested_id = required(input, "id")?;
+    let value = input["value"]
+        .as_str()
+        .context("Correction text is required")?;
+    let timestamp = parse_time(&input["timestamp"]).context("Invalid correction timestamp")?;
+    let observation = input
+        .get("observationId")
+        .filter(|id| !id.is_null())
+        .map(|id| id.as_str().context("Invalid observation ID"))
+        .transpose()?;
+    let row = store.transaction(|tx| {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM traces WHERE project=?1 AND id=?2)",
+            params![project,trace],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(fail("NOT_FOUND", "Trace not found"));
+        }
+        if let Some(obs) = observation
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM observations WHERE project=?1 AND trace=?2 AND id=?3)",
+                params![project,trace,obs],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(fail("NOT_FOUND", "Observation not found"));
+        }
+        let existing = tx.query_row(
+            "SELECT id,created_ns FROM scores WHERE project=?1 AND trace=?2 AND name=?3
+             AND json_extract(data,'$.dataType')='CORRECTION' AND json_extract(data,'$.observationId') IS ?4
+             ORDER BY created_ns DESC,id LIMIT 1",
+            params![project,trace,CORRECTION_NAME,observation],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        if existing.as_ref().is_none_or(|(id, _)| id != requested_id)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM scores WHERE project=?1 AND id=?2)",
+                params![project,requested_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(fail("FORBIDDEN", "Score belongs to another target"));
+        }
+        let now = now_ns();
+        let (id, created_ns) = existing.unwrap_or_else(|| (requested_id.to_owned(), now));
+        let row = json!({
+            "id":id,"traceId":trace,"observationId":observation,"sessionId":null,
+            "name":CORRECTION_NAME,"dataType":"CORRECTION","source":"ANNOTATION",
+            "value":0,"longStringValue":value,"stringValue":null,"comment":null,"metadata":{},
+            "configId":null,"datasetRunId":null,"executionTraceId":null,"queueId":input["queueId"],
+            "authorUserId":"confuse-local","environment":input["environment"].as_str().unwrap_or("default"),
+            "timestamp":iso(timestamp),"createdAt":iso(created_ns),"updatedAt":iso(now)
+        });
+        Store::write_score(tx, project, &row, created_ns)?;
+        Ok(row)
+    })?;
+    score_wire(store, project, row)
 }
 
 fn annotation(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {

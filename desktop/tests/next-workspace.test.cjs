@@ -23,6 +23,7 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
       "_app.tsx": "hash",
       "project/[projectId]/index.tsx": "hash",
       "project/[projectId]/prompts/[[...folder]].tsx": "hash",
+      "project/[projectId]/sessions/[sessionId].tsx": "hash",
     },
     publicAssets: ["fonts/IBMPlexMono-Regular.woff2"],
   }, "test-build");
@@ -30,6 +31,17 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
   assert(routes.page("/project/local"));
   assert(routes.page("/project/local/prompts/folder/nested"));
   assert(routes.page("/project/local/prompts/folder%2Fnested"));
+  for (const id of [
+    "kimi-code:sessions/wm_fixture/session_fixture",
+    "https://ci.example.org/builds/42",
+    "builds//42/",
+    "runs/./build-42",
+    "runs/../build-42",
+  ]) {
+    const session = "/project/local/sessions/" + encodeURIComponent(id);
+    assert(routes.page(session), session);
+    assert(routes.render("/_next/data/test-build" + session + ".json"), session);
+  }
   assert(routes.render("/_next/data/test-build/project/local/prompts/folder%2Fnested.json"));
   assert(routes.render("/fonts/IBMPlexMono-Regular.woff2"));
   assert(routes.render("/_next/static/chunks/pages/project/%5BprojectId%5D/index.js"));
@@ -40,9 +52,18 @@ test("the workspace proxy admits pinned pages, assets and build data only", () =
     "/project/local/private",
     "/project/%2e%2e",
     "/project/local/prompts/%2fetc",
+    "/project/local/sessions/session//other",
+    "/project/local/sessions/runs/./build-42",
+    "/project/local/sessions/runs%2F.%2Fbuild-42/extra",
+    "/project/local/sessions/%2e%2e",
+    "/project/local/sessions/session%5cother",
+    "/project/local/sessions/session%00other",
+    "/project/local/prompts/folder%2f%2fother",
     "/project/local/prompts/folder%2f..%2fetc",
     "/project%2flocal/prompts/a",
     "/_next/data/unknown/project/local.json",
+    "/_next/data/test-build/project/local/sessions/%2e%2e.json",
+    "/_next/data/test-build/project/local/sessions/runs%2F.%2Fbuild-42/extra.json",
     "/_next/static/%2e%2e/BUILD_ID",
     "/fonts/missing.woff2",
   ]) assert.equal(routes.render(rejected), false, rejected);
@@ -98,6 +119,13 @@ test("tRPC keeps query dates and refuses mutations over GET or a foreign origin"
   assert.equal(calls[1].value.procedure, "evalsV2.rules.listForExperimentDataset");
   assert.equal((await request("evalsV2.private.unregistered", { projectId: "local" })).status, 501);
   assert.equal(calls.length, 2);
+  assert.equal((await request("events.topicsTranscriptByTraceId", { projectId: "local", traceId: "fixture" })).status, 200);
+  assert.equal((await request("scores.upsertCorrection", { projectId: "local" })).status, 405);
+  assert.equal((await request("scores.upsertCorrection", null, {
+    method: "POST",
+    body: JSON.stringify({ json: { projectId: "local", traceId: "fixture", value: "corrected" } }),
+  })).status, 200);
+  assert.equal(calls[3].value.procedure, "scores.upsertCorrection");
 });
 
 test("prompt history retains both its comment-count Map and version dates", async () => {
@@ -115,5 +143,25 @@ test("prompt history retains both its comment-count Map and version dates", asyn
   assert.deepEqual((await response.json()).result.data, {
     json: data,
     meta: { v: 1, values: { "promptVersions.0.createdAt": ["Date"], commentCounts: ["map"] } },
+  });
+});
+
+test("session cost annotations use the upstream Decimal transformer alongside dates", async () => {
+  const data = [{ inputCost: "0.125", outputCost: "0", totalCost: "0.125", minTimestamp: "2026-11-25T01:00:00.000Z" }];
+  const handle = workspaceApi({ async request() {
+    return { data, dates: ["0.minTimestamp"], decimals: ["0.inputCost", "0.outputCost", "0.totalCost"] };
+  } }, {});
+  const url = new URL("confuse-ui://workspace/api/trpc/sessions.metricsFromEvents");
+  url.searchParams.set("input", JSON.stringify({ json: { projectId: "local", sessionIds: ["fixture"] } }));
+  const response = await handle(new Request(url), url);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).result.data, {
+    json: data,
+    meta: { v: 1, values: {
+      "0.minTimestamp": ["Date"],
+      "0.inputCost": [["custom", "decimal.js"]],
+      "0.outputCost": [["custom", "decimal.js"]],
+      "0.totalCost": [["custom", "decimal.js"]],
+    } },
   });
 });
