@@ -28,8 +28,12 @@ function pageMatcher(entry) {
   };
 }
 
+function workspacePages(catalog) {
+  return Object.keys({ ...catalog.entries, ...catalog.desktopEntries }).filter(entry => !entry.startsWith("_"));
+}
+
 function workspacePaths(catalog, buildId) {
-  const pages = Object.keys(catalog.entries).filter(entry => !entry.startsWith("_")).map(pageMatcher);
+  const pages = workspacePages(catalog).map(pageMatcher);
   const publicAssets = new Set(catalog.publicAssets);
   function matchesPage(parts) {
     if (!pages.some(match => match(parts))) return false;
@@ -81,4 +85,14 @@ function exportGrant(pathname) {
   return /^\/api\/confuse\/batch-export\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(pathname)?.[1] ?? null;
 }
 
-module.exports = { appUrl, exportGrant, mediaGrant, workspacePaths };
+function benchmarkSource(catalog, payload) {
+  const { benchmarkId, sourceIndex } = payload ?? {};
+  const sources = catalog.benchmarkSources ?? {};
+  if (typeof benchmarkId !== "string" || !Object.hasOwn(sources, benchmarkId) ||
+      !Number.isSafeInteger(sourceIndex) || sourceIndex < 0) return null;
+  const value = sources[benchmarkId][sourceIndex];
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  return url?.protocol === "https:" && !url.username && !url.password ? url.href : null;
+}
+
+module.exports = { appUrl, benchmarkSource, exportGrant, mediaGrant, workspacePages, workspacePaths };

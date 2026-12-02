@@ -1,0 +1,1701 @@
+{
+  "schemaVersion": 1,
+  "researchedOn": "2026-12-02",
+  "entries": [
+    {
+      "id": "terminal-bench",
+      "name": "Terminal-Bench",
+      "aliases": [
+        "Terminal Bench",
+        "TBench",
+        "终端基准"
+      ],
+      "maintainer": "Stanford / Harbor / Laude Institute",
+      "capability": "coding",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "4.1.0",
+      "size": {
+        "en": "66 tasks in the full 4.1 release",
+        "zh-CN": "4.1 完整版 66 项任务"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "Terminal-based evaluation of end-to-end technical work.",
+        "zh-CN": "衡量智能体在终端完成端到端技术工作的能力。"
+      },
+      "task": {
+        "en": "Agents complete tasks in isolated terminal environments. Task-specific verifiers check the final state.",
+        "zh-CN": "智能体在隔离终端环境中完成任务，由逐项判分器检查最终状态。"
+      },
+      "metric": {
+        "en": "Task completion rate across repeated trials.",
+        "zh-CN": "多次运行的任务完成率。"
+      },
+      "usage": {
+        "en": "Use it to compare terminal agents on realistic work that spans several steps.",
+        "zh-CN": "适合比较终端智能体处理真实多步任务的能力。"
+      },
+      "comparison": {
+        "en": "Version 4.1 revises the 4.0 verifiers. Compare the same release, task set, harness, and resource budget.",
+        "zh-CN": "4.1 更新了 4.0 的判分器。比较时统一版本、任务集、运行框架和资源预算。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Harbor",
+          "url": "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0"
+        },
+        {
+          "kind": "leaderboard",
+          "name": "Harbor Hub",
+          "url": "https://hub.harborframework.com/datasets/terminal-bench/terminal-bench/5?tab=leaderboard"
+        },
+        {
+          "kind": "adoption",
+          "name": "Artificial Analysis",
+          "url": "https://artificialanalysis.ai/methodology/intelligence-benchmarking"
+        }
+      ]
+    },
+    {
+      "id": "frontiercode",
+      "name": "FrontierCode",
+      "aliases": [
+        "Frontier Code",
+        "FrontierCode-AA"
+      ],
+      "maintainer": "Cognition",
+      "capability": "coding",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "2.0",
+      "size": {
+        "en": "132 tasks in version 2.0",
+        "zh-CN": "2.0 版 132 项任务"
+      },
+      "availability": "partial",
+      "summary": {
+        "en": "Tests whether an agent can produce changes a real repository maintainer would merge.",
+        "zh-CN": "评估智能体能否产出真实仓库维护者愿意合并的代码改动。"
+      },
+      "task": {
+        "en": "Agents implement changes in open-source repositories against requirements written by maintainers.",
+        "zh-CN": "智能体按维护者编写的要求完成开源仓库改动。"
+      },
+      "metric": {
+        "en": "Weighted rubric score. Failing a blocking criterion gives the submission zero credit.",
+        "zh-CN": "按评分细则加权计分，未满足阻断条件的提交得零分。"
+      },
+      "usage": {
+        "en": "Use it when code quality, correctness, and fit with the repository matter alongside task completion.",
+        "zh-CN": "适合同时关注任务完成、代码质量、正确性和与仓库约定一致性的评估。"
+      },
+      "comparison": {
+        "en": "Use the same version, rubric, and evaluation implementation. Cognition and FrontierCode-AA report separate runs.",
+        "zh-CN": "统一版本、评分规则和评测实现。Cognition 与 FrontierCode-AA 各自报告运行结果。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Cognition",
+          "url": "https://cognition.com/blog/frontier-code-2.0"
+        },
+        {
+          "kind": "leaderboard",
+          "name": "Cognition",
+          "url": "https://cognition.com/frontiercode"
+        },
+        {
+          "kind": "adoption",
+          "name": "OpenAI",
+          "url": "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+        }
+      ]
+    },
+    {
+      "id": "frontierswe",
+      "name": "FrontierSWE",
+      "aliases": [
+        "Frontier SWE",
+        "Proximus"
+      ],
+      "maintainer": "Proximal",
+      "capability": "coding",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "v2",
+      "size": {
+        "en": "34 tasks in v2",
+        "zh-CN": "v2 版 34 项任务"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "Measures software engineering agents on unusually long, open-ended projects.",
+        "zh-CN": "衡量软件工程智能体完成长时程开放式项目的能力。"
+      },
+      "task": {
+        "en": "Agents build or improve a substantial system under a fixed time budget, with task-specific evaluation.",
+        "zh-CN": "智能体在固定时间预算内构建或改进较复杂的系统，由各任务独立评分。"
+      },
+      "metric": {
+        "en": "Mean score across five trials (mean@5) on the official v2 board.",
+        "zh-CN": "官方 v2 榜单的五次运行平均得分（mean@5）。"
+      },
+      "usage": {
+        "en": "Use it to compare systems on long-horizon implementation and optimization.",
+        "zh-CN": "适合比较系统执行长时程开发与优化任务的能力。"
+      },
+      "comparison": {
+        "en": "Compare v2 results under the same harness, time budget, and trial aggregation.",
+        "zh-CN": "比较 v2 结果时统一运行框架、时间预算和多次运行汇总方式。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Proximal",
+          "url": "https://www.frontierswe.com/"
+        },
+        {
+          "kind": "website",
+          "name": "Proximal",
+          "url": "https://www.frontierswe.com/blog"
+        },
+        {
+          "kind": "adoption",
+          "name": "Anthropic",
+          "url": "https://www.anthropic.com/claude-fable-and-mythos-5-2"
+        }
+      ]
+    },
+    {
+      "id": "deepswe",
+      "name": "DeepSWE",
+      "aliases": [
+        "Deep SWE",
+        "Datacurve DeepSWE"
+      ],
+      "maintainer": "Datacurve",
+      "capability": "coding",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "v1.1",
+      "size": {
+        "en": "113 tasks in v1.1",
+        "zh-CN": "v1.1 版 113 项任务"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "Tests coding agents on substantial changes across real software repositories.",
+        "zh-CN": "用真实软件仓库中的大型改动评估编程智能体。"
+      },
+      "task": {
+        "en": "Agents submit code for open-source engineering tasks. The committed changes are graded in a clean environment.",
+        "zh-CN": "智能体提交开源工程任务的代码，已提交改动在干净环境中接受判分。"
+      },
+      "metric": {
+        "en": "Pass@1 measured by isolated task verifiers.",
+        "zh-CN": "使用隔离环境中的任务判分器计算 Pass@1。"
+      },
+      "usage": {
+        "en": "Use it for multi-file engineering work across several programming languages.",
+        "zh-CN": "适合比较多种编程语言中涉及多个文件的工程任务。"
+      },
+      "comparison": {
+        "en": "Pin Datacurve v1.1 and record the coding harness and inference settings.",
+        "zh-CN": "固定 Datacurve 的 v1.1 版本，并记录编程运行框架及推理设置。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Datacurve",
+          "url": "https://deepswe.datacurve.ai/blog/deepswe-v1-1"
+        },
+        {
+          "kind": "leaderboard",
+          "name": "Datacurve",
+          "url": "https://deepswe.datacurve.ai/"
+        },
+        {
+          "kind": "dataset",
+          "name": "Datacurve",
+          "url": "https://huggingface.co/datasets/datacurve/deep-swe"
+        },
+        {
+          "kind": "adoption",
+          "name": "Moonshot AI",
+          "url": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro"
+        }
+      ]
+    },
+    {
+      "id": "swe-bench-pro",
+      "name": "SWE-Bench Pro",
+      "aliases": [
+        "SWE Bench Pro V2",
+        "SWE Pro",
+        "SWE-bench Pro Public"
+      ],
+      "maintainer": "Scale AI",
+      "capability": "coding",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "V2",
+      "subset": {
+        "en": "Public split",
+        "zh-CN": "公开集"
+      },
+      "size": {
+        "en": "642 tasks in the public V2 release",
+        "zh-CN": "V2 公开版 642 项任务"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "A refreshed public benchmark for complex software changes in real repositories.",
+        "zh-CN": "用更新后的公开基准评估真实仓库中的复杂软件改动。"
+      },
+      "task": {
+        "en": "Agents resolve repository issues by submitting patches for task-specific tests under a controlled evaluation protocol.",
+        "zh-CN": "智能体提交补丁解决仓库问题，并在受控评测设置下运行任务专属测试。"
+      },
+      "metric": {
+        "en": "Share of tasks resolved on the selected public split.",
+        "zh-CN": "所选公开子集的问题解决率。"
+      },
+      "usage": {
+        "en": "Use it to assess real-world software engineering under consistent evaluation constraints.",
+        "zh-CN": "适合在统一评测约束下衡量真实软件工程能力。"
+      },
+      "comparison": {
+        "en": "State the public V2 split explicitly and record any use of the separate Hard set.",
+        "zh-CN": "明确标注 V2 公开集，使用单独的 Hard 集时也需记录。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Scale Labs",
+          "url": "https://labs.scale.com/blog/swe-bench-pro-v2"
+        },
+        {
+          "kind": "paper",
+          "name": "Scale AI",
+          "url": "https://arxiv.org/abs/2610.24206"
+        },
+        {
+          "kind": "leaderboard",
+          "name": "Scale Labs",
+          "url": "https://labs.scale.com/leaderboard/swe_bench_pro_public_v2?tab=full"
+        }
+      ]
+    },
+    {
+      "id": "swe-bench-verified",
+      "name": "SWE-bench Verified",
+      "aliases": [
+        "SWE Bench Verified",
+        "SWE-bench 500"
+      ],
+      "maintainer": "SWE-bench team / OpenAI",
+      "capability": "coding",
+      "kind": "benchmark",
+      "status": "baseline",
+      "size": {
+        "en": "500 verified issues",
+        "zh-CN": "500 道已核验问题"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "A widely used historical reference for fixing real GitHub issues.",
+        "zh-CN": "修复真实 GitHub 问题时广泛使用的历史基线。"
+      },
+      "task": {
+        "en": "Agents produce patches for issues selected and reviewed by software engineers.",
+        "zh-CN": "智能体为经过软件工程师筛选及核验的问题生成补丁。"
+      },
+      "metric": {
+        "en": "Share of verified issues resolved.",
+        "zh-CN": "已核验问题的解决率。"
+      },
+      "usage": {
+        "en": "Use it to read historical reports or track continuity with earlier evaluations.",
+        "zh-CN": "适合阅读历史报告或与早期评测结果衔接。"
+      },
+      "comparison": {
+        "en": "Consider known test flaws and training exposure when interpreting high scores on the public set.",
+        "zh-CN": "解读公开集高分时，需考虑已知测试缺陷和训练数据接触的影响。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "SWE-bench",
+          "url": "https://www.swebench.com/"
+        },
+        {
+          "kind": "dataset",
+          "name": "SWE-bench",
+          "url": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified"
+        },
+        {
+          "kind": "adoption",
+          "name": "OpenAI",
+          "url": "https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/"
+        }
+      ]
+    },
+    {
+      "id": "osworld",
+      "name": "OSWorld",
+      "aliases": [
+        "OS World",
+        "OSWorld 2.0",
+        "OSWorld-2.1",
+        "Computer Use",
+        "电脑操作"
+      ],
+      "maintainer": "XLang Lab / OSWorld team",
+      "capability": "agents",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "2.1",
+      "availability": "public",
+      "summary": {
+        "en": "Evaluates agents on multi-step workflows that span desktop applications.",
+        "zh-CN": "评估智能体完成跨多个桌面应用的多步工作流。"
+      },
+      "task": {
+        "en": "Agents interact with realistic desktop environments and produce artifacts or changes that are checked against task requirements.",
+        "zh-CN": "智能体在接近真实的桌面环境中操作，由判分器按任务要求检查成果或最终状态。"
+      },
+      "metric": {
+        "en": "Binary task completion and partial reward.",
+        "zh-CN": "完整任务通过率和部分得分。"
+      },
+      "usage": {
+        "en": "Use it for cross-application computer use or multi-step GUI workflow evaluation.",
+        "zh-CN": "适合评估跨应用电脑使用和多步图形界面操作。"
+      },
+      "comparison": {
+        "en": "Specify the release, offline or full set, interaction budget, and whether scores are binary or partial.",
+        "zh-CN": "标注发布版本、离线或完整数据范围、操作预算及完整或部分得分口径。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "XLang Lab",
+          "url": "https://github.com/xlang-ai/OSWorld-V2"
+        },
+        {
+          "kind": "paper",
+          "name": "OSWorld team",
+          "url": "https://arxiv.org/abs/2606.29537"
+        },
+        {
+          "kind": "adoption",
+          "name": "Google DeepMind",
+          "url": "https://deepmind.google/models/gemini/"
+        }
+      ]
+    },
+    {
+      "id": "toolathlon",
+      "name": "Toolathlon-Verified",
+      "aliases": [
+        "Toolathlon",
+        "Tool Decathlon",
+        "工具调用"
+      ],
+      "maintainer": "HKUST NLP",
+      "capability": "agents",
+      "kind": "benchmark",
+      "status": "current",
+      "size": {
+        "en": "108 Verified tasks",
+        "zh-CN": "Verified 版 108 项任务"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "Measures whether a tool-using agent can finish workflows across real applications.",
+        "zh-CN": "衡量工具型智能体完成跨应用工作流的能力。"
+      },
+      "task": {
+        "en": "Multi-step tasks use application tools. A task verifier checks the final state.",
+        "zh-CN": "多步任务通过应用工具执行，并由判分器检查最终状态。"
+      },
+      "metric": {
+        "en": "Pass@1, with Pass@3 and all-three-trial success reported separately on the leaderboard.",
+        "zh-CN": "主要指标为 Pass@1，榜单另报告三次中至少一次和三次全部成功的比率。"
+      },
+      "usage": {
+        "en": "Use it to test whether an agent can reliably coordinate tools across applications.",
+        "zh-CN": "适合测试智能体在多个应用之间可靠协调工具的能力。"
+      },
+      "comparison": {
+        "en": "Use the Verified release and match the reported trial metric and scaffold.",
+        "zh-CN": "使用 Verified 版本，并统一试验指标和运行框架。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "HKUST NLP",
+          "url": "https://github.com/hkust-nlp/Toolathlon"
+        },
+        {
+          "kind": "paper",
+          "name": "OpenReview",
+          "url": "https://openreview.net/forum?id=z53s5p0qhf"
+        },
+        {
+          "kind": "adoption",
+          "name": "Anthropic",
+          "url": "https://assets.claude.com/b514064af1408018e64b1ad24e7d5e75850b4ffd.pdf#page=178"
+        }
+      ]
+    },
+    {
+      "id": "tau3-banking",
+      "name": "τ³-Banking",
+      "aliases": [
+        "Tau3 Banking",
+        "Tau Bench Banking",
+        "τ-bench",
+        "tau knowledge",
+        "银行客服"
+      ],
+      "maintainer": "Sierra",
+      "capability": "agents",
+      "kind": "benchmark",
+      "status": "current",
+      "subset": {
+        "en": "Banking knowledge",
+        "zh-CN": "银行知识子集"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "Tests banking support agents on knowledge retrieval, dialogue, and tool use.",
+        "zh-CN": "测试银行客服智能体的知识检索、对话和工具调用能力。"
+      },
+      "task": {
+        "en": "Agents interact with a simulated customer, apply policy, and complete operations through the available tools.",
+        "zh-CN": "智能体与模拟客户交互，依据服务政策使用工具完成操作。"
+      },
+      "metric": {
+        "en": "Success across repeated seeded trials, reported at the corresponding pass threshold.",
+        "zh-CN": "多次固定种子试验的成功率，按对应的通过门槛汇报。"
+      },
+      "usage": {
+        "en": "Use it to compare customer support workflows where spoken answers and resulting state both matter.",
+        "zh-CN": "适合比较同时要求答复正确和最终操作正确的客服工作流。"
+      },
+      "comparison": {
+        "en": "Match the banking subset, user simulator, retrieval setup, and repeat-pass metric.",
+        "zh-CN": "统一银行子集、用户模拟器、检索设置和重复试验指标。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Sierra",
+          "url": "https://taubench.com/leaderboard/?benchmark=core"
+        },
+        {
+          "kind": "adoption",
+          "name": "Mercor",
+          "url": "https://www.mercor.com/apex/partner-benchmarks/tau-3-banking-leaderboard/?pass=pass-1"
+        }
+      ]
+    },
+    {
+      "id": "agents-last-exam",
+      "name": "Agents’ Last Exam",
+      "aliases": [
+        "Agents' Last Exam",
+        "Agent's Last Exam",
+        "ALE"
+      ],
+      "maintainer": "Agents’ Last Exam Consortium",
+      "capability": "agents",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "v1.1",
+      "availability": "partial",
+      "summary": {
+        "en": "Evaluates agents on long professional tasks with concrete deliverables.",
+        "zh-CN": "评估智能体完成长时程专业任务并交付成果的能力。"
+      },
+      "task": {
+        "en": "Tasks span several domains and require agents to gather information, use tools, and produce a graded artifact.",
+        "zh-CN": "任务覆盖多个领域，要求智能体收集信息、使用工具并产出可评分的成果。"
+      },
+      "metric": {
+        "en": "Task scores aggregated over the leaderboard’s selected benchmark version and split.",
+        "zh-CN": "按榜单所选版本与子集汇总交付物评分。"
+      },
+      "usage": {
+        "en": "Use it to compare end-to-end agent workflows across professional domains.",
+        "zh-CN": "适合比较智能体在多个专业领域处理端到端流程的能力。"
+      },
+      "comparison": {
+        "en": "Record the version, public or held-out scope, runtime limit, and agent framework.",
+        "zh-CN": "记录版本、公开或留出范围、运行时限和智能体运行框架。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Agents’ Last Exam",
+          "url": "https://agents-last-exam.org/leaderboard"
+        },
+        {
+          "kind": "paper",
+          "name": "Agents’ Last Exam",
+          "url": "https://arxiv.org/abs/2606.05405"
+        },
+        {
+          "kind": "adoption",
+          "name": "Google DeepMind",
+          "url": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-neon/"
+        }
+      ]
+    },
+    {
+      "id": "wandr",
+      "name": "WANDR",
+      "aliases": [
+        "Wide and Deep Research",
+        "网页研究",
+        "网页检索"
+      ],
+      "maintainer": "Perplexity",
+      "capability": "agents",
+      "kind": "benchmark",
+      "status": "current",
+      "availability": "public",
+      "summary": {
+        "en": "Measures agents’ ability to research questions that require both broad and deep web search.",
+        "zh-CN": "衡量智能体同时开展广度与深度网页研究的能力。"
+      },
+      "task": {
+        "en": "Agents gather structured results through multiple search paths and information dependencies.",
+        "zh-CN": "智能体沿多条检索路径处理信息依赖，并收集结构化结果。"
+      },
+      "metric": {
+        "en": "Precision and recall under the stated matching protocol.",
+        "zh-CN": "按指定匹配口径计算精确率和召回率。"
+      },
+      "usage": {
+        "en": "Use it to evaluate broad data collection and multi-step web research.",
+        "zh-CN": "适合评估大范围信息收集与多步网页研究。"
+      },
+      "comparison": {
+        "en": "Match the strict or relaxed scoring protocol, search access, and aggregation convention.",
+        "zh-CN": "统一严格或宽松匹配规则、网页访问条件和汇总口径。"
+      },
+      "sources": [
+        {
+          "kind": "paper",
+          "name": "Perplexity",
+          "url": "https://arxiv.org/abs/2608.14747"
+        },
+        {
+          "kind": "website",
+          "name": "Perplexity",
+          "url": "https://github.com/perplexityai/wandr"
+        },
+        {
+          "kind": "adoption",
+          "name": "Anthropic",
+          "url": "https://www.anthropic.com/claude-fable-and-mythos-5-2"
+        }
+      ]
+    },
+    {
+      "id": "hle-diamond",
+      "name": "HLE-Diamond",
+      "aliases": [
+        "HLE Diamond",
+        "Humanity's Last Exam",
+        "人类最后考试"
+      ],
+      "maintainer": "Center for AI Safety / Scale AI",
+      "capability": "reasoning-science",
+      "kind": "benchmark",
+      "status": "current",
+      "availability": "public",
+      "summary": {
+        "en": "A high-difficulty subset of Humanity’s Last Exam for expert knowledge and reasoning.",
+        "zh-CN": "Humanity’s Last Exam 的高难度子集，侧重专家知识与推理。"
+      },
+      "task": {
+        "en": "Models answer carefully selected academic questions with verifiable answers.",
+        "zh-CN": "模型回答经过筛选且具有可核验答案的学术问题。"
+      },
+      "metric": {
+        "en": "Answer accuracy with the stated tool setting.",
+        "zh-CN": "在指定工具设置下的答案正确率。"
+      },
+      "usage": {
+        "en": "Use it to assess headroom on difficult academic reasoning across domains.",
+        "zh-CN": "适合衡量模型在跨学科高难推理中的进一步提升空间。"
+      },
+      "comparison": {
+        "en": "Identify the Diamond split and whether tools were allowed. The full HLE set has a separate scoring population.",
+        "zh-CN": "注明 Diamond 子集及工具是否可用。完整 HLE 使用另一套题目范围。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Center for AI Safety",
+          "url": "https://lastexam.ai/blog/hle-diamond"
+        },
+        {
+          "kind": "dataset",
+          "name": "Center for AI Safety",
+          "url": "https://huggingface.co/datasets/cais/hle-diamond"
+        },
+        {
+          "kind": "adoption",
+          "name": "Google DeepMind",
+          "url": "https://deepmind.google/models/gemini/"
+        }
+      ]
+    },
+    {
+      "id": "critpt",
+      "name": "CritPt",
+      "aliases": [
+        "Critpt",
+        "Critical Point",
+        "CritPt Hard",
+        "物理研究"
+      ],
+      "maintainer": "CritPt team / Artificial Analysis",
+      "capability": "reasoning-science",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "v2",
+      "size": {
+        "en": "70 full challenges, with 40 in the separate Hard subset",
+        "zh-CN": "完整集 70 项挑战，另设 40 项的 Hard 子集"
+      },
+      "availability": "partial",
+      "summary": {
+        "en": "Measures research-level physics reasoning on composite challenges.",
+        "zh-CN": "用复合型挑战衡量研究级物理推理能力。"
+      },
+      "task": {
+        "en": "Models solve challenges requiring several linked physics arguments or calculations.",
+        "zh-CN": "模型完成需要多步物理论证或计算的挑战。"
+      },
+      "metric": {
+        "en": "Full-challenge accuracy. The Hard subset is reported separately.",
+        "zh-CN": "整道挑战的正确率，并单列 Hard 子集得分。"
+      },
+      "usage": {
+        "en": "Use it for high-end physics reasoning where intermediate steps must agree.",
+        "zh-CN": "适合评估要求多步结论一致的高难物理推理。"
+      },
+      "comparison": {
+        "en": "Record v2, full or Hard scope, tool access, and repeat count before comparing scores.",
+        "zh-CN": "比较时标明 v2、完整集或 Hard 子集、工具设置及重复次数。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "CritPt",
+          "url": "https://critpt.com/"
+        },
+        {
+          "kind": "paper",
+          "name": "CritPt team",
+          "url": "https://arxiv.org/abs/2509.26574"
+        },
+        {
+          "kind": "adoption",
+          "name": "Artificial Analysis",
+          "url": "https://artificialanalysis.ai/methodology/intelligence-benchmarking#critpt-v2"
+        }
+      ]
+    },
+    {
+      "id": "terminal-bench-science",
+      "name": "Terminal-Bench-Science",
+      "aliases": [
+        "Terminal Bench Science",
+        "TB Science",
+        "科学工作流"
+      ],
+      "maintainer": "Stanford / Harbor / Laude Institute",
+      "capability": "reasoning-science",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "0.1",
+      "size": {
+        "en": "70 tasks in version 0.1",
+        "zh-CN": "0.1 版 70 项任务"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "Tests agents on expert-curated scientific workflows executed in terminal environments.",
+        "zh-CN": "评估智能体在终端中执行专家筛选的科学工作流。"
+      },
+      "task": {
+        "en": "Agents complete research-oriented tasks and produce artifacts evaluated by task verifiers.",
+        "zh-CN": "智能体完成研究型任务并交付由判分器检查的成果。"
+      },
+      "metric": {
+        "en": "Resolution rate across the leaderboard’s repeated trials.",
+        "zh-CN": "官方榜单多次试验的任务解决率。"
+      },
+      "usage": {
+        "en": "Use it to assess the combination of tool use, quantitative reasoning, and scientific workflow execution.",
+        "zh-CN": "适合评估综合使用工具、定量推理和执行科学工作流的能力。"
+      },
+      "comparison": {
+        "en": "Match the benchmark release, agent harness, and execution budget across results.",
+        "zh-CN": "比较结果时统一基准版本、智能体运行框架与执行预算。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Terminal-Bench-Science",
+          "url": "https://www.terminal-bench-science.ai/"
+        },
+        {
+          "kind": "leaderboard",
+          "name": "Harbor Hub",
+          "url": "https://hub.harborframework.com/orgs/terminal-bench-science/datasets/terminal-bench-science"
+        },
+        {
+          "kind": "adoption",
+          "name": "OpenAI",
+          "url": "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+        }
+      ]
+    },
+    {
+      "id": "arc-agi-3",
+      "name": "ARC-AGI-3",
+      "aliases": [
+        "ARC AGI 3",
+        "ARC Prize",
+        "抽象推理"
+      ],
+      "maintainer": "ARC Prize Foundation",
+      "capability": "reasoning-science",
+      "kind": "benchmark",
+      "status": "current",
+      "availability": "partial",
+      "summary": {
+        "en": "Tests whether an agent can infer rules in unfamiliar interactive environments.",
+        "zh-CN": "考察智能体能否在陌生的交互环境中探索并归纳规则。"
+      },
+      "task": {
+        "en": "An agent explores turn-based abstract environments, infers goals, and chooses actions to finish levels.",
+        "zh-CN": "智能体探索回合制抽象环境，推断目标并选择行动完成关卡。"
+      },
+      "metric": {
+        "en": "Official environment score with configuration and cost reported separately.",
+        "zh-CN": "按官方口径汇总环境得分，并另列运行配置和成本。"
+      },
+      "usage": {
+        "en": "Use it for interactive reasoning and learning from feedback in novel environments.",
+        "zh-CN": "适合评估未知环境中的交互推理与反馈学习能力。"
+      },
+      "comparison": {
+        "en": "Match the Standard or Provider Adapter harness. Earlier ARC-AGI versions use different tasks and protocols.",
+        "zh-CN": "统一 Standard 或 Provider Adapter 运行框架。早期 ARC-AGI 版本采用各自的任务与协议。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "ARC Prize",
+          "url": "https://arcprize.org/leaderboard"
+        },
+        {
+          "kind": "paper",
+          "name": "ARC Prize",
+          "url": "https://arcprize.org/media/ARC_AGI_3_Technical_Report.pdf"
+        },
+        {
+          "kind": "adoption",
+          "name": "Epoch AI",
+          "url": "https://epoch.ai/benchmarks/arc-agi-3/review"
+        }
+      ]
+    },
+    {
+      "id": "gpqa-diamond",
+      "name": "GPQA Diamond",
+      "aliases": [
+        "GPQA-Diamond",
+        "Graduate-Level Google-Proof Q&A",
+        "科学问答"
+      ],
+      "maintainer": "GPQA authors",
+      "capability": "reasoning-science",
+      "kind": "benchmark",
+      "status": "baseline",
+      "size": {
+        "en": "198 questions in Diamond",
+        "zh-CN": "Diamond 子集 198 道题"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "A mature reference for graduate-level science question answering.",
+        "zh-CN": "研究生级科学问答的成熟基线。"
+      },
+      "task": {
+        "en": "Models answer expert-written multiple-choice questions in biology, physics, and chemistry.",
+        "zh-CN": "模型解答由专家编写的生物、物理和化学多项选择题。"
+      },
+      "metric": {
+        "en": "Accuracy on the Diamond split.",
+        "zh-CN": "Diamond 子集的答题正确率。"
+      },
+      "usage": {
+        "en": "Use it to connect with prior science QA evaluations and model reports.",
+        "zh-CN": "适合对照过往科学问答评测和模型报告。"
+      },
+      "comparison": {
+        "en": "Compare the same split and tool setting. Leading scores leave limited headroom on this set.",
+        "zh-CN": "统一子集及工具设置。领先模型在该集合上的得分已接近上限。"
+      },
+      "sources": [
+        {
+          "kind": "paper",
+          "name": "GPQA",
+          "url": "https://arxiv.org/abs/2311.12022"
+        },
+        {
+          "kind": "dataset",
+          "name": "GPQA",
+          "url": "https://huggingface.co/datasets/Idavidrein/gpqa"
+        },
+        {
+          "kind": "adoption",
+          "name": "Stanford AI Index",
+          "url": "https://hai.stanford.edu/assets/files/ai_index_report_2026.pdf#page=75"
+        }
+      ]
+    },
+    {
+      "id": "automationbench",
+      "name": "AutomationBench",
+      "aliases": [
+        "Automation Bench",
+        "Zapier",
+        "AutomationBench-AA",
+        "业务自动化"
+      ],
+      "maintainer": "Zapier",
+      "capability": "knowledge-work",
+      "kind": "benchmark",
+      "status": "current",
+      "size": {
+        "en": "600 tasks in the public set",
+        "zh-CN": "公开集 600 项任务"
+      },
+      "availability": "partial",
+      "summary": {
+        "en": "Evaluates whether an agent can execute real business workflows across SaaS applications.",
+        "zh-CN": "评估智能体是否能完成跨 SaaS 应用的真实业务流程。"
+      },
+      "task": {
+        "en": "Agents change application state according to business rules, and evaluators verify the result.",
+        "zh-CN": "智能体依据业务规则修改应用状态，由判分器验证最终结果。"
+      },
+      "metric": {
+        "en": "Task pass rate under the stated verifier and grading threshold.",
+        "zh-CN": "在指定判分器与通过门槛下的任务通过率。"
+      },
+      "usage": {
+        "en": "Use it to compare workflow automation where tool execution and business rules both matter.",
+        "zh-CN": "适合比较同时要求工具操作准确和业务规则合规的流程自动化。"
+      },
+      "comparison": {
+        "en": "Identify the public set, official held-out board, or independent evaluation and its strictness setting.",
+        "zh-CN": "注明公开集、官方留出榜单或独立评测，并记录严格度设置。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Zapier",
+          "url": "https://github.com/zapier/AutomationBench"
+        },
+        {
+          "kind": "paper",
+          "name": "Zapier",
+          "url": "https://arxiv.org/abs/2604.18934"
+        },
+        {
+          "kind": "adoption",
+          "name": "Artificial Analysis",
+          "url": "https://artificialanalysis.ai/articles/announcing-zapier-automationbench-aa"
+        }
+      ]
+    },
+    {
+      "id": "gdp-pdf",
+      "name": "GDP.pdf",
+      "aliases": [
+        "GDP PDF",
+        "GDPPDF",
+        "专业文档理解"
+      ],
+      "maintainer": "Surge AI",
+      "capability": "knowledge-work",
+      "kind": "benchmark",
+      "status": "current",
+      "availability": "results",
+      "summary": {
+        "en": "Measures grounded reasoning over real professional PDF documents.",
+        "zh-CN": "衡量基于真实专业 PDF 文档进行有据推理的能力。"
+      },
+      "task": {
+        "en": "Models answer questions that require finding evidence and reasoning across document text, tables, or charts.",
+        "zh-CN": "模型从文档正文、表格或图表中定位证据并据此回答问题。"
+      },
+      "metric": {
+        "en": "Rubric score and strict task-level pass rate.",
+        "zh-CN": "评分细则得分与严格任务通过率。"
+      },
+      "usage": {
+        "en": "Use it to assess document understanding and evidence-grounded professional workflows.",
+        "zh-CN": "适合评估文档理解与要求可追溯证据的专业工作流。"
+      },
+      "comparison": {
+        "en": "Match document inputs, tool access, and the scoring protocol of the reported run.",
+        "zh-CN": "统一输入文档、工具设置和报告所用的评分口径。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Surge AI",
+          "url": "https://surgehq.ai/benchmarks/gdp-pdf"
+        },
+        {
+          "kind": "paper",
+          "name": "Surge AI",
+          "url": "https://arxiv.org/abs/2607.11192"
+        },
+        {
+          "kind": "adoption",
+          "name": "Artificial Analysis",
+          "url": "https://artificialanalysis.ai/methodology/intelligence-benchmarking"
+        }
+      ]
+    },
+    {
+      "id": "apex-agents",
+      "name": "APEX-Agents",
+      "aliases": [
+        "APEX Agents",
+        "Mercor APEX",
+        "专业服务"
+      ],
+      "maintainer": "Mercor",
+      "capability": "knowledge-work",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "1.1",
+      "availability": "public",
+      "summary": {
+        "en": "Tests whether agents can deliver realistic investment banking, consulting, and legal work.",
+        "zh-CN": "测试智能体能否交付真实的投行、咨询和法律工作成果。"
+      },
+      "task": {
+        "en": "Agents use applications and source materials to produce professional deliverables graded against expert rubrics.",
+        "zh-CN": "智能体使用应用和资料制作专业交付物，由专家制定的细则判分。"
+      },
+      "metric": {
+        "en": "Pass@1 and average rubric score.",
+        "zh-CN": "Pass@1 与评分细则均分。"
+      },
+      "usage": {
+        "en": "Use it to compare long-horizon professional services work across applications.",
+        "zh-CN": "适合比较跨应用、长时程的专业服务工作。"
+      },
+      "comparison": {
+        "en": "Pin version 1.1, and read full-task pass and partial rubric credit as distinct metrics.",
+        "zh-CN": "固定 1.1 版，并分别解读完整任务是否通过及细则部分得分。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Mercor",
+          "url": "https://www.mercor.com/blog/introducing-apex-agents-1-1/"
+        },
+        {
+          "kind": "leaderboard",
+          "name": "Mercor",
+          "url": "https://www.mercor.com/apex/apex-agents-leaderboard/"
+        },
+        {
+          "kind": "dataset",
+          "name": "Mercor",
+          "url": "https://huggingface.co/datasets/mercor/apex-agents-v1.1"
+        }
+      ]
+    },
+    {
+      "id": "gdpval",
+      "name": "GDPval",
+      "aliases": [
+        "GDP Val",
+        "GDPval Gold",
+        "职业任务"
+      ],
+      "maintainer": "OpenAI",
+      "capability": "knowledge-work",
+      "kind": "benchmark",
+      "status": "baseline",
+      "subset": {
+        "en": "Public Gold split",
+        "zh-CN": "公开 Gold 集"
+      },
+      "size": {
+        "en": "220 tasks in the public Gold split",
+        "zh-CN": "公开 Gold 集 220 项任务"
+      },
+      "availability": "partial",
+      "summary": {
+        "en": "An established benchmark for economically valuable occupational work.",
+        "zh-CN": "用于评估具有经济价值的职业任务的成熟基线。"
+      },
+      "task": {
+        "en": "Models produce document, spreadsheet, slide, or other deliverables for real work tasks. Experts compare outputs with professional references.",
+        "zh-CN": "模型为真实工作任务制作文档、表格、演示稿等成果，再由专家与专业参考成果进行对比。"
+      },
+      "metric": {
+        "en": "Expert blind-comparison win rate and tie rate on the public Gold split.",
+        "zh-CN": "公开 Gold 集的专家盲评胜率和平局率。"
+      },
+      "usage": {
+        "en": "Use it as a baseline for professional deliverables and historical model comparisons.",
+        "zh-CN": "适合作为专业工作成果的评测基线和历史模型对照。"
+      },
+      "comparison": {
+        "en": "Identify the Gold split and grader. Automated graders and later variants report their own protocols.",
+        "zh-CN": "标注 Gold 子集和判分方。自动判分及后续版本各有评测协议。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "OpenAI",
+          "url": "https://openai.com/index/gdpval/"
+        },
+        {
+          "kind": "dataset",
+          "name": "OpenAI",
+          "url": "https://huggingface.co/datasets/openai/gdpval"
+        },
+        {
+          "kind": "adoption",
+          "name": "Google DeepMind",
+          "url": "https://github.com/google-deepmind/gbench/blob/main/docs/evals/gdpval.md"
+        }
+      ]
+    },
+    {
+      "id": "mmlu-pro",
+      "name": "MMLU-Pro",
+      "aliases": [
+        "MMLU Pro",
+        "Massive Multitask Language Understanding Pro",
+        "跨学科知识"
+      ],
+      "maintainer": "TIGER-AI-Lab",
+      "capability": "knowledge-reliability",
+      "kind": "benchmark",
+      "status": "baseline",
+      "availability": "public",
+      "summary": {
+        "en": "A mature cross-disciplinary knowledge and reasoning baseline.",
+        "zh-CN": "跨学科知识与推理的成熟基线。"
+      },
+      "task": {
+        "en": "Models answer multiple-choice questions with more distractors and harder reasoning than the original MMLU.",
+        "zh-CN": "模型回答多项选择题，题目具有更多干扰选项和更高推理难度。"
+      },
+      "metric": {
+        "en": "Multiple-choice accuracy across subjects.",
+        "zh-CN": "跨学科多项选择题的正确率。"
+      },
+      "usage": {
+        "en": "Use it to compare broad knowledge across historical and recent model reports.",
+        "zh-CN": "适合对照历史与近期模型报告中的广域知识表现。"
+      },
+      "comparison": {
+        "en": "Match prompting and aggregation, and use the MMLU-Pro scores for comparisons at this difficulty.",
+        "zh-CN": "统一提示和汇总方式，以 MMLU-Pro 得分进行相同难度下的比较。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "TIGER-AI-Lab",
+          "url": "https://github.com/TIGER-AI-Lab/MMLU-Pro"
+        },
+        {
+          "kind": "paper",
+          "name": "MMLU-Pro team",
+          "url": "https://arxiv.org/abs/2406.01574"
+        },
+        {
+          "kind": "adoption",
+          "name": "Mercor",
+          "url": "https://www.mercor.com/apex/methodology/"
+        }
+      ]
+    },
+    {
+      "id": "aa-omniscience",
+      "name": "AA-Omniscience",
+      "aliases": [
+        "AA Omniscience",
+        "hallucination",
+        "幻觉",
+        "事实可靠性"
+      ],
+      "maintainer": "Artificial Analysis",
+      "capability": "knowledge-reliability",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "v1.1",
+      "size": {
+        "en": "3,000 questions in the v1.1 evaluation set",
+        "zh-CN": "v1.1 评测集 3,000 道题"
+      },
+      "availability": "partial",
+      "summary": {
+        "en": "Evaluates factual knowledge while penalizing incorrect guessing.",
+        "zh-CN": "衡量事实知识，并对错误猜测扣分。"
+      },
+      "task": {
+        "en": "Models answer domain questions or abstain when uncertain.",
+        "zh-CN": "模型回答来自不同领域的问题，也可在不确定时弃答。"
+      },
+      "metric": {
+        "en": "Net score rewards correct answers and penalizes wrong answers.",
+        "zh-CN": "净分奖励正确回答，扣除错误回答。"
+      },
+      "usage": {
+        "en": "Use it where factual reliability and the ability to abstain matter.",
+        "zh-CN": "适合评估重视事实可靠性及适时弃答的场景。"
+      },
+      "comparison": {
+        "en": "Compare v1.1 results on the same set and distinguish net score from raw accuracy.",
+        "zh-CN": "使用相同的 v1.1 数据范围，分别看净分和原始正确率。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Artificial Analysis",
+          "url": "https://artificialanalysis.ai/evaluations/omniscience"
+        },
+        {
+          "kind": "dataset",
+          "name": "Artificial Analysis",
+          "url": "https://huggingface.co/datasets/ArtificialAnalysis/AA-Omniscience-Public-v1.1"
+        },
+        {
+          "kind": "paper",
+          "name": "Artificial Analysis",
+          "url": "https://arxiv.org/abs/2511.13029"
+        }
+      ]
+    },
+    {
+      "id": "global-mmlu-lite",
+      "name": "Global-MMLU-Lite",
+      "aliases": [
+        "Global MMLU Lite",
+        "GMMLU Lite",
+        "多语言知识"
+      ],
+      "maintainer": "Cohere Labs",
+      "capability": "multilingual",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "3.0",
+      "availability": "public",
+      "summary": {
+        "en": "Compares cross-disciplinary knowledge across languages and cultural contexts.",
+        "zh-CN": "比较不同语言及文化语境中的跨学科知识表现。"
+      },
+      "task": {
+        "en": "Models answer multilingual multiple-choice questions with culturally sensitive and culturally agnostic subsets.",
+        "zh-CN": "模型回答多语种多项选择题，题目划分为文化相关与文化无关子集。"
+      },
+      "metric": {
+        "en": "Accuracy per language and cultural subset.",
+        "zh-CN": "分别按语言与文化子集统计正确率。"
+      },
+      "usage": {
+        "en": "Use it to examine performance gaps across languages.",
+        "zh-CN": "适合检查不同语言间的表现差距。"
+      },
+      "comparison": {
+        "en": "State the dataset revision, language list, cultural subset, and averaging convention.",
+        "zh-CN": "注明数据集版本、语言清单、文化子集和汇总方式。"
+      },
+      "sources": [
+        {
+          "kind": "dataset",
+          "name": "Cohere Labs",
+          "url": "https://huggingface.co/datasets/CohereLabs/Global-MMLU-Lite"
+        },
+        {
+          "kind": "paper",
+          "name": "Global-MMLU team",
+          "url": "https://aclanthology.org/2025.acl-long.919/"
+        },
+        {
+          "kind": "adoption",
+          "name": "EvalScope",
+          "url": "https://evalscope.readthedocs.io/en/latest/benchmarks/global_mmlu_lite.html"
+        }
+      ],
+      "license": {
+        "en": "Apache-2.0 (dataset)",
+        "zh-CN": "Apache-2.0（数据集）"
+      }
+    },
+    {
+      "id": "aa-lcr",
+      "name": "AA-LCR",
+      "aliases": [
+        "Artificial Analysis Long Context Reasoning",
+        "AA LCR",
+        "长上下文推理"
+      ],
+      "maintainer": "Artificial Analysis",
+      "capability": "long-context",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "v1.1",
+      "size": {
+        "en": "100 questions in v1.1",
+        "zh-CN": "v1.1 版 100 道题"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "Measures difficult reasoning across several long real-world documents.",
+        "zh-CN": "衡量模型综合多个真实长文档进行高难推理的能力。"
+      },
+      "task": {
+        "en": "Models answer questions that require locating and synthesizing information across a document set.",
+        "zh-CN": "模型需要在一组文档中定位并综合信息来回答问题。"
+      },
+      "metric": {
+        "en": "Answer correctness on the official question set.",
+        "zh-CN": "官方题集上的答案正确率。"
+      },
+      "usage": {
+        "en": "Use it for long-document research, synthesis, and question answering.",
+        "zh-CN": "适合评估长文档研究、综合分析与问答。"
+      },
+      "comparison": {
+        "en": "Record v1.1, context preprocessing, tool access, and the grading implementation.",
+        "zh-CN": "记录 v1.1、上下文预处理、工具设置及判分实现。"
+      },
+      "sources": [
+        {
+          "kind": "dataset",
+          "name": "Artificial Analysis",
+          "url": "https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR"
+        },
+        {
+          "kind": "leaderboard",
+          "name": "Kaggle",
+          "url": "https://www.kaggle.com/benchmarks/artificial-analysis/aa-lcr/versions/1"
+        },
+        {
+          "kind": "adoption",
+          "name": "Mercor",
+          "url": "https://www.mercor.com/apex/oss-benchmarks/oss-aa-lcr-leaderboard/"
+        }
+      ],
+      "license": {
+        "en": "Apache-2.0 (dataset)",
+        "zh-CN": "Apache-2.0（数据集）"
+      }
+    },
+    {
+      "id": "ifbench",
+      "name": "IFBench",
+      "aliases": [
+        "IF Bench",
+        "Instruction Following",
+        "指令遵循"
+      ],
+      "maintainer": "Allen Institute for AI",
+      "capability": "instruction-following",
+      "kind": "benchmark",
+      "status": "current",
+      "availability": "public",
+      "summary": {
+        "en": "Measures precise instruction following on verifiable output constraints.",
+        "zh-CN": "用可验证的输出约束衡量指令遵循的准确性。"
+      },
+      "task": {
+        "en": "Prompts require an output to satisfy several programmatically checkable rules.",
+        "zh-CN": "提示要求输出同时满足多条可程序化检查的规则。"
+      },
+      "metric": {
+        "en": "Prompt-level accuracy under strict or loose checking.",
+        "zh-CN": "严格或宽松检查下的提示级准确率。"
+      },
+      "usage": {
+        "en": "Use it to assess model behavior when formatting and detailed constraints affect correctness.",
+        "zh-CN": "适合评估格式或细粒度约束会影响正确性的场景。"
+      },
+      "comparison": {
+        "en": "Match the turn setting and scoring mode, and distinguish prompt-level accuracy from individual-instruction accuracy.",
+        "zh-CN": "统一轮次设置和判分口径，分别查看提示级与单条指令准确率。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Ai2",
+          "url": "https://github.com/allenai/IFBench"
+        },
+        {
+          "kind": "paper",
+          "name": "Ai2",
+          "url": "https://arxiv.org/abs/2507.02833"
+        },
+        {
+          "kind": "dataset",
+          "name": "Ai2",
+          "url": "https://huggingface.co/datasets/allenai/IFBench_test"
+        },
+        {
+          "kind": "adoption",
+          "name": "Artificial Analysis",
+          "url": "https://artificialanalysis.ai/evaluations/ifbench"
+        }
+      ],
+      "license": {
+        "en": "ODC-BY-1.0 (test dataset). Separate terms apply to third-party model outputs.",
+        "zh-CN": "ODC-BY-1.0（测试数据集）。第三方模型输出适用各自的条款。"
+      }
+    },
+    {
+      "id": "mmmu-pro",
+      "name": "MMMU-Pro",
+      "aliases": [
+        "MMMU Pro",
+        "Multimodal Understanding",
+        "图文推理"
+      ],
+      "maintainer": "MMMU Benchmark team",
+      "capability": "multimodal",
+      "kind": "benchmark",
+      "status": "current",
+      "availability": "public",
+      "summary": {
+        "en": "Evaluates expert-level reasoning across visual and textual information.",
+        "zh-CN": "评估模型综合视觉和文字信息进行专家级推理的能力。"
+      },
+      "task": {
+        "en": "Models solve image-dependent questions across several academic disciplines.",
+        "zh-CN": "模型回答多个学科中需要理解图像才能完成的问题。"
+      },
+      "metric": {
+        "en": "Accuracy under the Standard or Vision protocol.",
+        "zh-CN": "Standard 或 Vision 协议下的正确率。"
+      },
+      "usage": {
+        "en": "Use it to assess multimodal reasoning across academic domains.",
+        "zh-CN": "适合评估跨学科的图文理解与推理。"
+      },
+      "comparison": {
+        "en": "State the variant, such as Standard with ten options or Vision, and specify whether tools were enabled.",
+        "zh-CN": "注明具体变体，例如十选项 Standard 或 Vision，并记录是否启用工具。"
+      },
+      "sources": [
+        {
+          "kind": "paper",
+          "name": "MMMU Benchmark team",
+          "url": "https://arxiv.org/abs/2409.02813"
+        },
+        {
+          "kind": "dataset",
+          "name": "MMMU Benchmark team",
+          "url": "https://huggingface.co/datasets/MMMU/MMMU_Pro"
+        },
+        {
+          "kind": "adoption",
+          "name": "Thinking Machines Lab",
+          "url": "https://thinkingmachines.ai/news/inkling-2-small/"
+        }
+      ],
+      "license": {
+        "en": "Apache-2.0 (dataset)",
+        "zh-CN": "Apache-2.0（数据集）"
+      }
+    },
+    {
+      "id": "chartography",
+      "name": "Chartography",
+      "aliases": [
+        "Chartogarphy",
+        "Professional Chart Understanding",
+        "图表理解"
+      ],
+      "maintainer": "Surge AI",
+      "capability": "multimodal",
+      "kind": "benchmark",
+      "status": "current",
+      "size": {
+        "en": "100 tasks in the published benchmark design",
+        "zh-CN": "论文所述评测设计包含 100 项任务"
+      },
+      "availability": "results",
+      "summary": {
+        "en": "Tests how accurately models read specialized professional charts.",
+        "zh-CN": "衡量模型解读专业图表的准确性。"
+      },
+      "task": {
+        "en": "Professionals write and verify questions based on charts used in their fields.",
+        "zh-CN": "专业人士根据行业常用图表编写并核验问题。"
+      },
+      "metric": {
+        "en": "Answer accuracy, with tool access recorded.",
+        "zh-CN": "答题正确率，并标注是否使用工具。"
+      },
+      "usage": {
+        "en": "Use it to assess reading of dense or domain-specific visualizations.",
+        "zh-CN": "适合评估模型解读信息密集或领域专用图表的能力。"
+      },
+      "comparison": {
+        "en": "Compare results from the same task set and tool setting.",
+        "zh-CN": "使用相同的任务集与工具设置比较结果。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Surge AI",
+          "url": "https://surgehq.ai/benchmarks/chartography"
+        },
+        {
+          "kind": "paper",
+          "name": "Surge AI",
+          "url": "https://arxiv.org/abs/2608.10677"
+        },
+        {
+          "kind": "adoption",
+          "name": "Anthropic",
+          "url": "https://www.anthropic.com/claude-fable-and-mythos-5-2"
+        }
+      ]
+    },
+    {
+      "id": "zerobench",
+      "name": "ZeroBench",
+      "aliases": [
+        "ZeroBench Main",
+        "Zero Bench",
+        "高难视觉推理"
+      ],
+      "maintainer": "ZeroBench authors",
+      "capability": "multimodal",
+      "kind": "benchmark",
+      "status": "current",
+      "version": "v3",
+      "subset": {
+        "en": "Main set",
+        "zh-CN": "主集"
+      },
+      "size": {
+        "en": "100 questions in the main set",
+        "zh-CN": "主集 100 道题"
+      },
+      "availability": "public",
+      "summary": {
+        "en": "A compact collection of difficult tasks for visual reasoning.",
+        "zh-CN": "面向视觉推理的精简高难题集。"
+      },
+      "task": {
+        "en": "Models interpret images and reason through problems that often require several visual steps.",
+        "zh-CN": "模型理解图像并解决通常需要多步视觉推理的问题。"
+      },
+      "metric": {
+        "en": "Pass@1 on the main questions.",
+        "zh-CN": "主集问题的 Pass@1。"
+      },
+      "usage": {
+        "en": "Use it to check visual reasoning beyond recognition and straightforward perception.",
+        "zh-CN": "适合检验涉及多步推理的视觉能力。"
+      },
+      "comparison": {
+        "en": "Match the revision, main or subquestion scope, and tool setting.",
+        "zh-CN": "统一版本、主问题或子问题范围及工具设置。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "ZeroBench",
+          "url": "https://zerobench.github.io/"
+        },
+        {
+          "kind": "paper",
+          "name": "ZeroBench authors",
+          "url": "https://arxiv.org/abs/2502.09696"
+        },
+        {
+          "kind": "adoption",
+          "name": "Moonshot AI",
+          "url": "https://huggingface.co/moonshotai/Kimi-K3.1-Pro"
+        }
+      ]
+    },
+    {
+      "id": "aa-intelligence-index",
+      "name": "Artificial Analysis Intelligence Index",
+      "aliases": [
+        "AA Intelligence Index",
+        "Artificial Analysis Index",
+        "AA 指数"
+      ],
+      "maintainer": "Artificial Analysis",
+      "capability": "overall",
+      "kind": "index",
+      "status": "current",
+      "version": "v5.0.2",
+      "size": {
+        "en": "Nine evaluations in v5.0.2",
+        "zh-CN": "v5.0.2 汇总九项评测"
+      },
+      "availability": "live",
+      "summary": {
+        "en": "A composite index spanning knowledge work, coding, science, and general knowledge.",
+        "zh-CN": "汇总知识工作、代码工程、科学与通用知识的综合指数。"
+      },
+      "task": {
+        "en": "Artificial Analysis combines nine separately run evaluations using published weights.",
+        "zh-CN": "Artificial Analysis 按公开权重汇总九项独立运行的评测。"
+      },
+      "metric": {
+        "en": "Weighted composite Intelligence Index score.",
+        "zh-CN": "加权计算的综合 Intelligence Index 得分。"
+      },
+      "usage": {
+        "en": "Use it for a broad comparison and consult component scores for a particular workload.",
+        "zh-CN": "适合做广域能力对比，具体工作负载可参考各分项。"
+      },
+      "comparison": {
+        "en": "Match the exact index revision and inspect its components and weights when interpreting changes.",
+        "zh-CN": "统一指数版本，并检查分项构成和权重后再解读结果变化。"
+      },
+      "sources": [
+        {
+          "kind": "website",
+          "name": "Artificial Analysis",
+          "url": "https://artificialanalysis.ai/methodology/intelligence-benchmarking"
+        },
+        {
+          "kind": "website",
+          "name": "Artificial Analysis v5",
+          "url": "https://artificialanalysis.ai/articles/artificial-analysis-intelligence-index-v5/"
+        },
+        {
+          "kind": "adoption",
+          "name": "Google DeepMind",
+          "url": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-neon/"
+        }
+      ]
+    },
+    {
+      "id": "vals-index",
+      "name": "Vals Index",
+      "aliases": [
+        "Vals AI Index",
+        "Vals 综合指数"
+      ],
+      "maintainer": "Vals AI",
+      "capability": "overall",
+      "kind": "index",
+      "status": "current",
+      "availability": "live",
+      "summary": {
+        "en": "An independent composite index of performance across professional evaluations.",
+        "zh-CN": "汇总多个专业能力评测结果的独立综合指数。"
+      },
+      "task": {
+        "en": "Vals AI runs a selection of evaluations and aggregates their results under a published methodology.",
+        "zh-CN": "Vals AI 运行所选评测，并按公开方法汇总得分。"
+      },
+      "metric": {
+        "en": "Composite Vals Index score.",
+        "zh-CN": "综合 Vals Index 得分。"
+      },
+      "usage": {
+        "en": "Use it for a broad comparison of models across the professional tasks covered by its components.",
+        "zh-CN": "适合在所含专业任务范围内比较模型的综合表现。"
+      },
+      "comparison": {
+        "en": "Check the leaderboard date, benchmark mix, and effort setting before comparing scores.",
+        "zh-CN": "比较得分时核对榜单日期、分项构成和推理强度。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Vals AI",
+          "url": "https://www.vals.ai/benchmarks/vals_index"
+        },
+        {
+          "kind": "adoption",
+          "name": "Google DeepMind",
+          "url": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-neon/"
+        }
+      ]
+    },
+    {
+      "id": "arena-text",
+      "name": "Text Arena",
+      "aliases": [
+        "Arena Text",
+        "Chatbot Arena",
+        "LMArena",
+        "LM Arena",
+        "人类偏好"
+      ],
+      "maintainer": "Arena",
+      "capability": "overall",
+      "kind": "leaderboard",
+      "status": "current",
+      "availability": "live",
+      "summary": {
+        "en": "A live leaderboard of human preferences for text-model responses.",
+        "zh-CN": "根据人类对文本回答的偏好生成的实时排行榜。"
+      },
+      "task": {
+        "en": "Users vote for a preferred response in anonymous pairwise comparisons.",
+        "zh-CN": "用户在匿名成对回答中选择更偏好的回复。"
+      },
+      "metric": {
+        "en": "Arena Score estimated from pairwise votes and reported with uncertainty.",
+        "zh-CN": "由成对投票估计 Arena Score，并报告其不确定性。"
+      },
+      "usage": {
+        "en": "Use it to understand aggregate user preference for conversational text responses.",
+        "zh-CN": "适合了解用户对对话式文本回答的整体偏好。"
+      },
+      "comparison": {
+        "en": "Compare entries from the same arena, date, and filter setting, and account for confidence intervals.",
+        "zh-CN": "在相同竞技场、日期和筛选设置下比较，并考虑置信区间。"
+      },
+      "sources": [
+        {
+          "kind": "leaderboard",
+          "name": "Arena",
+          "url": "https://arena.ai/leaderboard/chat/text"
+        },
+        {
+          "kind": "website",
+          "name": "Arena",
+          "url": "https://arena.ai/blog/arena-rank"
+        }
+      ]
+    }
+  ]
+}

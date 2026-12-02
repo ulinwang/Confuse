@@ -3,8 +3,9 @@ import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { stageSource } from "./source.mjs";
+import { benchmarkPages, stageSource } from "./source.mjs";
 import { bundleTranscript } from "./transcript.mjs";
+import { benchmarkCatalog } from "./overlay/src/features/benchmarks/catalog.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const workspace = path.join(root, ".workspace");
@@ -203,6 +204,12 @@ replace(appShellUserMenu, '        onCloseAutoFocus={onCloseAutoFocus}', `      
         }}`);
 
 const authenticatedLayout = path.join(src, "components/layouts/app-layout/variants/AuthenticatedLayout.tsx");
+const benchmarkPathnames = JSON.stringify(benchmarkPages.map(file => "/" + file.replace(/(?:\/index)?\.tsx$/, "")));
+const defaultHead = path.join(src, "components/layouts/default-head/DefaultHead.tsx");
+// Benchmark pages set their own document titles for catalog and detail navigation.
+replace(defaultHead, "<title>{title}</title>", "{!" + benchmarkPathnames + ".includes(pathname) && <title>{title}</title>}");
+replace(authenticatedLayout, "<title>{metadata.title}</title>",
+  "{!" + benchmarkPathnames + ".includes(router.pathname) && <title>{metadata.title}</title>}");
 write(authenticatedLayout, 'import { useDesktopControls } from "@/src/confuse/DesktopControls";\nimport { useDesktopLocale } from "@/src/confuse/DesktopLocale";\nimport { languages } from "@/src/confuse/locale.mjs";\n' + read(authenticatedLayout));
 replace(authenticatedLayout, '  const userMenuItems: UserNavigationItem[] = [', `  const { locale, selectLanguage, t } = useDesktopLocale();
   const { unread, requestAccountPanel } = useDesktopControls();
@@ -294,6 +301,14 @@ function localeHook(file) {
   if (firstImport === -1) throw new Error("Missing import in " + path.relative(src, file));
   write(file, code.slice(0, firstImport) + 'import { useDesktopLocale } from "@/src/confuse/DesktopLocale";\n' + code.slice(firstImport));
 }
+
+const searchInput = path.join(src, "components/design-system/SearchInput/SearchInput.tsx");
+localeHook(searchInput);
+replace(searchInput, "    const inputRef = React.useRef<HTMLInputElement>(null);",
+  '    const { t } = useDesktopLocale();\n    const inputRef = React.useRef<HTMLInputElement>(null);');
+replace(searchInput, 'aria-label="Search"', 'aria-label={t("Search")}');
+replace(searchInput, 'aria-label="Clear search"', 'aria-label={t("Clear search")}');
+replace(searchInput, '          type="search"', '          type="search"\n          aria-label={placeholder}');
 
 const themeToggle = path.join(src, "features/theming/ThemeToggle.tsx");
 localeHook(themeToggle);
@@ -463,6 +478,18 @@ replace(refreshButton, '? "Auto-refresh off"\n                    : `Every ${opt
 
 const navigationFilters = path.join(src, "components/layouts/app-layout/utils/navigationFilters.ts");
 replace(navigationFilters, "      ctx.uiCustomization &&\n", "      ctx.uiCustomization?.visibleModules &&\n");
+const navigationRoutes = path.join(src, "components/layouts/routes.tsx");
+replace(navigationRoutes, "  BellRing,\n  Database,", "  BellRing,\n  Compass,\n  Database,");
+replace(navigationRoutes, '  {\n    title: "Experiments",', `  {
+    title: "Benchmark Discovery",
+    href: "/project/[projectId]/benchmarks",
+    isActive: matchesPathname(["/project/[projectId]/benchmarks"]),
+    icon: Compass,
+    group: RouteGroup.Evaluation,
+    section: RouteSection.Main,
+  },
+  {
+    title: "Experiments",`);
 for (const [file, fragment] of [
   [classicSidebar, '  const activeNotifications = !v4UpgradeUiEnabled\n    ? getActiveSidebarNotifications(notificationState.dismissedIds)\n    : [];'],
   [sidebar, '  const activeNotifications = v4UpgradeUiEnabled\n    ? []\n    : getActiveSidebarNotifications(notificationState.dismissedIds);'],
@@ -559,6 +586,8 @@ execFileSync(process.execPath, [path.join(icons, "scripts/generate.cjs")], { std
 
 const catalog = json(path.join(web, "confuse-upstream.json"));
 const sha = await import("node:crypto").then(({ createHash }) => filename => createHash("sha256").update(readFileSync(filename)).digest("hex"));
+catalog.desktopEntries = Object.fromEntries(benchmarkPages.map(file => [file, sha(path.join(src, "pages", file))]));
+catalog.benchmarkSources = Object.fromEntries(benchmarkCatalog.entries.map(({ id, sources }) => [id, sources.map(({ url }) => url)]));
 catalog.localAdaptations = Object.fromEntries(Object.entries(catalog.entries).flatMap(([file, original]) => {
   const staged = sha(path.join(web, "src/pages", file));
   return original === staged ? [] : [[file, staged]];
