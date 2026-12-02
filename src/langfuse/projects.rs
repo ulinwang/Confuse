@@ -18,6 +18,7 @@ pub(super) fn delete(store: &Store, project: &str) -> Result<Value> {
             "The default local project holds the workspace configuration",
         ));
     }
+    crate::harbor::remove_project(store, project)?;
     batch_exports::remove_project_files(store, project)?;
     store.remove_provider_keys_for(project, &["llm-connections"])?;
     store.transaction(|tx| {

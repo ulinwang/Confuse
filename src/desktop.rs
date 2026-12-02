@@ -32,7 +32,7 @@ struct Request {
     payload: Value,
 }
 
-pub async fn run(store: Store, home: PathBuf) -> Result<()> {
+pub async fn run(store: Store, home: PathBuf, data: PathBuf) -> Result<()> {
     let (outbound, mut output) = mpsc::channel(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -41,13 +41,21 @@ pub async fn run(store: Store, home: PathBuf) -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     });
-    let result = serve(store, home, outbound).await;
+    let result = serve(store, home, data, outbound).await;
     let written = writer.await?;
     result.and(written)
 }
 
-async fn serve(store: Store, home: PathBuf, outbound: mpsc::Sender<Value>) -> Result<()> {
+async fn serve(
+    store: Store,
+    home: PathBuf,
+    data: PathBuf,
+    outbound: mpsc::Sender<Value>,
+) -> Result<()> {
+    let harbor = crate::harbor::Harbor::open(store.clone(), data, home.clone())?;
     let mut service = Desktop::open(store.clone(), home).await?;
+    harbor.recover();
+    let mut harbor_requests = tokio::task::JoinSet::new();
     let stream_store = store.clone();
     let topic_task = tokio::spawn(crate::topics::worker(store.clone()));
     let workspace_task = tokio::spawn(crate::workspace::worker(store.clone()));
@@ -129,7 +137,34 @@ async fn serve(store: Store, home: PathBuf, outbound: mpsc::Sender<Value>) -> Re
             );
             continue;
         }
-        let value = match service.handle(&request.channel, &request.payload).await {
+        if request.channel.starts_with("harbor.") {
+            while harbor_requests.try_join_next().is_some() {}
+            if harbor_requests.len() > 48 {
+                let _ = outbound
+                    .send(json!({"id":request.id,"error":"Too many Harbor requests"}))
+                    .await;
+                continue;
+            }
+            let harbor = harbor.clone();
+            let outbound = outbound.clone();
+            harbor_requests.spawn(async move {
+                let value = match harbor.handle(&request.channel, &request.payload).await {
+                    Ok(result) => json!({"id":request.id,"result":result}),
+                    Err(error) => json!({"id":request.id,"error":error.to_string()}),
+                };
+                let _ = outbound.send(value).await;
+            });
+            continue;
+        }
+        let result = if request.channel == "desktop.cleanup" {
+            match harbor.purge_keys().await {
+                Ok(()) => service.handle(&request.channel, &request.payload).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            service.handle(&request.channel, &request.payload).await
+        };
+        let value = match result {
             Ok(result) => json!({"id":request.id,"result":result}),
             Err(error) => json!({"id":request.id,"error":error.to_string()}),
         };
@@ -137,6 +172,8 @@ async fn serve(store: Store, home: PathBuf, outbound: mpsc::Sender<Value>) -> Re
             break;
         }
     }
+    harbor.shutdown().await;
+    harbor_requests.shutdown().await;
     for (_, stream) in streams {
         stream.abort();
     }

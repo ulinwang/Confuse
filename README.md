@@ -42,6 +42,6 @@ The importer reads the pinned Langfuse Git objects from commit `9eea2e60a1222936
 
 Set `CONFUSE_DATA_DIR` to an isolated directory for fixture testing. Run `npm run audit:next --prefix desktop` to report page entry coverage and tRPC references by route. Add `-- --json` for the complete report.
 
-After the workspace operation checks pass, run `cargo build --release --locked` and `npm run package --prefix desktop`. The arm64 DMG under `dist` contains the standalone Next.js renderer and the Rust backend. Local packages are ad hoc signed. Set `CONFUSE_SIGN_IDENTITY` and `CONFUSE_NOTARY_PROFILE` for a signed and notarized distribution build.
+Install uv before building the DMG. After the workspace operation checks pass, run `cargo build --release --locked` and `npm run package --prefix desktop`. The arm64 DMG under `dist` contains the standalone Next.js renderer, Rust backend, and Harbor runtime with license notices. For local development, prepare the same Harbor runtime with `npm run build:harbor --prefix desktop`. Local packages are ad hoc signed. Set `CONFUSE_SIGN_IDENTITY` and `CONFUSE_NOTARY_PROFILE` for a signed and notarized distribution build. [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 
 [Acceptance rules](docs/acceptance.md) · [Verification matrix](docs/acceptance.tsv)

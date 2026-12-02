@@ -2,12 +2,13 @@ const { spawn } = require("node:child_process");
 const readline = require("node:readline");
 
 class Backend {
-  constructor(executable, directory) {
+  constructor(executable, directory, harborRuntime) {
     this.nextId = 0;
     this.pending = new Map();
     this.streams = new Map();
     this.child = spawn(executable, ["desktop", directory], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, CONFUSE_HARBOR_RUNTIME: harborRuntime },
       windowsHide: true
     });
     this.ready = new Promise((resolve, reject) => {
@@ -64,11 +65,13 @@ class Backend {
     await this.ready;
     const id = ++this.nextId;
     if (this.child.exitCode !== null || !this.child.stdin.writable) throw new Error("Rust backend stopped");
+    const deadline = channel === "harbor.preview" ? 295_000 :
+      ["harbor.prepare-source", "harbor.prepare-local", "desktop.cleanup"].includes(channel) ? 80_000 : 35_000;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("Backend request timed out"));
-      }, 35_000);
+      }, deadline);
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(JSON.stringify({ id, channel, payload }) + "\n", error => {
         if (!error) return;
@@ -145,7 +148,7 @@ class Backend {
       timeout = setTimeout(() => {
         this.child.kill("SIGKILL");
         resolve();
-      }, 4_000);
+      }, 55_000);
     });
     const shutdown = this.request("desktop.quit", {}).catch(() => {});
     await Promise.race([shutdown, closed, deadline]);

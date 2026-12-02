@@ -65,6 +65,37 @@ impl Provider {
         Ok(self.base.join(relative.trim_start_matches('/'))?)
     }
 
+    pub(crate) async fn harbor_config(
+        &self,
+        project: &str,
+        agent: &str,
+    ) -> Result<(Value, Option<String>)> {
+        let format = match (agent, self.format.as_str()) {
+            ("terminus-2", "openai") => "openai_chat_completions",
+            ("terminus-2" | "claude-code", "anthropic") => "anthropic_messages",
+            ("codex", "openai") => "openai_responses",
+            _ => bail!("The chosen agent requires a compatible model connection"),
+        };
+        if agent != "terminus-2" && (self.base.scheme() != "https" || !self.has_key) {
+            bail!("Sandboxed agents require an HTTPS connection and an API key");
+        }
+        let secret = if self.has_key {
+            let owner = if self.organization_owned {
+                DEFAULT_PROJECT
+            } else {
+                project
+            };
+            Some(model_key(account(owner, &self.id)).await?)
+        } else {
+            None
+        };
+        Ok((
+            json!({"id":self.id,"name":self.model,"base":self.base.as_str().trim_end_matches('/'),
+            "format":format,"hasKey":self.has_key,"scope":if self.organization_owned {"organization"} else {"project"}}),
+            secret,
+        ))
+    }
+
     async fn with_key(
         &self,
         project: &str,

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { access, cp, mkdir, mkdtemp, readFile, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { prepareHarborRuntime } from "./harbor-runtime.mjs";
 
 const out = path.resolve("..", "dist");
 const stage = await mkdtemp(path.join(tmpdir(), "confuse-dmg-"));
@@ -31,6 +32,7 @@ try {
   await access(path.join(workspace, "LICENSE"));
   await access(installGuide);
   await mkdir(out, { recursive: true });
+  const harbor = prepareHarborRuntime();
   const [packagePath] = await packager({
     dir: ".",
     out: path.join(stage, "package"),
@@ -48,6 +50,7 @@ try {
   const bundle = path.join(packagePath, bundleName);
   const resources = path.join(bundle, "Contents", "Resources");
   await cp(workspace, path.join(resources, "standalone"), { recursive: true, verbatimSymlinks: true });
+  await cp(harbor, path.join(resources, "harbor-runtime"), { recursive: true, verbatimSymlinks: true });
   await cp(path.resolve("..", "LICENSE"), path.join(resources, "LICENSE"));
   await rename(path.join(resources, "confuse"), path.join(resources, "confuse-backend"));
   run("/usr/bin/codesign", ["--force", "--deep", ...signing, bundle]);

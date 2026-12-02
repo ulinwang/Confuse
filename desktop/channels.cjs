@@ -7,7 +7,10 @@ const backend = new Set([
   "sessions.list", "scores.list", "scores.put",
   "workspace.list", "workspace.save", "workspace.delete", "workspace.labels", "workspace.metrics", "workspace.export",
   "workspace.playground", "workspace.run-experiment", "workspace.evaluate",
+  "harbor.settings", "harbor.doctor", "harbor.save-profile", "harbor.test-profile", "harbor.remove-profile",
+  "harbor.prepare-source", "harbor.preview", "harbor.start", "harbor.rerun", "harbor.list", "harbor.detail",
+  "harbor.cancel", "harbor.artifact", "harbor.retry-cleanup",
   "topics.list", "topics.estimate", "topics.save", "topics.change", "topics.delete", "topics.result", "topics.history"
 ]);
-const shell = new Set(["desktop.get-preferred-languages", "desktop.pick-directory", "desktop.copy", "desktop.download-export", "desktop.open-benchmark-source", "desktop.hide", "desktop.quit", "desktop.uninstall"]);
+const shell = new Set(["desktop.get-preferred-languages", "desktop.pick-directory", "desktop.harbor-pick-source", "desktop.harbor-export", "desktop.copy", "desktop.download-export", "desktop.open-benchmark-source", "desktop.hide", "desktop.quit", "desktop.uninstall"]);
 module.exports = { backend, shell };
