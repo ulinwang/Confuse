@@ -33,6 +33,7 @@ export function BenchmarkListPage() {
   const [draft, setDraft] = useState<string>();
   const tabsRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const focusAllAfterBrowse = useRef(false);
   const composing = useRef(false);
   const state = readBenchmarkQuery(query);
   const q = draft ?? state.q;
@@ -40,6 +41,16 @@ export function BenchmarkListPage() {
   useEffect(() => {
     if (!composing.current && draft === state.q) setDraft(undefined);
   }, [draft, state.q]);
+
+  useEffect(() => {
+    if (state.view !== "all" || !focusAllAfterBrowse.current) return;
+    focusAllAfterBrowse.current = false;
+    focusSelectedTab();
+  }, [state.view]);
+
+  function focusSelectedTab() {
+    tabsRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+  }
 
   function setSearch(value: string) {
     setDraft(value);
@@ -174,9 +185,7 @@ export function BenchmarkListPage() {
                   saved={favorites.has(entry.id)}
                   iconOnly
                   className="absolute end-2.5 top-2.5"
-                  onRemoved={state.view === "favorites" ? () => {
-                    tabsRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
-                  } : undefined}
+                  onRemoved={state.view === "favorites" ? focusSelectedTab : undefined}
                 />
               </Card>
             </li>
@@ -187,7 +196,16 @@ export function BenchmarkListPage() {
           <EmptyState.Title level="h2">{noFavorites ? t("No saved benchmarks yet") : t("No matching benchmarks")}</EmptyState.Title>
           <EmptyState.Actions>
             {noFavorites ? (
-              <Button type="button" variant="outline" onClick={() => clearFilters("all")}>{t("Browse all benchmarks")}</Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  focusAllAfterBrowse.current = true;
+                  clearFilters("all");
+                }}
+              >
+                {t("Browse all benchmarks")}
+              </Button>
             ) : (
               <Button type="button" variant="outline" onClick={() => { clearFilters(); searchRef.current?.focus(); }}>
                 {t("Clear filters")}
