@@ -1,6 +1,6 @@
-use super::tracing::{aggregate_scores, includes, paginate};
+use super::tracing::{aggregate_scores, includes, observation, paginate};
 use crate::{
-    model::{cost_total, iso, seconds},
+    model::{Observation, cost_total, iso, seconds},
     resources::string_list,
     store::Store,
 };
@@ -38,23 +38,21 @@ pub(super) fn request(store: &Store, project: &str, input: &Value, name: &str) -
         let Some(trace) = store.trace(project, trace_id)? else {
             continue;
         };
-        let observations = store
-            .observations(project, Some(trace_id), None, 10_000, 0)?
-            .0;
-        let Some(observation) = observations
-            .iter()
-            .find(|row| row.kind == "GENERATION")
-            .or_else(|| observations.iter().find(|row| row.parent_id.is_none()))
-            .or(observations.first())
-        else {
+        let pinned = item["observationId"].as_str();
+        let Some(observation) = result_observation(store, project, trace_id, pinned)? else {
             continue;
         };
         if io {
+            let output = if pinned == Some(observation.id.as_str()) {
+                &observation.output
+            } else {
+                &trace.output
+            };
             groups.entry(item_id.to_owned()).or_default().push(json!({
                 "experimentId":run_id,"traceId":trace_id,"observationId":observation.id,
                 "input":display(item.get("input").unwrap_or(&trace.input),cap),
                 "expectedOutput":display(&item["expectedOutput"],cap),
-                "output":display(item.get("output").unwrap_or(&trace.output),cap),
+                "output":display(item.get("output").unwrap_or(output),cap),
             }));
             continue;
         }
@@ -121,6 +119,29 @@ pub(super) fn request(store: &Store, project: &str, input: &Value, name: &str) -
     }
 }
 
+fn result_observation(
+    store: &Store,
+    project: &str,
+    trace: &str,
+    pinned: Option<&str>,
+) -> Result<Option<Observation>> {
+    if let Some(id) = pinned
+        && let Some(row) = observation(store, project, trace, id)?
+    {
+        return Ok(Some(row));
+    }
+    let (rows, _) = store.observations(project, Some(trace), None, 10_000, 0)?;
+    Ok(rows.into_iter().min_by_key(|row| {
+        if row.kind == "GENERATION" {
+            0
+        } else if row.parent_id.is_none() {
+            1
+        } else {
+            2
+        }
+    }))
+}
+
 fn display(data: &Value, cap: usize) -> Option<String> {
     (!data.is_null()).then(|| {
         data.as_str()
@@ -130,4 +151,398 @@ fn display(data: &Value, cap: usize) -> Option<String> {
             .take(cap)
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agents::{Agent, Collector, Selection},
+        api,
+        model::{Record, now_ns},
+        store::DEFAULT_PROJECT,
+    };
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::fs;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn backfill_keeps_public_experiment_results_on_their_original_observation() {
+        check_antigravity_comparison_repair("PLANNER_RESPONSE", false).await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_upgrade_pins_the_original_tool_observation() {
+        check_antigravity_comparison_repair("GENERIC", false).await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_upgrade_prefers_the_original_generation_after_a_tool() {
+        check_antigravity_comparison_repair("PLANNER_RESPONSE", true).await;
+    }
+
+    #[test]
+    fn antigravity_upgrade_recovers_the_original_comparison_across_traces() {
+        check_antigravity_split_comparison(LegacyBackfill::MovedAll);
+    }
+
+    #[test]
+    fn antigravity_upgrade_recovers_comparison_when_a_tool_stays_on_the_old_trace() {
+        check_antigravity_split_comparison(LegacyBackfill::ToolStays);
+    }
+
+    #[test]
+    fn antigravity_upgrade_recovers_comparison_before_moving_the_remaining_tool() {
+        check_antigravity_split_comparison(LegacyBackfill::ToolCanMove);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LegacyBackfill {
+        MovedAll,
+        ToolStays,
+        ToolCanMove,
+    }
+
+    fn check_antigravity_split_comparison(backfill: LegacyBackfill) {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("test.sqlite");
+        let profile = root.path().join("profile");
+        let logs = profile.join("brain/conversation/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store.clone());
+        let project = DEFAULT_PROJECT;
+        let mut selection = Selection {
+            agent: Agent::Antigravity,
+            root: profile.clone(),
+            history: false,
+        };
+        collector
+            .select(project, std::slice::from_ref(&selection))
+            .unwrap();
+        let step = |index: u64, kind: &str, time: i64, content: &str| {
+            json!({"step_index":index,"type":kind,"source":"MODEL","status":"DONE",
+                "created_at":iso(time),"content":content})
+        };
+        let live = now_ns() + 2_000_000_000;
+        let tool = step(11, "GENERIC", live, "recorded tool");
+        let reply = step(
+            13,
+            "PLANNER_RESPONSE",
+            live + 2_000_000_000,
+            "recorded reply",
+        );
+        fs::write(&transcript, format!("{tool}\n{reply}\n")).unwrap();
+        collector.update(project).unwrap();
+        let (observations, count) = store.observations(project, None, None, 10, 0).unwrap();
+        assert_eq!(count, 2);
+        let original = &observations[1];
+        assert_eq!(original.kind, "GENERATION");
+        assert_eq!(original.trace_id, observations[0].trace_id);
+        let previous = store.trace(project, &original.trace_id).unwrap().unwrap();
+        let stale = json!({"id":"split-result","experimentId":"run","datasetItemId":"test-item",
+            "traceId":previous.id,"output":"recorded result"});
+        store
+            .put_resource(project, "experiment-items", stale.clone())
+            .unwrap();
+        store
+            .put_score(
+                project,
+                json!({"traceId":previous.id, "observationId":original.id,
+            "name":"quality", "value":0.75}),
+            )
+            .unwrap();
+        let input = json!({"baseExperimentId":"run","itemIds":["test-item"]});
+        let comparisons = || request(&store, project, &input, "experiments.items").unwrap();
+        assert_eq!(
+            comparisons()["data"][0]["experiments"][0]["observationId"],
+            original.id
+        );
+
+        let first_prompt = step(10, "USER_INPUT", live - 60_000_000_000, "first prompt");
+        let second_time = live - 30_000_000_000;
+        let second_prompt = step(12, "USER_INPUT", second_time, "second prompt");
+        fs::write(
+            &transcript,
+            format!("{first_prompt}\n{tool}\n{second_prompt}\n{reply}\n"),
+        )
+        .unwrap();
+        let other_logs = profile.join("brain/other-conversation/.system_generated/logs");
+        fs::create_dir_all(&other_logs).unwrap();
+        let unrelated = step(
+            12,
+            "PLANNER_RESPONSE",
+            live + 1_000_000_000,
+            "unrelated reply",
+        );
+        fs::write(
+            other_logs.join("transcript.jsonl"),
+            format!("{unrelated}\n"),
+        )
+        .unwrap();
+        selection.history = true;
+        collector.select(project, &[selection]).unwrap();
+        collector.update(project).unwrap();
+        let moved_tool = store
+            .observation(project, &observations[0].id)
+            .unwrap()
+            .unwrap();
+        let moved_reply = store.observation(project, &original.id).unwrap().unwrap();
+        assert_ne!(moved_tool.trace_id, previous.id);
+        assert_ne!(moved_reply.trace_id, previous.id);
+        assert_ne!(moved_reply.trace_id, moved_tool.trace_id);
+
+        // The old backfill moved the reply without pinning the experiment's observation.
+        store
+            .ingest(
+                project,
+                &[Record {
+                    trace: previous.clone(),
+                    observation: (backfill != LegacyBackfill::MovedAll)
+                        .then(|| observations[0].clone()),
+                    root: true,
+                }],
+            )
+            .unwrap();
+        store
+            .put_resource(project, "experiment-items", stale)
+            .unwrap();
+        let legacy = rusqlite::Connection::open(&db).unwrap();
+        if backfill != LegacyBackfill::MovedAll {
+            legacy
+                .execute(
+                    "DELETE FROM observations WHERE project=?1 AND trace=?2 AND id=?3",
+                    rusqlite::params![project, moved_tool.trace_id, moved_tool.id],
+                )
+                .unwrap();
+            if backfill == LegacyBackfill::ToolStays {
+                store.delete_trace(project, &moved_tool.trace_id).unwrap();
+            }
+            assert_eq!(
+                comparisons()["data"][0]["experiments"][0]["observationId"],
+                moved_tool.id
+            );
+            fs::write(&transcript, format!("{second_prompt}\n{reply}\n")).unwrap();
+        }
+        legacy
+            .execute(
+                "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',4)",
+                [],
+            )
+            .unwrap();
+        collector.update(project).unwrap();
+        let repaired = comparisons();
+        let result = &repaired["data"][0]["experiments"][0];
+        assert_eq!(result["traceId"], moved_reply.trace_id);
+        assert_eq!(result["observationId"], original.id);
+        if backfill == LegacyBackfill::ToolStays {
+            assert_eq!(
+                store
+                    .observation(project, &moved_tool.id)
+                    .unwrap()
+                    .unwrap()
+                    .trace_id,
+                previous.id
+            );
+        }
+        assert_eq!(result["startTime"], iso(second_time));
+        assert_eq!(result["latencyMs"], 32_000.0);
+        assert_eq!(
+            result["observationScores"]["quality-API-NUMERIC"]["average"],
+            0.75
+        );
+        let io = request(&store, project, &input, "experiments.batchIO").unwrap();
+        assert_eq!(io[0]["outputs"][0]["observationId"], original.id);
+        assert_eq!(io[0]["outputs"][0]["output"], "recorded result");
+    }
+
+    async fn check_antigravity_comparison_repair(live_kind: &str, starts_with_tool: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("test.sqlite");
+        let profile = root.path().join("profile");
+        let logs = profile.join("brain/conversation/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let step = |index: u64, kind: &str, time: &str, content: &str| {
+            json!({"step_index":index,"type":kind,"source":"MODEL","status":"DONE",
+                "created_at":time,"content":content})
+        };
+        let old_time = "2026-09-01T12:00:00Z";
+        let prompt = step(0, "USER_INPUT", old_time, "past prompt");
+        let mut history = format!("{prompt}\n");
+        if live_kind == "PLANNER_RESPONSE" {
+            let earlier = step(9, "PLANNER_RESPONSE", old_time, "past reply");
+            history.push_str(&format!("{earlier}\n"));
+        }
+        fs::write(&transcript, &history).unwrap();
+        let store = Store::open(&db).unwrap();
+        let collector = Collector::new(store.clone());
+        let project = DEFAULT_PROJECT;
+        let mut selection = Selection {
+            agent: Agent::Antigravity,
+            root: profile,
+            history: false,
+        };
+        collector
+            .select(project, std::slice::from_ref(&selection))
+            .unwrap();
+        collector.update(project).unwrap();
+        let live_time = now_ns() + 2_000_000_000;
+        let live = step(12, live_kind, &iso(live_time), "recorded reply");
+        if starts_with_tool {
+            let first = step(
+                11,
+                "GENERIC",
+                &iso(live_time - 1_000_000_000),
+                "tool output",
+            );
+            history.push_str(&format!("{first}\n"));
+        }
+        history.push_str(&format!("{live}\n"));
+        if starts_with_tool {
+            let last = step(
+                13,
+                "PLANNER_RESPONSE",
+                &iso(live_time + 1_000_000_000),
+                "later reply",
+            );
+            history.push_str(&format!("{last}\n"));
+        }
+        fs::write(&transcript, &history).unwrap();
+        collector.update(project).unwrap();
+        let (before, count) = store.observations(project, None, None, 20, 0).unwrap();
+        assert_eq!(count, if starts_with_tool { 3 } else { 1 });
+        let original = before
+            .iter()
+            .find(|row| row.metadata["stepIndex"] == 12)
+            .unwrap();
+        let previous = store.trace(project, &original.trace_id).unwrap().unwrap();
+        store
+            .put_score(
+                project,
+                json!({"traceId":previous.id, "observationId":original.id,
+            "name":"quality", "value":0.75}),
+            )
+            .unwrap();
+        let key = store.create_key(project, "sdk").unwrap();
+        let credentials = STANDARD.encode(format!("{}:{}", key.public_key, key.secret_key));
+        let mut fixture = json!({"id":"experiment-result","experimentId":"run","datasetItemId":"test-item",
+            "traceId":original.trace_id,"output":"recorded result"});
+        if starts_with_tool {
+            fixture.as_object_mut().unwrap().remove("output");
+        }
+        let created = api::router(store.clone())
+            .oneshot(
+                Request::post("/api/public/experiment-items")
+                    .header("authorization", format!("Basic {credentials}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(fixture.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let input = json!({"baseExperimentId":"run","itemIds":["test-item"]});
+        let comparisons = || request(&store, project, &input, "experiments.items").unwrap();
+        assert_eq!(
+            comparisons()["data"][0]["experiments"][0]["traceId"],
+            previous.id
+        );
+        assert_eq!(
+            comparisons()["data"][0]["experiments"][0]["observationId"],
+            original.id
+        );
+
+        selection.history = true;
+        collector.select(project, &[selection]).unwrap();
+        collector.update(project).unwrap();
+        let trace = store
+            .observation(project, &original.id)
+            .unwrap()
+            .unwrap()
+            .trace_id;
+        assert_ne!(trace, previous.id);
+        let results = comparisons();
+        let result = &results["data"][0]["experiments"][0];
+        assert_eq!(result["traceId"], trace);
+        assert_eq!(result["observationId"], original.id);
+        if starts_with_tool {
+            assert_eq!(
+                store.trace(project, &trace).unwrap().unwrap().output,
+                "later reply"
+            );
+        }
+        let io = request(&store, project, &input, "experiments.batchIO").unwrap();
+        let expected_output = if starts_with_tool {
+            "recorded reply"
+        } else {
+            "recorded result"
+        };
+        assert_eq!(io[0]["outputs"][0]["output"], expected_output);
+        assert_eq!(io[0]["outputs"][0]["observationId"], original.id);
+
+        // Simulate an older backfill that moved the observation while leaving the result behind.
+        if live_kind == "GENERIC" {
+            let later = step(
+                13,
+                "PLANNER_RESPONSE",
+                &iso(live_time + 1_000_000_000),
+                "reply added after backfill",
+            );
+            fs::write(&transcript, format!("{history}{later}\n")).unwrap();
+            collector.update(project).unwrap();
+            let mut tool = store.observation(project, &original.id).unwrap().unwrap();
+            tool.end_ns = tool.start_ns + 2_000_000_000;
+            store
+                .ingest(
+                    project,
+                    &[Record {
+                        trace: store.trace(project, &trace).unwrap().unwrap(),
+                        observation: Some(tool),
+                        root: false,
+                    }],
+                )
+                .unwrap();
+        }
+        store
+            .ingest(
+                project,
+                &[Record {
+                    trace: previous,
+                    observation: None,
+                    root: true,
+                }],
+            )
+            .unwrap();
+        let mut stale = fixture;
+        stale["observationId"] = Value::Null;
+        store
+            .put_resource(project, "experiment-items", stale)
+            .unwrap();
+        let legacy = rusqlite::Connection::open(&db).unwrap();
+        legacy
+            .execute(
+                "UPDATE agent_cursors SET data=json_set(data,'$.transcript_version',1)",
+                [],
+            )
+            .unwrap();
+        collector.update(project).unwrap();
+        let repaired = comparisons();
+        let result = &repaired["data"][0]["experiments"][0];
+        assert_eq!(result["traceId"], trace);
+        assert_eq!(result["observationId"], original.id);
+        assert_eq!(
+            result["observationScores"]["quality-API-NUMERIC"]["average"],
+            0.75
+        );
+        if live_kind == "GENERIC" {
+            assert_eq!(result["startTime"], iso(original.start_ns));
+            assert_eq!(result["latencyMs"], 2000.0);
+        }
+    }
 }

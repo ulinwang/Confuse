@@ -40,6 +40,8 @@ pub struct Session {
     model: Option<String>,
     inputs: BTreeMap<String, (Value, i64)>,
     entry_turns: BTreeMap<String, String>,
+    #[serde(skip)]
+    antigravity_prompts: BTreeMap<u64, String>,
     kimi_step: u64,
     kimi_output: String,
     kimi_usage: Value,
@@ -91,6 +93,15 @@ pub(super) struct NormalizedRecord {
 }
 
 impl Session {
+    pub fn begin_antigravity_snapshot(&mut self) {
+        // A compact transcript can omit a prompt already imported in an earlier snapshot.
+        self.antigravity_prompts = self
+            .inputs
+            .keys()
+            .filter_map(|id| Some((id.parse().ok()?, id.clone())))
+            .collect();
+    }
+
     pub(super) fn restore_codex_tool_ids(
         &mut self,
         store: &Store,
@@ -216,8 +227,15 @@ impl Session {
         received: i64,
         history: bool,
     ) -> Option<NormalizedRecord> {
-        self.learn_header(line);
-        let time = event_time(line, received);
+        let antigravity = agent.is_antigravity();
+        let time = if antigravity {
+            line.get("created_at")
+                .and_then(parse_time)
+                .unwrap_or(received)
+        } else {
+            self.learn_header(line);
+            event_time(line, received)
+        };
         let kimi_wire = agent == Agent::KimiCode && is_kimi_wire(line);
         let event = match agent {
             Agent::Pi | Agent::ClaudeCode => self.message(agent, line)?,
@@ -232,12 +250,13 @@ impl Session {
             }
             Agent::KimiCode => self.kimi_legacy(line)?,
             Agent::DeepSeekHarness => self.dsh(line)?,
+            Agent::Antigravity | Agent::AntigravityIde => self.antigravity(line)?,
         };
         let identified_kimi_generation =
             kimi_wire && event.role == "assistant" && event.id.is_some();
         let id = event.id.unwrap_or_else(|| index.to_string());
         let kind = match event.role {
-            "user" | "turn_end" => "EVENT",
+            "user" | "turn_end" | "error" => "EVENT",
             "assistant" => "GENERATION",
             "tool" => "TOOL",
             "usage" => "GENERATION",
@@ -286,18 +305,21 @@ impl Session {
         if event.role == "user" {
             self.inputs
                 .insert(turn.clone(), (event.content.clone(), time));
+            if antigravity && let Ok(step) = id.parse() {
+                self.antigravity_prompts.insert(step, id.clone());
+            }
         }
         let (input, start) = self
             .inputs
             .get(&turn)
             .cloned()
             .unwrap_or((Value::Null, event.start_ns.unwrap_or(time)));
-        let session = if self.id.is_empty() {
-            if kimi_wire {
-                super::kimi::session_id(fallback_id)
-            } else {
-                fallback_id
-            }
+        let session = if antigravity {
+            fallback_id
+        } else if self.id.is_empty() && kimi_wire {
+            super::kimi::session_id(fallback_id)
+        } else if self.id.is_empty() {
+            fallback_id
         } else {
             &self.id
         };
@@ -345,7 +367,7 @@ impl Session {
             session_id: Some(session_id),
             environment: "default".to_owned(),
             input: input.clone(),
-            output: if event.role == "assistant" {
+            output: if event.role == "assistant" && !antigravity {
                 output.clone()
             } else {
                 Value::Null
@@ -400,6 +422,60 @@ impl Session {
             identified_kimi_generation,
             observation_alias,
             kimi_tool: event.kimi_tool.map(|kind| KimiTool { kind, legacy_id }),
+        })
+    }
+
+    fn antigravity(&self, line: &Value) -> Option<Event> {
+        let status = line["status"].as_str()?;
+        if !matches!(status, "DONE" | "ERROR") {
+            return None;
+        }
+        let kind = line["type"].as_str()?;
+        let (role, label) = match kind {
+            "USER_INPUT" if !line["content"].is_null() => ("user", None),
+            "PLANNER_RESPONSE" => ("assistant", None),
+            "ERROR_MESSAGE" => ("error", Some("Agent error".to_owned())),
+            "SYSTEM_MESSAGE" | "USER_INPUT" | "CONVERSATION_HISTORY" | "CHECKPOINT" => return None,
+            "GENERIC" if line["source"] == "MODEL" => ("tool", Some("Tool result".to_owned())),
+            _ if line["source"] == "MODEL" => ("tool", Some(kind.to_owned())),
+            _ => return None,
+        };
+        let id = antigravity_step_id(&line["step_index"])?;
+        let step_index = id.parse::<u64>().ok();
+        let turn = if role == "user" {
+            Some(id.clone())
+        } else {
+            step_index
+                .and_then(|step| self.antigravity_prompts.range(..step).next_back())
+                .map(|(_, prompt)| prompt)
+                .or_else(|| self.entry_turns.get(&id))
+                // A newly visible early step must not inherit the previous scan's last turn.
+                .or_else(|| (step_index? < self.turn.parse::<u64>().ok()?).then_some(&id))
+                .cloned()
+        };
+        let mut metadata = json!({"stepIndex": line["step_index"], "type": kind});
+        for (field, key) in [
+            ("tool_calls", "toolCalls"),
+            ("truncated_fields", "truncatedFields"),
+        ] {
+            if let Some(value) = line.get(field).and_then(Value::as_array) {
+                metadata[key] = json!(value);
+            }
+        }
+        Some(Event {
+            role,
+            turn,
+            id: Some(id),
+            label,
+            model: string(line, "model"),
+            content: visible_content(&line["content"]),
+            usage: usage(line),
+            metadata,
+            error: string(line, "error").or_else(|| {
+                (status == "ERROR" || kind == "ERROR_MESSAGE")
+                    .then(|| "Antigravity step failed".to_owned())
+            }),
+            ..Default::default()
         })
     }
 
@@ -730,6 +806,14 @@ fn string(data: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn antigravity_step_id(index: &Value) -> Option<String> {
+    index
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| index.as_u64().map(|id| id.to_string()))
+}
+
 fn identifier(data: &Value, key: &str) -> Option<String> {
     string(data, key).or_else(|| data.get(key)?.as_u64().map(|n| n.to_string()))
 }
@@ -800,6 +884,7 @@ fn usage(value: &Value) -> Value {
                 "cached_input_tokens",
                 "cachedInputTokens",
                 "input_cache_read",
+                "cache_read_tokens",
             ][..],
         ),
         (

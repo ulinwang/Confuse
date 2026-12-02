@@ -155,6 +155,105 @@ fn desktop_backend_quits_and_recovers_agent_delta_from_disk() {
 }
 
 #[test]
+fn desktop_agent_connection_reports_its_result_through_source_status() {
+    let root = tempdir().unwrap();
+    let data = root.path().join("state");
+    let profile = root.path().join("profile");
+    let logs = profile.join("brain/conversation/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let log = logs.join("transcript.jsonl");
+    let mut running = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "status":"RUNNING","created_at":"2025-01-01T00:00:00Z","content":"fixture"});
+    append(&log, &[running.clone()]);
+    let mut app = Desktop::launch(&data);
+    assert_eq!(
+        app.request(
+            "agents.connect",
+            json!({"selections":[
+                {"agent":"antigravity","root":profile,"history":false},
+                {"agent":"antigravity-ide","root":root.path().join("missing"),"history":false}
+            ]})
+        ),
+        json!({"state":"queued"})
+    );
+    assert_eq!(
+        app.request("desktop.get-state", json!({}))["onboarded"],
+        false
+    );
+    let is_ready = |sources: &Value| {
+        sources.as_array().unwrap().iter().any(|source| {
+            source["selection"]["agent"] == "antigravity"
+                && source["active"] == true
+                && source["preparation"].is_null()
+        })
+    };
+    app.wait_for("agents.status", is_ready);
+    running["status"] = json!("DONE");
+    append(&log, &[running]);
+    let traces = app.wait_for("traces.list", |value| value["total"] == 1);
+    assert_eq!(traces["data"][0]["output"], "fixture");
+
+    let failed = app.wait_for("agents.status", |sources| {
+        sources.as_array().unwrap().iter().any(|source| {
+            source["selection"]["agent"] == "antigravity-ide"
+                && source["importError"] == "directory-unavailable"
+        })
+    });
+    assert!(is_ready(&failed));
+    app.quit();
+}
+
+#[test]
+fn antigravity_reply_timestamp_corrections_recompute_trace_latency() {
+    let root = tempdir().unwrap();
+    let data = root.path().join("state");
+    let profile = root.path().join("profile");
+    let logs = profile.join("brain/conversation/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let log = logs.join("transcript.jsonl");
+    let prompt = json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "status":"DONE","created_at":"2025-01-01T00:00:00Z","content":"prompt"});
+    let mut reply = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "status":"DONE","created_at":"2025-01-01T00:00:20Z","content":"reply"});
+    append(&log, &[prompt, reply.clone()]);
+    let mut app = Desktop::launch(&data);
+    app.request(
+        "agents.connect",
+        json!({"selections":[
+            {"agent":"antigravity","root":profile,"history":true}
+        ]}),
+    );
+    let traces = app.wait_for("traces.list", |value| value["total"] == 1);
+    let trace_id = &traces["data"][0]["id"];
+    assert_eq!(traces["data"][0]["latency"], 20.0);
+    let detail = json!({"procedure":"traces.byIdWithObservationsAndScores",
+        "input":{"projectId":"local","traceId":trace_id}});
+    let metrics = json!({"procedure":"traces.metrics",
+        "input":{"projectId":"local","traceIds":[trace_id]}});
+
+    reply["created_at"] = json!("2025-01-01T00:00:05Z");
+    fs::write(&log, format!("{reply}\n")).unwrap();
+    let until = Instant::now() + Duration::from_secs(12);
+    loop {
+        let result = app.request("langfuse.request", detail.clone());
+        let rows = result["data"]["observations"].as_array().unwrap();
+        let generation = rows.iter().find(|row| row["type"] == "GENERATION").unwrap();
+        if generation["endTime"] == "2025-01-01T00:00:05.000Z" {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(result["data"]["latency"], 5.0);
+            assert_eq!(
+                app.request("langfuse.request", metrics)["data"][0]["latency"],
+                5.0
+            );
+            break;
+        }
+        assert!(Instant::now() < until, "{result}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    app.quit();
+}
+
+#[test]
 fn upstream_calls_preserve_sdk_keys_and_scope_data_after_upgrade() {
     let root = tempdir().unwrap();
     let data = root.path().join("state");

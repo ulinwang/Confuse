@@ -14,7 +14,9 @@ Find `Confuse-<version>-arm64.dmg` in the release assets. Mount it and drag **Co
 
 When upgrading from a previous local desktop build, quit the previous app before opening Confuse. Confuse can reuse your existing projects and model credentials.
 
-Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, and Pi during first-run setup or through **Connect Agents** in the account menu. Choose which Agents to connect and whether to import each Agent's existing sessions. Closing the window keeps collection active. Quit Confuse to stop it. On the next start, the backend reads the Agent records appended while Confuse was closed.
+Connect Kimi Code, Codex, Claude Code, DeepSeek Harness, Pi, Antigravity, and Antigravity IDE during first-run setup or through **Connect Agents** in the account menu. Choose which Agents to connect and whether to import each Agent's existing sessions. Closing the window keeps collection active. Quit Confuse to stop it. On the next start, the backend imports eligible Agent records saved while Confuse was closed.
+
+Antigravity and Antigravity IDE import the local JSONL transcripts from `~/.gemini/antigravity` and `~/.gemini/antigravity-ide`, respectively. For a custom location, choose the profile folder or its `brain` folder. [Google Antigravity transcript paths](https://antigravity.google/docs/hooks)
 
 Settings shows the local SDK address and creates project keys. Configure model connections for Topics, Playground, evaluations, and AI Gateway. Topics uses the selected project model endpoints to summarize traces and embed and name the summaries.
 

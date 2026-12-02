@@ -22,8 +22,12 @@ Confuse is an Apple Silicon macOS application for one macOS user and multiple is
 | Claude Code | CLI executable, project transcripts, subagent/tool linkage, token and cache usage, custom profile. |
 | DeepSeek Harness | Use the Harness package or bundle identifier to identify dsh. Include current versioned JSONL, Zstandard frames, torn final frame and restored append. |
 | Pi | Official package/installer identity, fnm and restricted Finder PATH, same-name command, default and configured directories, branched JSONL, resumed append, tool results and token use. |
+| Antigravity | Verify the Antigravity App bundle ID and read its local conversation transcripts. Use a fixture with rewritten steps, model usage, and history disabled. |
+| Antigravity IDE | Verify the separate IDE bundle ID and local transcript directory. Import the same conversation UUID from both products and check that each appears under its own source. |
 
-Use a fixed capture boundary. Importing with history disabled yields zero existing messages. Restarting an enabled adapter imports eligible records written after the last committed cursor, including records written while Confuse was closed. Importing or replaying the same eligible records leaves both trace counts and usage totals unchanged. An unavailable cursor or malformed record is reported with counts, without dumping log contents into diagnostics.
+Antigravity and Antigravity IDE both read the local JSONL transcript format from their respective profiles. Fixtures cover the full and compact transcripts, custom profile or brain folders, completed tool steps, and replay of rewritten snapshots. [Google Antigravity transcript paths](https://antigravity.google/docs/hooks)
+
+Use a fixed capture boundary. Starting an Agent connection queues preparation. With Antigravity history disabled, the first observed snapshot establishes the boundary for each transcript. Its saved baseline preserves the steps observed in progress, including those that finish during preparation. Steps already complete at that initial observation are history. Restarting an enabled adapter imports eligible records written after the last committed cursor, including records written while Confuse was closed. Importing or replaying the same eligible records leaves both trace counts and usage totals unchanged. An unavailable cursor or malformed record is reported with counts, without dumping log contents into diagnostics.
 
 ## Topics fixtures
 

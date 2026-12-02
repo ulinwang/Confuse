@@ -414,6 +414,12 @@ impl Store {
             move_params,
         )?;
         tx.execute(
+            "UPDATE resources SET data=json_set(data,'$.traceId',?4,'$.observationId',?5)
+             WHERE project=?1 AND kind='experiment-items'
+               AND data->>'$.traceId'=?2 AND data->>'$.observationId'=?3",
+            move_params,
+        )?;
+        tx.execute(
             "INSERT INTO media_trace_links(project,media_id,trace,observation,field)
              SELECT project,media_id,?4,?5,field FROM media_trace_links
              WHERE project=?1 AND trace=?2 AND observation=?3
@@ -524,6 +530,8 @@ impl Store {
                                       AND json_extract(data,'$.traceId')=?2)))
              AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='dataset-items'
                              AND json_extract(data,'$.sourceTraceId')=?2)
+             AND NOT EXISTS (SELECT 1 FROM resources WHERE project=?1 AND kind='experiment-items'
+                             AND json_extract(data,'$.traceId')=?2)
              AND NOT EXISTS (SELECT 1 FROM dataset_item_history WHERE project=?1
                              AND json_extract(data,'$.sourceTraceId')=?2)
              AND NOT EXISTS (SELECT 1 FROM media WHERE project=?1 AND trace=?2)

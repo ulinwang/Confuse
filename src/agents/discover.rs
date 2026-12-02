@@ -80,12 +80,28 @@ impl Discovery {
 
     pub fn find(&self, agent: Agent) -> Installation {
         let root = root_for(&self.home, agent);
+        let root_readable = fs::read_dir(&root).is_ok();
+        if agent.is_antigravity() {
+            let (executable, version) = self
+                .applications
+                .iter()
+                .find_map(|directory| antigravity_bundle(directory, agent))
+                .unzip();
+            return Installation {
+                agent,
+                executable,
+                version: version.flatten(),
+                root,
+                root_readable,
+            };
+        }
         let binary_names = match agent {
             Agent::KimiCode => &["kimi", "kimi-code"][..],
             Agent::Codex => &["codex"][..],
             Agent::ClaudeCode => &["claude"][..],
             Agent::DeepSeekHarness => &["dsh", "deepseek-harness"][..],
             Agent::Pi => &["pi"][..],
+            Agent::Antigravity | Agent::AntigravityIde => &[],
         };
         let mut candidates: Vec<(PathBuf, bool)> = self
             .bin_dirs
@@ -126,7 +142,7 @@ impl Discovery {
                         candidates.push((app.join("Contents/MacOS/DeepSeek Harness"), true));
                     }
                 }
-                Agent::Pi => {}
+                Agent::Pi | Agent::Antigravity | Agent::AntigravityIde => {}
             }
         }
 
@@ -154,7 +170,6 @@ impl Discovery {
             executable = Some(path);
             break;
         }
-        let root_readable = fs::read_dir(&root).is_ok();
         Installation {
             agent,
             executable,
@@ -167,13 +182,15 @@ impl Discovery {
 
 fn root_for(home: &Path, agent: Agent) -> PathBuf {
     let override_name = match agent {
-        Agent::KimiCode => "KIMI_CODE_HOME",
-        Agent::Codex => "CODEX_HOME",
-        Agent::ClaudeCode => "CLAUDE_CONFIG_DIR",
-        Agent::DeepSeekHarness => "DSH_HOME",
-        Agent::Pi => "PI_CODING_AGENT_DIR",
+        Agent::KimiCode => Some("KIMI_CODE_HOME"),
+        Agent::Codex => Some("CODEX_HOME"),
+        Agent::ClaudeCode => Some("CLAUDE_CONFIG_DIR"),
+        Agent::DeepSeekHarness => Some("DSH_HOME"),
+        Agent::Pi => Some("PI_CODING_AGENT_DIR"),
+        Agent::Antigravity | Agent::AntigravityIde => None,
     };
-    let root = env::var_os(override_name)
+    let root = override_name
+        .and_then(env::var_os)
         .map(PathBuf::from)
         .map(|path| expand_home(home, &path))
         .unwrap_or_else(|| match agent {
@@ -188,6 +205,7 @@ fn root_for(home: &Path, agent: Agent) -> PathBuf {
             Agent::ClaudeCode => home.join(".claude"),
             Agent::DeepSeekHarness => home.join(".dsh"),
             Agent::Pi => home.join(".pi/agent"),
+            Agent::Antigravity | Agent::AntigravityIde => home.join(".gemini").join(agent.id()),
         });
     if agent != Agent::Pi {
         return root;
@@ -224,6 +242,7 @@ fn package_metadata(binary: &Path, agent: Agent) -> Option<Value> {
         Agent::Codex => &["@openai/codex"][..],
         Agent::ClaudeCode => &["@anthropic-ai/claude-code"][..],
         Agent::KimiCode => &["@moonshot-ai/kimi-code"][..],
+        Agent::Antigravity | Agent::AntigravityIde => return None,
     };
     let resolved = binary.canonicalize().ok()?;
     for ancestor in resolved.ancestors().skip(1).take(8) {
@@ -269,4 +288,32 @@ fn bundle_identifier(app: &Path) -> Option<String> {
             .as_string()?
             .to_owned(),
     )
+}
+
+fn antigravity_bundle(directory: &Path, agent: Agent) -> Option<(PathBuf, Option<String>)> {
+    let app = directory.join(format!("{}.app", agent.label()));
+    let info = plist::Value::from_file(app.join("Contents/Info.plist")).ok()?;
+    let fields = info.as_dictionary()?;
+    let identifier = fields.get("CFBundleIdentifier")?.as_string()?;
+    if identifier != format!("com.google.{}", agent.id()) {
+        return None;
+    }
+    let version = fields
+        .get("CFBundleShortVersionString")
+        .and_then(plist::Value::as_string)
+        .map(str::to_owned);
+    // The original 1.x IDE used the App's name and bundle ID.
+    if agent == Agent::Antigravity
+        && version
+            .as_deref()
+            .is_some_and(|version| version.split('.').next() == Some("1"))
+    {
+        return None;
+    }
+    let name = fields.get("CFBundleExecutable")?.as_string()?;
+    if Path::new(name).file_name()?.to_str()? != name {
+        return None;
+    }
+    let executable = app.join("Contents/MacOS").join(name);
+    is_executable(&executable).then_some((executable, version))
 }

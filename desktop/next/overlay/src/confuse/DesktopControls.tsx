@@ -14,13 +14,26 @@ const agents = {
   "claude-code": "Claude Code",
   "deepseek-harness": "DeepSeek Harness",
   pi: "Pi",
+  antigravity: "Antigravity",
+  "antigravity-ide": "Antigravity IDE",
 } as const;
 type Agent = keyof typeof agents;
 type Selection = { agent: Agent; root: string; history: boolean };
 type Installation = {
   agent: Agent; executable: string | null; root: string; rootReadable: boolean;
 };
-type Source = { selection: Selection; pending: boolean; active: boolean };
+const importErrors = {
+  "permission-denied": "Permission denied",
+  "directory-unavailable": "Session directory unavailable",
+  "connection-failed": "Connection failed",
+} as const;
+type Source = {
+  selection: Selection;
+  pending: boolean;
+  active: boolean;
+  importError: keyof typeof importErrors | null;
+  preparation: { filesScanned: number; filesTotal: number | null } | null;
+};
 type Notice = {
   id: string | number; title: string; message: string; source: string | null;
   level: string; createdAt: string; read: boolean;
@@ -206,19 +219,25 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
 }) {
   const { t } = useDesktopLocale();
   const [installations, setInstallations] = useState<Installation[]>([]);
-  const [sources, setSources] = useState<Source[]>([]);
   const [selected, setSelected] = useState<Partial<Record<Agent, Selection>>>({});
   const [busy, setBusy] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
   const [scanning, setScanning] = useState(true);
   const [error, setError] = useState("");
+  const sourcesQuery = useQuery({
+    queryKey: ["desktop-agent-sources", project],
+    queryFn: () => invoke<Source[]>("agents.status", { project }),
+    refetchInterval: 1_000,
+    refetchIntervalInBackground: true,
+  });
+  const statusError = error || sourcesQuery.error?.message;
 
   const scan = useCallback(async () => {
     setScanning(true);
     setError("");
     try {
-      const data = await invoke<{ installations: Installation[]; sources: Source[] }>("agents.scan", { project });
+      const data = await invoke<{ installations: Installation[] }>("agents.scan", { project });
       setInstallations(data.installations);
-      setSources(data.sources);
     } catch (error) {
       setError((error as Error).message);
     } finally { setScanning(false); }
@@ -229,8 +248,15 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
     setBusy(true);
     setError("");
     try {
-      await invoke(firstLaunch ? "desktop.complete-onboarding" : "agents.connect", { project, selections });
-      onClose();
+      const receipt = await invoke<{ state: "queued" | "complete" }>(
+        firstLaunch ? "desktop.complete-onboarding" : "agents.connect", { project, selections },
+      );
+      if (receipt.state === "complete") {
+        onClose();
+      } else {
+        setSubmitted(true);
+        void sourcesQuery.refetch();
+      }
     } catch (error) {
       setError((error as Error).message);
     } finally { setBusy(false); }
@@ -241,38 +267,41 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
   }
 
   const choices = Object.values(selected);
-  const canClose = !busy && !firstLaunch;
+  const canClose = !busy && (!firstLaunch || submitted);
   return (
     <DialogState open onOpenChange={open => { if (!open && canClose) onClose(); }}>
-      <Dialog title={t("Connect Agents")} closeLabel={t("Cancel")} onCloseAutoFocus={onCloseAutoFocus} size="md" requireExplicitClose={firstLaunch || busy} hideCloseButton={firstLaunch}
-        actions={[
+      <Dialog title={t("Connect Agents")} closeLabel={t(submitted ? "Close" : "Cancel")} onCloseAutoFocus={onCloseAutoFocus} size="md" requireExplicitClose={!canClose} hideCloseButton={firstLaunch && !submitted}
+        actions={submitted ? [
+          { label: t("Close"), onClick: onClose },
+        ] : [
           ...(firstLaunch ? [{ label: t("Skip"), variant: "secondary" as const, disabled: busy, onClick: () => void submit([]) }] : []),
           { label: t("Connect"), disabled: busy || scanning || choices.length === 0, loading: busy, onClick: () => void submit(choices) },
         ]}
       >
         <Dialog.Body>
-          {error && <p role="alert" className="text-destructive">{error}</p>}
+          {statusError && <p role="alert" className="text-destructive">{statusError}</p>}
           <Button variant="secondary" className="self-end" disabled={scanning || busy} onClick={() => void scan()}>
             <RefreshCw size="base" /> {t(scanning ? "Scanning…" : "Rescan")}
           </Button>
           {Object.entries(agents).map(([key, name]) => {
             const agent = key as Agent;
             const installation = installations.find(item => item.agent === agent);
-            const source = sources.find(item => item.selection.agent === agent && item.active);
+            const source = sourcesQuery.data?.find(item =>
+              item.selection.agent === agent && (item.active || item.preparation || item.importError === "connection-failed"));
             const choice = selected[agent];
             const canSelect = Boolean(choice || installation?.rootReadable);
-            const status = source?.pending ? "Importing…" : source ? "Connected" : installation?.rootReadable ? "Detected" :
-              installation?.executable ? "Choose session folder" : "Undetected";
+            const importError = source?.pending ? null : source?.importError;
+            const status = connectionStatus(source, installation, t);
             return (
               <div key={agent} className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex min-w-0 flex-1 flex-col gap-2">
                   <label className="flex items-center gap-2">
-                    <input type="checkbox" disabled={busy || scanning || !canSelect} checked={!!choice} onChange={event => {
+                    <input type="checkbox" disabled={submitted || busy || scanning || !canSelect} checked={!!choice} onChange={event => {
                       if (event.target.checked && installation) select(agent, installation.root);
                       else setSelected(previous => { const next = { ...previous }; delete next[agent]; return next; });
                     }} />
                     <span className="font-medium">{name}</span>
-                    <span className="text-xs text-muted-foreground">{t(status)}</span>
+                    <span aria-live="polite" className={importError ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{status}</span>
                   </label>
                   {(choice?.root || source?.selection.root) && (
                     <span className="truncate text-xs text-muted-foreground" title={choice?.root ?? source?.selection.root}>
@@ -281,22 +310,22 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
                   )}
                   {choice && (
                     <label className="flex items-center gap-2">
-                      <input type="checkbox" disabled={busy} checked={choice.history} onChange={event => {
+                      <input type="checkbox" disabled={busy || submitted} checked={choice.history} onChange={event => {
                         setSelected(previous => ({ ...previous, [agent]: { ...choice, history: event.target.checked } }));
                       }} /> {t("Import history")}
                     </label>
                   )}
                 </div>
-                <Button variant="secondary" disabled={busy || scanning} onClick={async () => {
+                <Button variant="secondary" disabled={submitted || busy || scanning} onClick={async () => {
                   try {
                     const root = await invoke<string | null>("desktop.pick-directory");
                     if (root) select(agent, root);
                   } catch (error) { setError((error as Error).message); }
                 }}>{t("Choose folder")}</Button>
-                {source && <Button variant="ghost" disabled={busy} onClick={async () => {
-                  try { await invoke("agents.disable", { project, agent }); await scan(); }
+                {(source?.active || source?.preparation) && <Button variant="ghost" disabled={busy} onClick={async () => {
+                  try { await invoke("agents.disable", { project, agent }); await sourcesQuery.refetch({ throwOnError: true }); }
                   catch (error) { setError((error as Error).message); }
-                }}>{t("Disconnect")}</Button>}
+                }}>{t(source.preparation ? "Cancel connection" : "Disconnect")}</Button>}
               </div>
             );
           })}
@@ -304,6 +333,20 @@ function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus }: {
       </Dialog>
     </DialogState>
   );
+}
+
+function connectionStatus(source: Source | undefined, installation: Installation | undefined, t: ReturnType<typeof useDesktopLocale>["t"]) {
+  const progress = source?.preparation;
+  if (progress) {
+    return progress.filesTotal === null
+      ? t("Preparing connection…")
+      : t("Preparing connection · {scanned}/{total} files", { scanned: progress.filesScanned, total: progress.filesTotal });
+  }
+  if (source?.pending) return t("Importing…");
+  if (source?.importError) return t(importErrors[source.importError]);
+  if (source) return t("Connected");
+  if (installation?.rootReadable) return t("Detected");
+  return t(installation?.executable ? "Choose session folder" : "Undetected");
 }
 
 export function LocalExport({ project }: { project: string }) {
