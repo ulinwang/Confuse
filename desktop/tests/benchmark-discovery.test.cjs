@@ -52,6 +52,10 @@ test("search, combined filters and URL state preserve the selected results", asy
   assert.deepEqual(ids({ q: "电脑操作" }), ["osworld"]);
   assert.deepEqual(ids({ q: "datacurve" }), ["deepswe"]);
   assert.deepEqual(ids({ q: "Tau3" }), ["tau3-banking"]);
+  assert.deepEqual(ids({ q: "Public Gold split" }), ["gdpval"]);
+  assert.deepEqual(ids({ q: "公开 Gold 集" }), ["gdpval"]);
+  assert(ids({ q: "Public split" }).includes("swe-bench-pro"));
+  assert(ids({ q: "公开集" }).includes("swe-bench-pro"));
   assert.equal(ids({ kind: "index", capability: "coding" }).length, 0);
   assert.deepEqual(ids({ kind: "index", sort: "name" }), ["aa-intelligence-index", "vals-index"]);
   assert.deepEqual(ids({ capability: ["coding", "agents"], status: "current", view: "favorites" }), ["terminal-bench", "osworld"]);

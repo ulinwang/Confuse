@@ -54,7 +54,7 @@ export function filterBenchmarks(entries, state, favorites) {
     if (!tokens.length) return true;
     const description = [
       entry.name, entry.id, entry.version, entry.maintainer, ...entry.aliases,
-      ...Object.values(entry.summary),
+      ...Object.values(entry.summary), ...Object.values(entry.subset ?? {}),
     ].join(" ");
     const searchable = searchForm(description);
     return tokens.every((token) => searchable.includes(token));

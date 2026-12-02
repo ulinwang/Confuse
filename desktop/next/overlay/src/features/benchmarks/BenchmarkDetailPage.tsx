@@ -22,7 +22,7 @@ export function BenchmarkDetailPage() {
   const entry = benchmarkCatalog.entries.find((item) => item.id === benchmarkId);
   const listTitle = t("Benchmark Discovery");
   const listHref = benchmarkHref(typeof projectId === "string" ? projectId : "", readBenchmarkQuery(query));
-  const head = <Head><title>{`${listTitle} | Langfuse`}</title></Head>;
+  const head = <Head><title>{`${entry?.name ?? listTitle} | Langfuse`}</title></Head>;
 
   if (!entry) {
     return (

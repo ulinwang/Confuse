@@ -205,6 +205,12 @@ replace(appShellUserMenu, '        onCloseAutoFocus={onCloseAutoFocus}', `      
         }}`);
 
 const authenticatedLayout = path.join(src, "components/layouts/app-layout/variants/AuthenticatedLayout.tsx");
+const benchmarkPathnames = JSON.stringify(benchmarkPages.map(file => "/" + file.replace(/(?:\/index)?\.tsx$/, "")));
+const defaultHead = path.join(src, "components/layouts/default-head/DefaultHead.tsx");
+// Benchmark pages set their own document titles for catalog and detail navigation.
+replace(defaultHead, "<title>{title}</title>", "{!" + benchmarkPathnames + ".includes(pathname) && <title>{title}</title>}");
+replace(authenticatedLayout, "<title>{metadata.title}</title>",
+  "{!" + benchmarkPathnames + ".includes(router.pathname) && <title>{metadata.title}</title>}");
 write(authenticatedLayout, 'import { useDesktopControls } from "@/src/confuse/DesktopControls";\n' + read(authenticatedLayout));
 replace(authenticatedLayout, '  const userMenuItems: UserNavigationItem[] = [', `  const { unread, requestAccountPanel } = useDesktopControls();
   const userMenuItems: UserNavigationItem[] = [`);
