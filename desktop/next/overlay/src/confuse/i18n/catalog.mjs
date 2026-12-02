@@ -1,5 +1,6 @@
 import annotation from "./catalogs/zh-CN/annotation.json" with { type: "json" };
 import alerts from "./catalogs/zh-CN/alerts.json" with { type: "json" };
+import benchmarks from "./catalogs/zh-CN/benchmarks.json" with { type: "json" };
 import common from "./catalogs/zh-CN/common.json" with { type: "json" };
 import dashboardsWidgets from "./catalogs/zh-CN/dashboards-widgets.json" with { type: "json" };
 import datasets from "./catalogs/zh-CN/datasets.json" with { type: "json" };
@@ -20,6 +21,7 @@ import legacy from "../messages.zh-CN.json" with { type: "json" };
 export const catalogs = Object.freeze({
   annotation,
   alerts,
+  benchmarks,
   common,
   "dashboards-widgets": dashboardsWidgets,
   datasets,

@@ -1,4 +1,11 @@
 export function adapt({ localeHook, replace, replaceAll }) {
+  const searchInput = "components/design-system/SearchInput/SearchInput.tsx";
+  localeHook(searchInput);
+  replace(searchInput, "    const inputRef = React.useRef<HTMLInputElement>(null);", '    const { t } = useDesktopLocale("common");\n    const inputRef = React.useRef<HTMLInputElement>(null);');
+  replace(searchInput, 'aria-label="Search"', 'aria-label={t("Search")}');
+  replace(searchInput, 'aria-label="Clear search"', 'aria-label={t("Clear search")}');
+  replace(searchInput, '          type="search"', '          type="search"\n          aria-label={placeholder}');
+
   const dialog = "components/design-system/Dialog/Dialog.tsx";
   localeHook(dialog);
   replace(dialog, '  const container = useLayerContainer("modal");', '  const { t } = useDesktopLocale();\n  const container = useLayerContainer("modal");');

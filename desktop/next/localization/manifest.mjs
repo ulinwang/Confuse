@@ -15,6 +15,7 @@ import { coverage as settingsAccountCoverage } from "./coverage/settings-account
 import { coverage as shellCoverage } from "./coverage/shell.mjs";
 import { coverage as skillsCoverage } from "./coverage/skills.mjs";
 import { coverage as topicsCoverage } from "./coverage/topics.mjs";
+import { benchmarkPages } from "../source.mjs";
 
 const project = "project/[projectId]/";
 const organization = "organization/[organizationId]/";
@@ -131,6 +132,17 @@ export const localizationDomains = Object.freeze([
       "features/batch-actions/components/AddObservationsToDatasetDialog/**", "features/datasets/**",
       "packages/shared/src/domain/dataset-items.ts", "packages/shared/src/domain/dataset-run-items.ts",
       "packages/shared/src/features/datasets/**",
+    ],
+  },
+  {
+    domain: "benchmarks",
+    coverage: { pending: false, status: "complete", notes: "Benchmark discovery and detail pages." },
+    routes: benchmarkPages,
+    targets: ["features/benchmarks/**"],
+    overlaySources: [
+      "features/benchmarks/BenchmarkListPage.tsx",
+      "features/benchmarks/BenchmarkDetailPage.tsx",
+      "features/benchmarks/components.tsx",
     ],
   },
   {

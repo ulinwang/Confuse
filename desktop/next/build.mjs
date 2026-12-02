@@ -3,9 +3,10 @@ import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { stageSource } from "./source.mjs";
+import { benchmarkPages, stageSource } from "./source.mjs";
 import { bundleTranscript } from "./transcript.mjs";
 import { runLocalizationAdapters } from "./localization/adapters.mjs";
+import { benchmarkCatalog } from "./overlay/src/features/benchmarks/catalog.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const workspace = path.join(root, ".workspace");
@@ -297,6 +298,18 @@ replace(settingsPage, '    organizationPages,\n  });', '    organizationPages: [
 
 const navigationFilters = path.join(src, "components/layouts/app-layout/utils/navigationFilters.ts");
 replace(navigationFilters, "      ctx.uiCustomization &&\n", "      ctx.uiCustomization?.visibleModules &&\n");
+const navigationRoutes = path.join(src, "components/layouts/routes.tsx");
+replace(navigationRoutes, "  BellRing,\n  Database,", "  BellRing,\n  Compass,\n  Database,");
+replace(navigationRoutes, '  {\n    title: "Experiments",', `  {
+    title: "Benchmark Discovery",
+    href: "/project/[projectId]/benchmarks",
+    isActive: matchesPathname(["/project/[projectId]/benchmarks"]),
+    icon: Compass,
+    group: RouteGroup.Evaluation,
+    section: RouteSection.Main,
+  },
+  {
+    title: "Experiments",`);
 for (const [file, fragment] of [
   [classicSidebar, '  const activeNotifications = !v4UpgradeUiEnabled\n    ? getActiveSidebarNotifications(notificationState.dismissedIds)\n    : [];'],
   [sidebar, '  const activeNotifications = v4UpgradeUiEnabled\n    ? []\n    : getActiveSidebarNotifications(notificationState.dismissedIds);'],
@@ -396,6 +409,8 @@ write(path.join(web, "confuse-localization.json"), JSON.stringify(localization, 
 
 const catalog = json(path.join(web, "confuse-upstream.json"));
 const sha = await import("node:crypto").then(({ createHash }) => filename => createHash("sha256").update(readFileSync(filename)).digest("hex"));
+catalog.desktopEntries = Object.fromEntries(benchmarkPages.map(file => [file, sha(path.join(src, "pages", file))]));
+catalog.benchmarkSources = Object.fromEntries(benchmarkCatalog.entries.map(({ id, sources }) => [id, sources.map(({ url }) => url)]));
 catalog.localAdaptations = Object.fromEntries(Object.entries(catalog.entries).flatMap(([file, original]) => {
   const staged = sha(path.join(web, "src/pages", file));
   return original === staged ? [] : [[file, staged]];

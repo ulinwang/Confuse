@@ -50,10 +50,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: desktop/package-lock.json
+          cache-dependency-path: |
+            desktop/package-lock.json
+            desktop/next/package-lock.json
       - run: npm ci --prefix desktop
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      - run: npm ci --prefix desktop/next --ignore-scripts --legacy-peer-deps
       - run: npm test --prefix desktop
   next-workspace:
     runs-on: macos-26

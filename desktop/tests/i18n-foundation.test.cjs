@@ -35,7 +35,7 @@ const domainQuotedMessages = [
 function createLocalizationFixture() {
   const directory = mkdtempSync(path.join(tmpdir(), "confuse-i18n-foundation-"));
   const source = path.join(__dirname, "../next");
-  for (const relative of ["localization/glossary.json", "localization/legacy-owners.json", "localization/adapters", "overlay/src/confuse/i18n/catalogs", "overlay/src/confuse/messages.zh-CN.json", "overlay/src/confuse/DesktopControls.tsx", "overlay/src/confuse/Unavailable.tsx", "overlay/src/confuse/local-deployment.ts"]) {
+  for (const relative of ["localization/glossary.json", "localization/legacy-owners.json", "localization/adapters", "overlay/src/confuse/i18n/catalogs", "overlay/src/confuse/messages.zh-CN.json", "overlay/src/confuse/DesktopControls.tsx", "overlay/src/confuse/Unavailable.tsx", "overlay/src/confuse/local-deployment.ts", "overlay/src/features/benchmarks"]) {
     cpSync(path.join(source, relative), path.join(directory, relative), { recursive: true });
   }
   return directory;
@@ -167,20 +167,20 @@ test("development and test missing-key collection is observable and clearable", 
   assert.deepEqual(getMissingKeys(), []);
 });
 
-test("all 72 routes, shared surfaces and explicit redirect destinations have one owner", async () => {
+test("all 74 routes, shared surfaces and explicit redirect destinations have one owner", async () => {
   const { localizationDomains, routeAliases, routeOwners, routeRedirects, shellSurfaces } = await import(`${localization}/manifest.mjs`);
-  assert.equal(routeOwners.length, 72);
-  assert.equal(new Set(routeOwners.map((owner) => owner.route)).size, 72);
+  assert.equal(routeOwners.length, 74);
+  assert.equal(new Set(routeOwners.map((owner) => owner.route)).size, 74);
   assert.equal(shellSurfaces.length, 2);
   const expected = {
     home: 1, "dashboards-widgets": 6, alerts: 4, observability: 8, topics: 1,
-    prompts: 4, skills: 3, datasets: 9, experiments: 2, evaluators: 19,
+    prompts: 4, skills: 3, datasets: 9, benchmarks: 2, experiments: 2, evaluators: 19,
     annotation: 4, scores: 2, playground: 1, gateway: 3, "settings-account": 5,
   };
   for (const [domain, count] of Object.entries(expected)) {
     assert.equal(routeOwners.filter((owner) => owner.owner === domain).length, count, domain);
   }
-  assert.equal(localizationDomains.length, 17);
+  assert.equal(localizationDomains.length, 18);
   assert(routeRedirects.some((redirect) => redirect.route.endsWith("models.tsx") && redirect.destination.includes("settings/models")));
   assert(routeRedirects.filter((redirect) => redirect.route.includes("evals/configs")).length === 3);
   assert(routeAliases.every((alias) => alias.destination));
@@ -204,7 +204,7 @@ test("catalog migration preserves each declared legacy owner and allows override
   const { catalogs } = await import("../next/overlay/src/confuse/i18n/catalog.mjs");
   const legacy = JSON.parse(readFileSync(path.join(__dirname, "../next/overlay/src/confuse/messages.zh-CN.json"), "utf8"));
   const owners = JSON.parse(readFileSync(path.join(__dirname, "../next/localization/legacy-owners.json"), "utf8"));
-  assert.equal(Object.keys(legacy).length, 148);
+  assert.equal(Object.keys(legacy).length, 149);
   for (const [domain, keys] of Object.entries(owners)) {
     for (const key of keys) assert.equal(catalogs[domain][key], legacy[key], `${domain}/${key}`);
   }
@@ -250,7 +250,7 @@ test("baseline audit validates migration without depending on domain progress to
   const { auditLocalization } = await import(`${localization}/audit.mjs`);
   const baseline = auditLocalization();
   assert.equal(baseline.ok, true, baseline.errors.join("\n"));
-  assert.equal(baseline.legacyKeyCount, 148);
+  assert.equal(baseline.legacyKeyCount, 149);
   assert(baseline.catalogKeyCount >= baseline.legacyKeyCount);
   assert(Array.isArray(baseline.pendingDomains));
   assert(Array.isArray(baseline.dynamicKeys));

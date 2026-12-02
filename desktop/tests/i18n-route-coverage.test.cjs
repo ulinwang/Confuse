@@ -135,7 +135,7 @@ test("real collector rejects all 27 raw-route ASCII status candidates without li
   const { directory, web } = createRawRouteWorkspace(routeOwners, shellSurfaces);
   try {
     const closures = collectRouteCoverage(web);
-    assert.equal(Object.keys(closures.routes).length, 72);
+    assert.equal(Object.keys(closures.routes).length, routeOwners.length);
     assert.equal(Object.keys(closures.surfaces).length, 2);
     const ascii = closures.files.flatMap((file) => file.candidates.map((candidate) => ({ ...candidate, file: file.file })))
       .filter((candidate) => /^(?:Loading|Saving|Redirecting)\.\.\.$/.test(candidate.text));

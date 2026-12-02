@@ -5,6 +5,7 @@ import { createCoverageManifest } from "./coverage-manifest.mjs";
 import { localizationDomains, routeAliases, routeRedirects, routeOwners } from "./manifest.mjs";
 import { ownersForStagedFile, requiredSharedTargets } from "./ownership.mjs";
 import { collectRouteCoverage, dynamicDeclarationKeys, evaluateRouteCoverage, parseLocalizationSource } from "./route-coverage.mjs";
+import pathHelpers from "../paths.cjs";
 
 const expectedOwnerCounts = {
   home: 1,
@@ -15,6 +16,7 @@ const expectedOwnerCounts = {
   prompts: 4,
   skills: 3,
   datasets: 9,
+  benchmarks: 2,
   experiments: 2,
   evaluators: 19,
   annotation: 4,
@@ -23,6 +25,7 @@ const expectedOwnerCounts = {
   gateway: 3,
   "settings-account": 5,
 };
+const expectedRouteCount = Object.values(expectedOwnerCounts).reduce((total, count) => total + count, 0);
 const placeholderPattern = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
 export function placeholders(text) {
@@ -111,11 +114,11 @@ function extractSourceKeys(root) {
   const dynamic = new Map();
   const callSitePlaceholders = [];
   const invalid = [];
-  const files = localizationDomains.map((entry) => ({
-    domain: entry.domain,
-    file: path.join(root, "localization/adapters", `${entry.domain}.mjs`),
-    scoped: true,
-  }));
+  const files = localizationDomains.flatMap((entry) => {
+    const paths = entry.overlaySources?.map((file) => ["overlay/src", file]) ??
+      [["localization/adapters", `${entry.domain}.mjs`]];
+    return paths.map(([directory, file]) => ({ domain: entry.domain, file: path.join(root, directory, file), scoped: true }));
+  });
   for (const name of ["DesktopControls.tsx", "Unavailable.tsx", "local-deployment.ts"]) {
     files.push({ domain: "*", file: path.join(root, "overlay/src/confuse", name), scoped: false });
   }
@@ -163,7 +166,9 @@ export function auditLocalization(options = {}) {
       errors.push(`Duplicate route owner: ${owner.route}`);
     }
   }
-  if (routeOwners.length !== 72) errors.push(`Expected 72 owned routes, found ${routeOwners.length}`);
+  if (routeOwners.length !== expectedRouteCount) {
+    errors.push(`Expected ${expectedRouteCount} owned routes, found ${routeOwners.length}`);
+  }
   for (const [domain, expected] of Object.entries(expectedOwnerCounts)) {
     const actual = routeOwners.filter((owner) => owner.owner === domain).length;
     if (actual !== expected) errors.push(`${domain} owns ${actual} routes; expected ${expected}`);
@@ -336,7 +341,7 @@ export function auditLocalization(options = {}) {
   const stagedCatalog = path.join(root, ".workspace/web/confuse-upstream.json");
   if (existsSync(stagedCatalog)) {
     const staged = JSON.parse(readFileSync(stagedCatalog, "utf8"));
-    const stagedRoutes = Object.keys(staged.entries).filter((file) => !file.startsWith("_"));
+    const stagedRoutes = pathHelpers.workspacePages(staged);
     for (const route of stagedRoutes) {
       if (!routeOwners.some((owner) => owner.route === route)) errors.push(`Unowned staged route: ${route}`);
     }
@@ -383,7 +388,7 @@ export function auditLocalization(options = {}) {
         surfaces: Object.fromEntries(Object.entries(closures.surfaces).map(([surface, files]) => [surface, files.length])),
         unreviewed: evaluated.unreviewed,
       };
-      if (routeCoverage.routeCount !== 72 || routeCoverage.surfaceCount !== 2) {
+      if (routeCoverage.routeCount !== expectedRouteCount || routeCoverage.surfaceCount !== 2) {
         errors.push(`Route closure coverage mismatch: ${routeCoverage.routeCount} routes and ${routeCoverage.surfaceCount} surfaces`);
       }
       for (const [route, files] of Object.entries(closures.routes)) {
