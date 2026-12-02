@@ -1,1 +1,51 @@
-export const coverage = { pending: true, status: "pending", notes: "Annotation queue setup, processing, shortcuts, assignments and state coverage is assigned to the domain mission." };
+export const coverage = {
+  pending: false,
+  status: "complete",
+  notes: "All four annotation-owned routes cover create/setup, tables, assignments, Score Config arrangement, session views, processing, shortcuts and output corrections. AnnotationQueuesOnboarding.tsx is composed from the common-owned components/onboarding/** boundary and is instrumented by common, not duplicated here. Dynamic object labels are finite enumLabel maps; queue/user/Score Config names, Score data, IDs, keyboard keys, session data and saved view values remain source-identical.",
+  dynamicKeys: [],
+  reviewedIgnores: [
+    {
+      file: "packages/shared/src/features/annotation/types.ts",
+      text: "At least 1 score config must be selected",
+      kind: "property:message",
+      reason: "server-value",
+    },
+    {
+      file: "features/annotation-queues/pages/QueueItems.tsx",
+      text: "`${queue.data?.name}: ${queueId}`",
+      kind: "property:title",
+      reason: "saved-name",
+    },
+    {
+      file: "features/annotation-queues/server/annotationQueueItemsRouter.ts",
+      text: "`Batch action not supported for object type: ${input.objectType}`",
+      kind: "property:message",
+      reason: "server-value",
+    },
+    {
+      file: "features/annotation-queues/server/annotationQueueItemsRouter.ts",
+      text: "The item to complete was not found, it was likely deleted.",
+      kind: "property:message",
+      reason: "server-value",
+    },
+    ...[
+      "Score config IDs must be unique",
+      "Fetching annotation queues failed.",
+      "Fetching annotation queue count failed.",
+      "Fetching annotation queue failed.",
+      "Fetching annotation queue by objectId failed.",
+      "Maximum number of annotation queues reached on Hobby plan.",
+      "A queue with this name already exists in the project",
+      "Could not create annotation queue, please retry.",
+      "Creating annotation queue failed.",
+      "Updating annotation queue failed.",
+      "Deleting annotation queue failed.",
+      "All score configs must belong to this project.",
+    ].map((text) => ({
+      file: "features/annotation-queues/server/annotationQueuesRouter.ts",
+      text,
+      kind: "property:message",
+      reason: "server-value",
+    })),
+  ],
+};
