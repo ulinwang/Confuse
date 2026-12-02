@@ -144,6 +144,41 @@ test("queue, user and Score Config names, IDs, environments and raw enum values 
   assert.equal(translateEnumLabel("zh-CN", domain, "RAW_SERVER_ENUM", labels, { collectMissing: false }), "RAW_SERVER_ENUM");
 });
 
+test("annotation timestamps preserve date and time-of-day in both locales", async () => {
+  const { formatLocaleDate } = await import(messages);
+  const timestamp = "2024-01-02T03:04:05.000Z";
+  const options = {
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+    timeZone: "UTC",
+  };
+  for (const locale of ["en", "zh-CN"]) {
+    const formatted = formatLocaleDate(locale, new Date(timestamp), options);
+    assert.match(formatted, /0?3:04:05/, `${locale}: ${formatted}`);
+    assert.match(formatted, /2024/, `${locale}: ${formatted}`);
+  }
+  assert.equal(
+    formatLocaleDate("en", new Date(timestamp), options),
+    new Date(timestamp).toLocaleString("en-US", options),
+  );
+
+  const adapter = readFileSync(path.join(__dirname, "../next/localization/adapters/annotation.mjs"), "utf8");
+  for (const call of [
+    "formatDate(item.createdAt,",
+    "formatDate(item.completedAt,",
+    "formatDate(trace.timestamp,",
+    "formatDate(observation.startTime,",
+  ]) {
+    const start = adapter.indexOf(call);
+    assert(start >= 0, call);
+    assert(adapter.slice(start, start + 220).includes('second: "numeric"'), call);
+  }
+});
+
 test("rich messages preserve structured links and keyboard nodes", async () => {
   const { translateRichMessage } = await import(messages);
   const link = { href: "/project/p1/traces/trace-1", label: "打开调用链" };

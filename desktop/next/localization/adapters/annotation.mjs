@@ -60,7 +60,8 @@ function instrumentQueuesTable({ localeHook, replace, replaceAll }) {
   }
   replaceAll(file, '<span className="text-xs">Process queue</span>',
     '<span className="text-xs">{t("Process queue")}</span>', 2);
-  replace(file, "createdAt: item.createdAt.toLocaleString(),", "createdAt: formatDate(item.createdAt),");
+  replace(file, "createdAt: item.createdAt.toLocaleString(),",
+    'createdAt: formatDate(item.createdAt, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }),');
 }
 
 function instrumentQueueForm({ localeHook, replace }) {
@@ -170,7 +171,7 @@ function instrumentQueueItemsTable({ localeHook, replace }) {
     'value: t("Session: {id}", { id: rowData.source.sessionId })',
     { allowSourceKeys: ["Session: {id}"] });
   replace(file, 'completedAt: item.completedAt?.toLocaleString() ?? "",',
-    'completedAt: item.completedAt ? formatDate(item.completedAt) : "",');
+    'completedAt: item.completedAt ? formatDate(item.completedAt, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }) : "",');
   replace(file,
     '            "Add traces and/or observations to your annotation queue to have them annotated by your team across predefined dimensions.",',
     '            t("Add traces and/or observations to your annotation queue to have them annotated by your team across predefined dimensions."),');
@@ -450,7 +451,8 @@ function instrumentSessionProcessor({ localeHook, replace }) {
     "                {t(\"Failed to load traces for this session.\")}\n");
   replace(file, "                      Trace: {trace.name} ({trace.id})&nbsp;↗\n",
     "                      {t(\"Trace:\")} {trace.name} ({trace.id}){\"\\u00a0↗\"}\n");
-  replace(file, "{trace.timestamp.toLocaleString()}", "{formatDate(trace.timestamp)}");
+  replace(file, "{trace.timestamp.toLocaleString()}",
+    '{formatDate(trace.timestamp, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" })}');
   replace(file, 'text={`Load ${Math.min(traces.length - visibleTraces, PAGE_SIZE)} More`}',
     'text={t({\n                      key: "Load {count} More",\n                      one: "Load {count} More",\n                      other: "Load {count} More",\n                    }, { count: Math.min(traces.length - visibleTraces, PAGE_SIZE) })}',
     { allowSourceKeys: ["Load {count} More"] });
@@ -478,7 +480,8 @@ function instrumentOutputCorrections({ localeHook, replace }) {
   replace(file, '{observation.name ?? "Observation"}', '{observation.name ?? t("Observation")}');
   replace(file, '{isTraceOutput ? "Open trace" : "Open observation"}',
     '{isTraceOutput ? t("Open trace") : t("Open observation")}');
-  replace(file, "{observation.startTime.toLocaleString()}", "{formatDate(observation.startTime)}");
+  replace(file, "{observation.startTime.toLocaleString()}",
+    '{formatDate(observation.startTime, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" })}');
   replace(file,
     '                        Original output preview only. Open the observation for\n                        its full output; the correction editor starts empty\n                        rather than copying a truncated output.\n',
     '                        {t("Original output preview only. Open the observation for its full output; the correction editor starts empty rather than copying a truncated output.")}\n',
