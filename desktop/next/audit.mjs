@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import pathHelpers from "./paths.cjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const web = path.join(root, ".workspace/web");
@@ -84,7 +85,7 @@ function reachable(entrypoints) {
   return [...procedures].sort();
 }
 
-const routes = Object.keys(catalog.entries).filter(file => !file.startsWith("_"));
+const routes = pathHelpers.workspacePages(catalog);
 const omitted = routes.filter(file => !Object.hasOwn(pages, routeName(file)));
 if (omitted.length) throw new Error("Page entry missing from Next.js build: " + omitted.join(", "));
 const shell = reachable([path.join(web, "src/pages/_app.tsx")]);
@@ -92,6 +93,7 @@ const report = Object.fromEntries(routes.map(file => {
   const calls = reachable([path.join(web, "src/pages", file)]);
   return [routeName(file), {
     source: file,
+    ...(Object.hasOwn(catalog.desktopEntries ?? {}, file) && { origin: "desktop" }),
     procedures: calls,
     unregistered: calls.filter(name => !Object.hasOwn(implemented, name)),
   }];
@@ -101,7 +103,7 @@ const missing = [...new Set([...shellUnregistered, ...Object.values(report).flat
 if (process.argv.includes("--json")) {
   console.log(JSON.stringify({ revision: catalog.revision, shell, shellUnregistered, routes: report, unregistered: missing }, null, 2));
 } else {
-  console.log(`${routes.length} upstream workspace routes found in the production build.`);
+  console.log(`${routes.length} workspace routes found in the production build.`);
   console.log(`${Object.keys(implemented).length} Rust procedures registered. ${missing.length} statically referenced procedures need review.`);
   for (const name of missing) console.log(name);
 }

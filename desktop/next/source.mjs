@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 
 export const revision = "9eea2e60a1222936d78a28a0f0b2cafe690fc2a5";
 export const tag = "v4.88.0";
+export const benchmarkPages = Object.freeze([
+  "project/[projectId]/benchmarks/index.tsx",
+  "project/[projectId]/benchmarks/[benchmarkId].tsx",
+]);
 const remote = "https://github.com/langfuse/langfuse.git";
 const root = path.dirname(fileURLToPath(import.meta.url));
 
