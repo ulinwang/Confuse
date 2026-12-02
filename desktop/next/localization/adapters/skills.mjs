@@ -475,7 +475,7 @@ type ImportResult =`, importErrorKeys.slice(2));
   allow(context, cliSelector,
     `                ? \`Select \${label.toLowerCase()}\`
                 : "No skills available"`,
-    '                ? t("Select {label}", { label: label.toLocaleLowerCase() })\n                : t("No skills available")',
+    '                ? t("Select {label}", { label: label.toLowerCase() })\n                : t("No skills available")',
     ["Select {label}", "No skills available"]);
 
   const metadata = components + "SkillMetadataSelect.tsx";
@@ -605,8 +605,8 @@ type PendingEntry = {`, ["Invalid file name", "File paths must be normalized rel
   replaceAll(history, "title=\"Compare local draft\"", "title={t(\"Compare local draft\")}", 1);
   allow(context, history, 'aria-label={`Open version ${version}`}', 'aria-label={t("Open version {version}", { version })}', ["Open version {version}"]);
   allow(context, history, 'text={`# ${version}`}', 'text={t("# {version}", { version })}', ["# {version}"]);
-  allow(context, history, 'title={`Created ${createdAt.toLocaleString()}`}', 'title={t("Created {date}", { date: formatDate(createdAt) })}', ["Created {date}"]);
-  allow(context, history, '                            {createdAt.toLocaleString()} by{" "}', '                            {formatDate(createdAt)} {t("by")}{" "}', ["by"]);
+  allow(context, history, 'title={`Created ${createdAt.toLocaleString()}`}', 'title={t("Created {date}", { date: formatDate(createdAt, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }) })}', ["Created {date}"]);
+  allow(context, history, '                            {createdAt.toLocaleString()} by{" "}', '                            {formatDate(createdAt, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" })} {t("by")}{" "}', ["by"]);
   allow(context, history,
     `                                      props.isDraft
                                         ? \`Compare version \${version} with local draft\`

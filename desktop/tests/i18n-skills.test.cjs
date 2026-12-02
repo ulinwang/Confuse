@@ -109,6 +109,41 @@ test("Skills rich text and finite diff enums preserve structured and unknown val
   assert.equal(translateEnumLabel("zh-CN", domain, "SERVER_STATUS", labels, { collectMissing: false }), "SERVER_STATUS");
 });
 
+test("Skills version history retains date and time in English and Chinese", async () => {
+  const { formatLocaleDate } = await import(messages);
+  const date = new Date("2026-01-02T03:04:05.000Z");
+  const options = {
+    timeZone: "UTC",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+  };
+  for (const locale of ["en", "zh-CN"]) {
+    const formatted = formatLocaleDate(locale, date, options);
+    assert.match(formatted, /0?3:04:05/, `${locale} lost the time: ${formatted}`);
+    assert(formatted.includes("2026"), `${locale} lost the date: ${formatted}`);
+  }
+  const adapter = readFileSync(path.join(nextRoot, "localization/adapters/skills.mjs"), "utf8");
+  const dateOptions = '{ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }';
+  assert.equal(adapter.split(`formatDate(createdAt, ${dateOptions})`).length - 1, 2);
+});
+
+test("Skills selector lowercasing is independent of a Turkish host locale", () => {
+  assert.equal("Install to".toLocaleLowerCase("tr-TR"), "ınstall to");
+  assert.equal("Install to".toLowerCase(), "install to");
+  const adapter = readFileSync(path.join(nextRoot, "localization/adapters/skills.mjs"), "utf8");
+  assert(adapter.includes("label.toLowerCase()"));
+  assert(!adapter.includes("label.toLocaleLowerCase()"));
+  if (hasStagedSkills) {
+    const selector = staged("features/skills/components/SkillCliSelector.tsx");
+    assert(selector.includes("label.toLowerCase()"));
+    assert(!selector.includes("label.toLocaleLowerCase()"));
+  }
+});
+
 test("Skills finite import fallback and exact reviewed ignores are explicit", async () => {
   const { localizationDomains } = await import("../next/localization/manifest.mjs");
   const coverage = localizationDomains.find((candidate) => candidate.domain === domain).coverage;
