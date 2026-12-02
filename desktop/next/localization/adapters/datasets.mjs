@@ -683,6 +683,13 @@ export function adapt(context) {
   jsx(sourceSelector, "Output", 't("Output")');
   jsx(sourceSelector, "Metadata", 't("Metadata")');
 
+  const submitBatch = "features/batch-actions/components/AddObservationsToDatasetDialog/submitDatasetBatch.ts";
+  localeHook(submitBatch);
+  replace(submitBatch, "  onSuccess,\n}: {", "  onSuccess,\n  t,\n}: {");
+  replace(submitBatch, "  onSuccess: () => void;\n}) {", '  onSuccess: () => void;\n  t: ReturnType<typeof useDesktopLocale>["t"];\n}) {');
+  replace(submitBatch, "prepareDatasetMapping(mapping, observation, dataset)", "prepareDatasetMapping(mapping, observation, dataset, t)");
+  replace(addObservations, "                onSuccess: props.onSuccess,\n              })", "                onSuccess: props.onSuccess,\n                t,\n              })");
+
   const prepareMapping = "features/batch-actions/components/AddObservationsToDatasetDialog/prepareDatasetMapping.ts";
   localeHook(prepareMapping);
   replace(prepareMapping, "  dataset: DatasetInfo | null,\n): PreparedMappingField[] {", '  dataset: DatasetInfo | null,\n  t: ReturnType<typeof useDesktopLocale>["t"],\n): PreparedMappingField[] {');

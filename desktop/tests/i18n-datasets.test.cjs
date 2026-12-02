@@ -1,6 +1,8 @@
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
-const { existsSync, readFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require("node:fs");
+const { createRequire } = require("node:module");
+const { tmpdir } = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
@@ -129,4 +131,98 @@ test("CSV/import/submission and owned diff data helpers remain byte-identical", 
   const fixture = { input: { text: "原始 {value}\n\"CSV\"", values: [0, null, true] }, expectedOutput: " London ", metadata: { "metadata.region": "eu" } };
   const serialized = JSON.stringify(fixture, null, 2);
   assert.equal(JSON.stringify(JSON.parse(serialized), null, 2), serialized);
+});
+
+
+test("valid Add Observations submissions reach the callback with identical mapping/config payloads", async () => {
+  const entry = path.join(root, ".workspace/web/src/features/batch-actions/components/AddObservationsToDatasetDialog/submitDatasetBatch.ts");
+  if (!existsSync(entry)) return;
+  const directory = mkdtempSync(path.join(tmpdir(), "confuse-dataset-submit-"));
+  const outfile = path.join(directory, "submitDatasetBatch.cjs");
+  try {
+    const requireNext = createRequire(path.join(root, "package.json"));
+    const { build } = requireNext("esbuild");
+    await build({
+      entryPoints: [entry],
+      outfile,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node20",
+      plugins: [{
+        name: "dataset-shared-fixture",
+        setup(builder) {
+          builder.onResolve({ filter: /^@langfuse\/shared$/ }, () => ({ path: "shared", namespace: "fixture" }));
+          builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
+            contents: `
+              export const FieldMappingConfigSchema = { safeParse: () => ({ success: true }) };
+              export function applyFieldMappingConfig({ observation, config, defaultSourceField }) {
+                return {
+                  value: config.mode === "full" ? observation[defaultSourceField] : undefined,
+                  errors: [],
+                  misses: [],
+                };
+              }
+              export function validateFieldAgainstSchema() { return { isValid: true, errors: [] }; }
+            `,
+            loader: "js",
+          }));
+        },
+      }],
+    });
+    const { submitDatasetBatch } = require(outfile);
+    const { createLocaleHelpers } = await import("../next/overlay/src/confuse/i18n/messages.mjs");
+
+    for (const locale of ["en", "zh-CN"]) {
+      const mapping = {
+        input: { mode: "full" },
+        expectedOutput: { mode: "full" },
+        metadata: { mode: "none" },
+      };
+      const dataset = { id: "dataset/raw-id", name: "原始 {Dataset}", inputSchema: null, expectedOutputSchema: null };
+      const observation = { id: "observation/raw-id", input: { question: "原始 {value}" }, output: { answer: "London" }, metadata: { region: "eu" } };
+      const originalQuery = { filter: [{ column: "name", operator: "=", value: "原始", type: "string" }] };
+      const selectedObservationIds = ["observation/raw-id", "observation/other-id"];
+      const selectAll = locale === "zh-CN";
+      const snapshots = structuredClone({ mapping, dataset, observation, originalQuery, selectedObservationIds });
+      const calls = [];
+      const actions = {
+        startSubmission() { calls.push(["startSubmission"]); return true; },
+        scheduled(id, value) { calls.push(["scheduled", id, value]); },
+        submissionFailed() { assert.fail("valid submission must not fail"); },
+      };
+      const submitCalls = [];
+      let successCount = 0;
+      await submitDatasetBatch({
+        projectId: "project/raw-id",
+        store: { getState: () => ({ mapping, actions }) },
+        dataset,
+        observation,
+        source: { query: originalQuery, selectAll, selectedObservationIds },
+        submit: async (input) => { submitCalls.push(input); return { id: "batch/raw-id" }; },
+        onSuccess: () => { successCount += 1; },
+        t: createLocaleHelpers(locale, { domain }).t,
+      });
+
+      assert.equal(submitCalls.length, 1, locale);
+      const expectedQuery = selectAll ? originalQuery : {
+        ...originalQuery,
+        filter: [
+          ...originalQuery.filter,
+          { column: "id", operator: "any of", value: selectedObservationIds, type: "stringOptions" },
+        ],
+      };
+      assert.deepEqual(submitCalls[0], {
+        projectId: "project/raw-id",
+        query: expectedQuery,
+        config: { datasetId: dataset.id, datasetName: dataset.name, mapping },
+      }, locale);
+      assert.equal(submitCalls[0].config.mapping, mapping);
+      assert.deepEqual(calls, [["startSubmission"], ["scheduled", "batch/raw-id", dataset]], locale);
+      assert.equal(successCount, 1, locale);
+      assert.deepEqual({ mapping, dataset, observation, originalQuery, selectedObservationIds }, snapshots, locale);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
