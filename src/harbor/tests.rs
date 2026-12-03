@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::task::Poll;
 
 fn fixture(script: &str) -> Result<(tempfile::TempDir, Store, Harbor)> {
@@ -29,6 +28,29 @@ fn startup(project: &str, preview: &str) -> Value {
 }
 
 #[tokio::test]
+async fn source_preparation_passes_the_selected_absolute_path_verbatim() -> Result<()> {
+    let (data, _store, harbor) = fixture(
+        r#"
+test "$3" = prepare-source
+/bin/cat > "$(dirname "$2")/source-arguments.json"
+printf '{"result":{"label":"fixture","tasks":["one"]}}\n'
+"#,
+    )?;
+    let selected = data.path().join("fixture folder ");
+    harbor
+        .handle(
+            "harbor.prepare-local",
+            &json!({"project":"local","path":selected}),
+        )
+        .await?;
+    let arguments: Value = serde_json::from_slice(&fs::read(
+        data.path().join("test-runtime/source-arguments.json"),
+    )?)?;
+    assert_eq!(arguments["path"], json!(selected));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_start_waiting_for_project_deletion_rechecks_the_project() -> Result<()> {
     let (_data, store, harbor) = fixture("exit 1")?;
     let project = store.create_project("Delete first")?.id;
@@ -40,7 +62,7 @@ async fn a_start_waiting_for_project_deletion_rechecks_the_project() -> Result<(
         futures_util::poll!(delete.as_mut()),
         Poll::Pending
     ));
-    let mut start = std::pin::pin!(harbor.handle("harbor.start", &request));
+    let mut start = std::pin::pin!(harbor.launch(&request, false, None));
     assert!(matches!(futures_util::poll!(start.as_mut()), Poll::Pending));
     drop(guard);
 
@@ -67,7 +89,7 @@ async fn project_deletion_respects_a_start_that_acquired_the_lock_first() -> Res
     let deletion = deletion(&project);
     let request = startup(&project, &preview);
     let guard = store.lock_harbor().await;
-    let mut start = std::pin::pin!(harbor.handle("harbor.start", &request));
+    let mut start = std::pin::pin!(harbor.launch(&request, false, None));
     assert!(matches!(futures_util::poll!(start.as_mut()), Poll::Pending));
     let mut delete = std::pin::pin!(crate::langfuse::request(&store, &deletion));
     assert!(matches!(
@@ -91,6 +113,124 @@ async fn project_deletion_respects_a_start_that_acquired_the_lock_first() -> Res
             .is_dir()
     );
     harbor.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_start_has_no_run_and_can_retry_the_same_request() -> Result<()> {
+    let (_data, store, harbor) = fixture("exit 0")?;
+    let project = "local";
+    let preview = Uuid::new_v4().to_string();
+    let project_root = harbor.project_root(project)?;
+    let source = project_root.join("previews").join(&preview);
+    fs::create_dir_all(&source)?;
+    fs::write(
+        source.join("manifest.json"),
+        r#"{"label":"Fixture","tasks":[{"name":"task"}]}"#,
+    )?;
+    let request = startup(project, &preview);
+    let guard = store.lock_harbor().await;
+    let deadline_ms = (SystemTime::now().duration_since(UNIX_EPOCH)? + Duration::from_millis(80))
+        .as_millis()
+        .try_into()?;
+    let waiting = harbor.launch(&request, false, Some(deadline_ms));
+    assert_eq!(waiting.await.unwrap_err().to_string(), LAUNCH_EXPIRED);
+    drop(guard);
+    assert!(source.is_dir());
+    assert!(!project_root.join("runs").exists());
+
+    let accepted = harbor.launch(&request, false, None).await?;
+    let id = field(&accepted, "id", 36)?;
+    assert_eq!(harbor.launch(&request, false, None).await?, accepted);
+    harbor.shutdown().await;
+    let retry = json!({"project":project,"id":id,"requestId":Uuid::new_v4().to_string()});
+    assert_eq!(
+        harbor
+            .launch(&retry, true, Some(0))
+            .await
+            .unwrap_err()
+            .to_string(),
+        LAUNCH_EXPIRED
+    );
+    assert_eq!(fs::read_dir(project_root.join("runs"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn launch_cleans_snapshot_storage_if_copy_exceeds_the_deadline() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let (_data, store, harbor) = fixture("exit 1")?;
+        let project_root = harbor.project_root("local")?;
+        let preview = Uuid::new_v4().to_string();
+        let source = project_root.join("previews").join(&preview);
+        fs::create_dir_all(&source)?;
+        fs::write(
+            source.join("manifest.json"),
+            r#"{"label":"Fixture","tasks":[{"name":"task"}]}"#,
+        )?;
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || hold.recv());
+        let request = startup("local", &preview);
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut start = std::pin::pin!(timeout_at(
+            deadline,
+            harbor.start("local", &request, false, deadline)
+        ));
+        assert!(matches!(futures_util::poll!(start.as_mut()), Poll::Pending));
+        let runs = project_root.join("runs");
+        assert_eq!(fs::read_dir(&runs)?.count(), 1);
+        assert!(start.await.is_err());
+        assert!(source.is_dir());
+        let count = store.access(|conn| {
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM harbor_runs", [], |row| {
+                    row.get::<_, u32>(0)
+                })?,
+            )
+        })?;
+        assert_eq!(count, 0);
+
+        release.send(())?;
+        blocker.await??;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fs::read_dir(&runs).is_ok_and(|entries| entries.count() != 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn copied_run_snapshot_retains_read_only_directories_and_file_modes() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let source = data.path().join("original");
+    let assets = source.join("environment/assets");
+    fs::create_dir_all(&assets)?;
+    fs::write(assets.join("value.txt"), "fixture")?;
+    fs::set_permissions(assets.join("value.txt"), fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(&assets, fs::Permissions::from_mode(0o555))?;
+    let staging = PendingSnapshot::new(data.path(), "staging")?;
+    let target = staging.path().join("snapshot");
+    copy_snapshot(&source, &target, Instant::now() + Duration::from_secs(5))?;
+    for (path, expected) in [
+        ("", 0o700),
+        ("environment/assets", 0o555),
+        ("environment/assets/value.txt", 0o644),
+    ] {
+        assert_eq!(
+            fs::metadata(target.join(path))?.permissions().mode() & 0o777,
+            expected
+        );
+    }
+    drop(staging);
+    assert!(!target.exists());
+    remove_directory(&source)?;
     Ok(())
 }
 
@@ -140,7 +280,7 @@ fi
     assert!(receipt.is_file());
     assert!(!trial.join("agent").exists());
     assert!(harbor.run("local", "fixture")?.cleanup_pending);
-    let detail = harbor.detail("local", &harbor.run("local", "fixture")?);
+    let detail = harbor.detail("local", &harbor.run("local", "fixture")?)?;
     assert_eq!(detail["outputDiscarded"], true);
     assert_eq!(detail["canExport"], true);
 

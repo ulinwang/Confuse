@@ -28,6 +28,13 @@ def record(environment, provider, handle):
 
 
 class OwnedDocker(DockerEnvironment):
+    def __init__(self, environment_dir, environment_name, session_id, trial_paths, task_env_config, **kwargs):
+        # Compose also uses its project name in image tags. Task names can
+        # contain characters that are valid on disk but invalid in a tag.
+        identity = f"{trial_paths.trial_dir}\0{session_id}".encode()
+        project = f"confuse-{hashlib.sha256(identity).hexdigest()[:24]}"
+        super().__init__(environment_dir, environment_name, project, trial_paths, task_env_config, **kwargs)
+
     def _compose_env_vars(self, include_os_env=True):
         # Task and agent variables are delivered inside containers by Harbor.
         # Only trusted inputs belong to the Compose CLI's own environment.

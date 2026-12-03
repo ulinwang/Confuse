@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS harbor_keychain_cleanup (
   generation TEXT NOT NULL,
   PRIMARY KEY(project,provider,generation)
 );
+CREATE TABLE IF NOT EXISTS harbor_project_cleanup (
+  project TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS harbor_runs (
   project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   id TEXT NOT NULL,

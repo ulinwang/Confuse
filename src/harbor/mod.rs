@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use profiles::{Profile, Secrets, is_domestic};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -18,7 +18,7 @@ use std::{
     io::ErrorKind,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -26,16 +26,19 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, Command},
     sync::watch,
+    time::{Instant, timeout_at},
 };
 use uuid::Uuid;
 
 const MAX_ACTIVE: usize = 4;
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(35);
+const LAUNCH_EXPIRED: &str = "Harbor start timed out before the run was accepted. Try again.";
 const TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
 const STOP_GRACE: Duration = Duration::from_secs(22);
 const AGENTS: &[&str] = &["oracle", "terminus-2", "codex", "claude-code"];
@@ -175,9 +178,62 @@ fn private_dir(path: &Path) -> Result<()> {
 }
 
 fn remove_directory(path: &Path) -> Result<()> {
+    if let Err(error) = fs::remove_dir_all(path) {
+        match error.kind() {
+            ErrorKind::NotFound => return Ok(()),
+            ErrorKind::PermissionDenied => make_directories_writable(path)?,
+            _ => return Err(error.into()),
+        }
+    } else {
+        return Ok(());
+    }
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         result => Ok(result?),
+    }
+}
+
+fn make_directories_writable(path: &Path) -> Result<()> {
+    let info = fs::symlink_metadata(path)?;
+    if info.is_dir() {
+        let mode = info.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        for entry in fs::read_dir(path)? {
+            make_directories_writable(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+struct PendingSnapshot(PathBuf);
+
+impl PendingSnapshot {
+    fn new(parent: &Path, id: &str) -> Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix(id)
+            .rand_bytes(0)
+            .tempdir_in(parent)?;
+        Ok(Self(directory.keep()))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PendingSnapshot {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty()
+            && let Err(error) = remove_directory(&self.0)
+        {
+            eprintln!("Harbor could not remove an unfinished snapshot: {error}");
+        }
     }
 }
 
@@ -269,13 +325,8 @@ impl Harbor {
                 remove_directory(&self.project_root(project)?.join("previews").join(id))?;
                 Ok(json!(true))
             }
-            "harbor.start" | "harbor.rerun" => {
-                self.start(project, data, channel == "harbor.rerun").await
-            }
             "harbor.list" => self.list(project, data),
-            "harbor.detail" => {
-                Ok(self.detail(project, &self.run(project, &identifier(data, "id")?)?))
-            }
+            "harbor.detail" => self.detail(project, &self.run(project, &identifier(data, "id")?)?),
             "harbor.artifact" => self.artifact(project, data),
             "harbor.cancel" => self.cancel(project, &identifier(data, "id")?),
             "harbor.retry-cleanup" => self.retry_cleanup(project, &identifier(data, "id")?).await,
@@ -287,8 +338,10 @@ impl Harbor {
                 let keys = Secrets::new();
                 let root = self.run_root(project, &run.id)?;
                 let export = match data["format"].as_str() {
-                    Some("json") => serde_json::to_string_pretty(&self.detail(project, &run))?,
-                    Some("csv") => results::csv(&results::public_trials(&root, &keys, &run.status)),
+                    Some("json") => serde_json::to_string_pretty(&self.detail(project, &run)?)?,
+                    Some("csv") => {
+                        results::csv(&results::public_trials(&root, &keys, &run.status)?)
+                    }
                     _ => bail!("Unknown Harbor export format"),
                 };
                 Ok(json!(export))
@@ -338,7 +391,13 @@ impl Harbor {
         let id = Uuid::new_v4().to_string();
         let root = self.project_root(project)?.join("sources").join(&id);
         let mut arguments = if local {
-            json!({"kind":"local","path":field(data,"path",4096)?})
+            let path = data["path"]
+                .as_str()
+                .context("Choose a Harbor task folder")?;
+            if path.len() > 4096 || path.contains('\0') || !Path::new(path).is_absolute() {
+                bail!("Invalid Harbor task folder path");
+            }
+            json!({"kind":"local","path":path})
         } else {
             match data["kind"].as_str() {
                 Some("smoke") => json!({"kind":"smoke"}),
@@ -397,10 +456,7 @@ impl Harbor {
             let storage = root.join("previews");
             remove_directory(&storage)?;
             private_dir(&storage)?;
-            let preview = tempfile::Builder::new()
-                .prefix(&id)
-                .rand_bytes(0)
-                .tempdir_in(storage)?;
+            let preview = PendingSnapshot::new(&storage, &id)?;
             (lease, preview)
         };
         let mut value = self
@@ -424,10 +480,8 @@ impl Harbor {
         for project in self.state.store.projects()? {
             let directory = self.project_root(&project.id)?.join("previews");
             if fs::symlink_metadata(&directory).is_ok() {
-                private_dir(&retired)?;
                 // Detach stale previews before accepting requests. Deleting a large tree can take longer.
-                if let Err(error) = fs::rename(&directory, retired.join(Uuid::new_v4().to_string()))
-                {
+                if let Err(error) = self.retire_preview(&directory) {
                     eprintln!("Harbor could not retire a task preview: {error}");
                 }
             }
@@ -441,6 +495,14 @@ impl Harbor {
                 }
             })
         }))
+    }
+
+    fn retire_preview(&self, source: &Path) -> Result<PathBuf> {
+        let parent = self.state.directory.join(".retired-previews");
+        private_dir(&parent)?;
+        let retired = parent.join(Uuid::new_v4().to_string());
+        fs::rename(source, &retired)?;
+        Ok(retired)
     }
 
     fn bound_providers(&self, project: &str, manifest: &Value) -> Result<Vec<String>> {
@@ -477,8 +539,39 @@ impl Harbor {
         })
     }
 
-    async fn start(&self, project: &str, data: &Value, rerun: bool) -> Result<Value> {
+    pub(crate) async fn launch(
+        &self,
+        data: &Value,
+        rerun: bool,
+        deadline_ms: Option<u64>,
+    ) -> Result<Value> {
+        let budget = deadline_ms
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
+            .map_or(LAUNCH_TIMEOUT, |deadline| {
+                deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default()
+            })
+            .min(LAUNCH_TIMEOUT);
+        let deadline = Instant::now() + budget;
+        let project = field(data, "project", 160)?;
+        timeout_at(deadline, self.start(project, data, rerun, deadline))
+            .await
+            .context(LAUNCH_EXPIRED)?
+    }
+
+    async fn start(
+        &self,
+        project: &str,
+        data: &Value,
+        rerun: bool,
+        deadline: Instant,
+    ) -> Result<Value> {
         let _guard = self.state.store.lock_harbor().await;
+        check_launch_deadline(deadline)?;
+        if self.state.stopping.load(Ordering::Relaxed) {
+            bail!("Confuse is closing");
+        }
         self.require_project(project)?;
         let request = identifier(data, "requestId")?;
         if let Some(id) = self.state.store.access(|conn| {
@@ -607,43 +700,54 @@ impl Harbor {
         }
         let id = Uuid::new_v4().to_string();
         spec.key_fingerprint = Some(key_fingerprint(&id, &keys));
-        let root = self.run_root(project, &id)?;
-        private_dir(&root)?;
-        let destination = root.join("snapshot");
+        let runs = self.project_root(project)?.join("runs");
+        private_dir(&runs)?;
+        let staging = PendingSnapshot::new(&runs, &id)?;
         let origin = source_dir.clone();
-        let saved = destination.clone();
-        let copied = tokio::task::spawn_blocking(move || copy_snapshot(&origin, &saved)).await?;
-        if let Err(error) = copied {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-        let stored = (|| -> Result<()> {
-            let encoded = serde_json::to_string(&spec)?;
-            fs::write(root.join("spec.json"), &encoded)?;
-            self.state.store.transaction(|tx| {
-                let now = now();
-                tx.execute(
-                    "INSERT INTO harbor_runs(project,id,request,name,spec,status,created_at,updated_at)
-                     VALUES(?1,?2,?3,?4,?5,'queued',?6,?6)",
-                    params![project,id,request,name,encoded,now],
-                )?;
-                if binding_needed && let Some(profile) = &spec.profile {
-                    for task in tasks {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO harbor_bindings(project,provider,generation,fingerprint) VALUES(?1,?2,?3,?4)",
-                            params![project,profile.provider,profile.generation,field(task,"fingerprint",64)?],
-                        )?;
+        let staging = tokio::task::spawn_blocking(move || {
+            copy_snapshot(&origin, &staging.path().join("snapshot"), deadline)?;
+            Ok::<_, anyhow::Error>(staging)
+        })
+        .await??;
+        let encoded = serde_json::to_string(&spec)?;
+        fs::write(staging.path().join("spec.json"), &encoded)?;
+        self.state.store.transaction(|tx| {
+            check_launch_deadline(deadline)?;
+            if self.state.stopping.load(Ordering::Relaxed) {
+                bail!("Confuse is closing");
+            }
+            let now = now();
+            tx.execute(
+                "INSERT INTO harbor_runs(project,id,request,name,spec,status,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,'queued',?6,?6)",
+                params![project,id,request,name,encoded,now],
+            )?;
+            if binding_needed && let Some(profile) = &spec.profile {
+                for task in tasks {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO harbor_bindings(project,provider,generation,fingerprint) VALUES(?1,?2,?3,?4)",
+                        params![project,profile.provider,profile.generation,field(task,"fingerprint",64)?],
+                    )?;
+                }
+            }
+            check_launch_deadline(deadline)
+        })?;
+        let root = staging.keep();
+        if !rerun {
+            match self.retire_preview(&source_dir) {
+                Ok(retired) => {
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(error) = remove_directory(&retired) {
+                            eprintln!("Harbor could not remove a consumed preview: {error}");
+                        }
+                    });
+                }
+                Err(_) => {
+                    if let Err(error) = remove_directory(&source_dir) {
+                        eprintln!("Harbor could not remove a consumed preview: {error}");
                     }
                 }
-                Ok(())
-            })
-        })();
-        if let Err(error) = stored {
-            let _ = fs::remove_dir_all(&root);
-            return Err(error);
-        }
-        if !rerun {
-            let _ = fs::remove_dir_all(source_dir);
+            }
         }
         let (signal, stop) = watch::channel(None);
         self.state.active.lock().unwrap().insert(
@@ -955,14 +1059,14 @@ impl Harbor {
         view
     }
 
-    fn detail(&self, project: &str, run: &Run) -> Value {
+    fn detail(&self, project: &str, run: &Run) -> Result<Value> {
         let mut view = self.summary(project, run);
         if let Ok(root) = self.run_root(project, &run.id) {
             let keys = self
                 .keys_for(project, &run.id)
                 .or_else(|| root.join("sealed").is_file().then(Secrets::new));
             if let Some(keys) = keys {
-                view["trials"] = json!(results::public_trials(&root, &keys, &run.status));
+                view["trials"] = json!(results::public_trials(&root, &keys, &run.status)?);
             }
             view["canExport"] = json!(root.join("sealed").is_file());
             view["outputDiscarded"] = json!(root.join("public/.output-discarded").is_file());
@@ -970,7 +1074,7 @@ impl Harbor {
                 view["snapshot"] = manifest;
             }
         }
-        view
+        Ok(view)
     }
 
     fn artifact(&self, project: &str, data: &Value) -> Result<Value> {
@@ -990,15 +1094,7 @@ impl Harbor {
     }
 
     pub(crate) fn recover(&self) {
-        let store = self.state.store.clone();
-        tokio::spawn(async move {
-            let _guard = store.lock_harbor().await;
-            let cleanup = store.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                profiles::retry_keychain_cleanup(&cleanup, None, None)
-            })
-            .await;
-        });
+        start_project_cleanup(self.state.store.clone(), None);
         let instance = self.clone();
         tokio::spawn(async move {
             let rows = instance.state.store.access(|conn| {
@@ -1143,16 +1239,27 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     })
 }
 
-fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
+fn check_launch_deadline(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        bail!(LAUNCH_EXPIRED);
+    }
+    Ok(())
+}
+
+fn copy_snapshot(source: &Path, destination: &Path, deadline: Instant) -> Result<()> {
+    check_launch_deadline(deadline)?;
     private_dir(destination)?;
     for entry in fs::read_dir(source)? {
+        check_launch_deadline(deadline)?;
         let entry = entry?;
         let kind = entry.file_type()?;
         let target = destination.join(entry.file_name());
         if kind.is_file() {
             fs::copy(entry.path(), &target)?;
         } else if kind.is_dir() {
-            copy_snapshot(&entry.path(), &target)?;
+            copy_snapshot(&entry.path(), &target, deadline)?;
+            let mode = entry.metadata()?.permissions().mode() & 0o777;
+            fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
         } else {
             bail!("The task snapshot contains an unsupported file");
         }
@@ -1186,19 +1293,84 @@ async fn stop_child(child: &mut Child) {
     let _ = child.wait().await;
 }
 
-pub(crate) fn remove_project(store: &Store, project: &str) -> Result<()> {
-    let database = store.access(|conn| {
+pub(crate) fn ensure_project_deletable(store: &Store, project: &str) -> Result<()> {
+    store.access(|conn| {
         let pending: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM harbor_runs WHERE project=?1 AND (cleanup_pending=1 OR status IN ('queued','running','canceling')))",
             [project], |row| row.get(0),
         )?;
         if pending { bail!("Finish Harbor runs and release their sandboxes before deleting this project"); }
-        Ok(conn.path().filter(|path| !path.is_empty()).map(PathBuf::from))
+        Ok(())
+    })
+}
+
+pub(crate) fn schedule_project_cleanup(tx: &Transaction<'_>, project: &str) -> Result<()> {
+    // Keep cleanup identities after the project's foreign-key cascades.
+    tx.execute(
+        "INSERT OR IGNORE INTO harbor_keychain_cleanup(project,provider,generation)
+         SELECT project,provider,generation FROM harbor_profiles WHERE project=?1",
+        [project],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO harbor_project_cleanup(project) VALUES(?1)",
+        [project],
+    )?;
+    Ok(())
+}
+
+fn remove_deleted_project_files(store: &Store, only: Option<&str>) -> Result<()> {
+    let (root, pending) = store.access(|conn| {
+        let root = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| Path::new(path).parent())
+            .map(|path| path.join("Harbor"));
+        let mut stmt = conn.prepare(
+            "SELECT c.project FROM harbor_project_cleanup c WHERE (?1 IS NULL OR c.project=?1)
+             AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=c.project)",
+        )?;
+        let pending = stmt
+            .query_map([only], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((root, pending))
     })?;
-    profiles::remove_project_keys(store, project)?;
-    if let Some(root) = database.as_deref().and_then(Path::parent) {
-        let folder = project_directory(&root.join("Harbor"), project)?;
-        remove_directory(&folder)?;
+    for project in pending {
+        if let Some(root) = &root
+            && let Err(error) =
+                project_directory(root, &project).and_then(|path| remove_directory(&path))
+        {
+            eprintln!("Harbor could not remove a deleted project's files: {error}");
+            continue;
+        }
+        store.access(|conn| {
+            conn.execute(
+                "DELETE FROM harbor_project_cleanup WHERE project=?1",
+                [&project],
+            )?;
+            Ok(())
+        })?;
     }
     Ok(())
+}
+
+pub(crate) fn start_project_cleanup(store: Store, project: Option<String>) {
+    let files_store = store.clone();
+    let files_project = project.clone();
+    // Only deleted project IDs are queued, so filesystem cleanup can run beside launches.
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = remove_deleted_project_files(&files_store, files_project.as_deref()) {
+            eprintln!("Harbor project file cleanup is pending: {error}");
+        }
+    });
+    tokio::spawn(async move {
+        let _guard = store.lock_harbor().await;
+        let cleanup = store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = profiles::retry_keychain_cleanup(&cleanup, project.as_deref(), None)
+            {
+                eprintln!("Harbor Keychain cleanup is pending: {error}");
+            }
+        })
+        .await;
+    });
 }

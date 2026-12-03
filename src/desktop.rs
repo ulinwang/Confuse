@@ -30,6 +30,8 @@ struct Request {
     channel: String,
     #[serde(default)]
     payload: Value,
+    #[serde(rename = "launchDeadlineMs")]
+    launch_deadline_ms: Option<u64>,
 }
 
 pub async fn run(store: Store, home: PathBuf, data: PathBuf) -> Result<()> {
@@ -148,7 +150,19 @@ async fn serve(
             let harbor = harbor.clone();
             let outbound = outbound.clone();
             harbor_requests.spawn(async move {
-                let value = match harbor.handle(&request.channel, &request.payload).await {
+                let outcome = match request.channel.as_str() {
+                    "harbor.start" | "harbor.rerun" => {
+                        harbor
+                            .launch(
+                                &request.payload,
+                                request.channel == "harbor.rerun",
+                                request.launch_deadline_ms,
+                            )
+                            .await
+                    }
+                    _ => harbor.handle(&request.channel, &request.payload).await,
+                };
+                let value = match outcome {
                     Ok(result) => json!({"id":request.id,"result":result}),
                     Err(error) => json!({"id":request.id,"error":error.to_string()}),
                 };

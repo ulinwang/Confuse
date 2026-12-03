@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     ffi::{CString, OsStr},
     fs::{self, File},
-    io::{ErrorKind, Read, Seek, SeekFrom},
+    io::{BufReader, ErrorKind, Read, Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::OpenOptionsExt,
@@ -17,6 +17,8 @@ use std::{
 
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 const LOG_LIMIT: u64 = 180_000;
+const TRIAL_INDEX: &str = "trial-index.json";
+const TRIAL_RECORD: &str = "result.json";
 static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(\bbearer +[^\s\"',;\\]+|\b(?:sk-(?:ant-)?|e2b_|e2b_apikey_)[a-z0-9_\-]{8,}|\b(?:api[_-]?key|token[_-]?secret|authorization|password)\s*[:=]\s*["']?[^\s"',;\\]+)"#).unwrap()
 });
@@ -253,7 +255,7 @@ fn trial_result(root: &Path, trial: &str, keys: &Secrets, run_status: &str) -> V
             "cost":clean(&agent["cost_usd"]),
         },
         "error":exception["exception_message"].as_str().map(|message| {
-            redact(&message.chars().take(2_000).collect::<String>(), keys)
+            redact(message, keys).chars().take(2_000).collect::<String>()
         }),
     })
 }
@@ -522,21 +524,22 @@ fn write_archive(root: &Path, public: &Path, keys: &Secrets, run_status: &str) -
             .as_str()
             .unwrap_or_default(),
     )?;
-    let mut list = Vec::new();
+    let mut ids = Vec::new();
     for name in trial_names(root) {
         let row = trial_result(root, &name, keys, run_status);
-        let destination = public.join(trial_id(root, &name));
-        fs::create_dir_all(&destination)?;
+        let id = trial_id(root, &name);
+        let destination = public.join(&id);
+        fs::create_dir(&destination)?;
+        fs::write(destination.join(TRIAL_RECORD), serde_json::to_vec(&row)?)?;
         for (kind, paths) in ARTIFACTS {
             fs::write(
                 destination.join(format!("{kind}.json")),
                 serde_json::to_vec(&read_trial_artifact(root, &name, kind, paths, keys))?,
             )?;
         }
-        list.push(row);
+        ids.push(id);
     }
-    sort_trials(&mut list);
-    fs::write(public.join("trials.json"), serde_json::to_vec(&list)?)?;
+    fs::write(public.join(TRIAL_INDEX), serde_json::to_vec(&ids)?)?;
     Ok(())
 }
 
@@ -549,24 +552,45 @@ fn sort_trials(trials: &mut [Value]) {
     });
 }
 
-pub(super) fn public_trials(root: &Path, keys: &Secrets, run_status: &str) -> Vec<Value> {
-    if root.join("sealed").is_file() {
-        let mut items = raw_json(&root.join("public"), Path::new("trials.json"))
-            .ok()
-            .and_then(|result| result.as_array().cloned())
-            .unwrap_or_default();
+fn archived_trials(public: &Path) -> Result<Vec<Value>> {
+    if public.join(".output-discarded").is_file() {
+        return Ok(Vec::new());
+    }
+    if !public.join(TRIAL_INDEX).is_file() {
+        // Older versions stored all redacted trials together. The raw-input size
+        // limit does not apply to these application-written archives.
+        let archive = open_relative(public, Path::new("trials.json"))?;
+        return Ok(serde_json::from_reader(BufReader::new(archive))?);
+    }
+    let ids: Vec<String> = serde_json::from_value(raw_json(public, Path::new(TRIAL_INDEX))?)?;
+    ids.iter()
+        .map(|id| {
+            if !valid_trial(id) {
+                bail!("Invalid trial identifier");
+            }
+            let row = open_relative(public, &Path::new(id).join(TRIAL_RECORD))?;
+            Ok(serde_json::from_reader(BufReader::new(row))?)
+        })
+        .collect()
+}
+
+pub(super) fn public_trials(root: &Path, keys: &Secrets, run_status: &str) -> Result<Vec<Value>> {
+    let mut items = if root.join("sealed").is_file() {
+        let mut items = archived_trials(&root.join("public"))
+            .context("Harbor could not read the sealed trial results")?;
         for item in &mut items {
             if item["status"] == "running" {
                 item["status"] = json!(trial_status("running", run_status));
             }
         }
-        return items;
-    }
-    let mut items: Vec<_> = trial_names(root)
-        .map(|name| trial_result(root, &name, keys, run_status))
-        .collect();
+        items
+    } else {
+        trial_names(root)
+            .map(|name| trial_result(root, &name, keys, run_status))
+            .collect()
+    };
     sort_trials(&mut items);
-    items
+    Ok(items)
 }
 
 pub(super) fn csv(items: &[Value]) -> String {
@@ -668,7 +692,7 @@ mod tests {
         let outside = tempfile::NamedTempFile::new()?;
         std::os::unix::fs::symlink(outside.path(), trial.join("untrusted-link"))?;
 
-        let live = public_trials(root, &keys, "running");
+        let live = public_trials(root, &keys, "running")?;
         assert_eq!(live[0]["id"], public_id);
         assert!(!public_id.contains("at"));
         assert_eq!(
@@ -700,13 +724,13 @@ mod tests {
             artifact(root, Some(&public_id), "verifier", &no_keys)?["entries"][0]["text"],
             "verifier [REDACTED]"
         );
-        assert_eq!(public_trials(root, &no_keys, "failed"), live);
+        assert_eq!(public_trials(root, &no_keys, "failed")?, live);
         assert_eq!(live[0]["error"], "[REDACTED]");
 
         fs::remove_file(receipt)?;
         seal(root, None, "failed")?;
         assert!(!root.join("job").exists());
-        assert_eq!(public_trials(root, &no_keys, "failed"), live);
+        assert_eq!(public_trials(root, &no_keys, "failed")?, live);
         Ok(())
     }
 
@@ -759,18 +783,18 @@ mod tests {
                 fs::write(directory.join("result.json"), serde_json::to_vec(&result)?)?;
             }
             assert_eq!(
-                public_trials(root, &keys, "running")[3]["status"],
+                public_trials(root, &keys, "running")?[3]["status"],
                 "running"
             );
 
             seal(root, Some(&keys), run_status)?;
-            let archived = raw_json(&root.join("public"), Path::new("trials.json"))?;
+            let archived = public_trials(root, &keys, "running")?;
             assert_eq!(archived[0]["status"], "completed");
             assert_eq!(archived[1]["status"], "failed");
             assert_eq!(archived[2]["status"], run_status);
             assert_eq!(archived[3]["status"], run_status);
-            let exported = public_trials(root, &keys, run_status);
-            assert_eq!(json!(exported), archived);
+            let exported = public_trials(root, &keys, run_status)?;
+            assert_eq!(exported, archived);
             assert!(csv(&exported).contains(&format!("\"unfinished\",\"{run_status}\"")));
         }
         Ok(())
@@ -791,12 +815,75 @@ mod tests {
             r#"{"available":true}"#,
         )?;
         let keys = Secrets::new();
-        let rows = public_trials(root, &keys, "interrupted");
+        let rows = public_trials(root, &keys, "interrupted")?;
         assert_eq!(rows[0]["status"], "interrupted");
         assert_eq!(rows[0]["id"], "legacy-trial");
         assert_eq!(
             artifact(root, Some("legacy-trial"), "agent", &keys)?["available"],
             true
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trial_error_is_redacted_before_the_display_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let trial = root.join("job/task__fixture");
+        fs::create_dir_all(&trial)?;
+        let key = "sample-custom-credential";
+        let message = format!("{}{key}", "界".repeat(1_993));
+        let keys = Secrets::from([("CONFUSE_MODEL_KEY".to_owned(), key.to_owned())]);
+        fs::write(
+            trial.join("result.json"),
+            serde_json::to_vec(&json!({"exception_info":{"exception_message":message}}))?,
+        )?;
+        seal(root, Some(&keys), "failed")?;
+        let rows = public_trials(root, &Secrets::new(), "failed")?;
+        let error = rows[0]["error"].as_str().unwrap();
+        assert_eq!(error.chars().count(), 2_000);
+        assert!(error.ends_with("[REDACT"));
+        assert!(!error.contains("sample-"));
+        Ok(())
+    }
+
+    #[test]
+    fn both_archive_formats_load_trials_with_combined_results_over_four_mib() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let note = "x".repeat(JSON_LIMIT as usize / 2 + 32);
+        let names = ["first", "second"];
+        for name in names {
+            let trial = root.join("job").join(name);
+            fs::create_dir_all(&trial)?;
+            let result = json!({"task_name":name,"finished_at":"2026-12-03T00:00:00Z",
+                "step_results":[{"step_name":note}]});
+            fs::write(trial.join("result.json"), serde_json::to_vec(&result)?)?;
+        }
+        let keys = Secrets::new();
+        seal(root, Some(&keys), "completed")?;
+        assert!(!root.join("job").exists());
+        let published = public_trials(root, &keys, "completed")?;
+        assert_eq!(published.len(), names.len());
+        for (row, name) in published.iter().zip(names) {
+            assert_eq!(row["task"], name);
+            assert_eq!(
+                row["steps"][0]["name"].as_str().map(str::len),
+                Some(note.len())
+            );
+        }
+        assert_eq!(csv(&published).lines().count(), 3);
+
+        let public = root.join("public");
+        fs::remove_file(public.join(TRIAL_INDEX))?;
+        let combined = serde_json::to_vec(&published)?;
+        assert!(combined.len() as u64 > JSON_LIMIT);
+        fs::write(public.join("trials.json"), combined)?;
+        let old = public_trials(root, &keys, "completed")?;
+        assert_eq!(old.len(), published.len());
+        assert_eq!(
+            old[1]["steps"][0]["name"].as_str().map(str::len),
+            Some(note.len())
         );
         Ok(())
     }

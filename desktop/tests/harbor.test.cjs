@@ -3,6 +3,7 @@ const { createHash } = require("node:crypto");
 const { existsSync, readFileSync } = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const { Backend } = require("../backend.cjs");
 const { backend, shell } = require("../channels.cjs");
 const { workspacePaths } = require("../next/paths.cjs");
 const chinese = require("../next/overlay/src/confuse/messages.zh-CN.json");
@@ -45,12 +46,35 @@ test("Harbor file preparation and exports are mediated by native dialogs", () =>
   }
 });
 
+test("Harbor start and rerun keep waiting for the backend acceptance decision", async () => {
+  let written;
+  const bridge = Object.assign(Object.create(Backend.prototype), {
+    ready: Promise.resolve(), nextId: 0, pending: new Map(),
+    child: { exitCode: null, stdin: { writable: true, write(line, callback) {
+      written = JSON.parse(line);
+      callback();
+    } } },
+  });
+  for (const channel of ["harbor.start", "harbor.rerun"]) {
+    const sentAt = Date.now();
+    const awaiting = bridge.request(channel, { project: "local" });
+    await Promise.resolve();
+    assert.equal(written.channel, channel);
+    assert(written.launchDeadlineMs >= sentAt + 35_000);
+    assert.equal(bridge.pending.get(written.id).timer, undefined);
+    bridge.receive(JSON.stringify({ id: written.id, result: { id: "accepted-run" } }));
+    assert.deepEqual(await awaiting, { id: "accepted-run" });
+  }
+});
+
 test("Harbor launch and cloud settings strings have Chinese translations", () => {
   for (const key of [
     "New Harbor run", "Run in Harbor", "Review and start", "Trial progress", "Sandbox settings",
     "Alibaba Cloud Agent Sandbox", "Tencent Cloud Agent Sandbox", "Volcengine AgentKit",
     "Credentials verified", "Sandbox tool name", "Prebuilt template binding", "Environment fingerprint",
     "Allow {agent} to use this model API key inside the sandbox for this run.", "Export trial CSV",
+    "Harbor start timed out before the run was accepted. Try again.",
+    "Harbor could not read the sealed trial results",
     "Confuse discarded raw output because the run’s original credentials could no longer be verified.",
   ]) assert(chinese[key] && chinese[key] !== key, key);
 });

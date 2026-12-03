@@ -1,6 +1,7 @@
 import hashlib
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,35 @@ class HarborSnapshotTest(unittest.TestCase):
             ).hexdigest()
             self.assertEqual(expected, snapshot(task, version=1))
             self.assertNotEqual(expected, snapshot(task))
+
+    def test_preserves_task_permissions_and_checksums_permission_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            task = root / "task"
+            folder = task / "assets"
+            folder.mkdir(parents=True)
+            data = folder / "data.txt"
+            data.write_text("readable in the container\n")
+            data.chmod(0o644)
+            folder.chmod(0o555)
+            task.chmod(0o750)
+            destination = root / "copy"
+
+            manifest = snapshot(task, destination)
+            self.assertEqual(manifest, snapshot(destination))
+            self.assertEqual(0o750, stat.S_IMODE(destination.stat().st_mode))
+            self.assertEqual(0o555, stat.S_IMODE((destination / "assets").stat().st_mode))
+            self.assertEqual(0o644, stat.S_IMODE((destination / "assets/data.txt").stat().st_mode))
+
+            # v2 only covered directory names and file executable bits.
+            legacy = snapshot(destination, version=2)
+            (destination / "assets/data.txt").chmod(0o600)
+            self.assertNotEqual(manifest, snapshot(destination))
+            self.assertEqual(legacy, snapshot(destination, version=2))
+            (destination / "assets/data.txt").chmod(0o644)
+            (destination / "assets").chmod(0o700)
+            self.assertNotEqual(manifest, snapshot(destination))
+            self.assertEqual(legacy, snapshot(destination, version=2))
 
 
 if __name__ == "__main__":

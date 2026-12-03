@@ -65,15 +65,18 @@ class Backend {
     await this.ready;
     const id = ++this.nextId;
     if (this.child.exitCode !== null || !this.child.stdin.writable) throw new Error("Rust backend stopped");
+    const launch = channel === "harbor.start" || channel === "harbor.rerun";
+    // The backend decides whether a launch deadline or acceptance won the race.
+    const launchDeadlineMs = launch ? Date.now() + 35_000 : undefined;
     const deadline = channel === "harbor.preview" ? 295_000 :
       ["harbor.prepare-source", "harbor.prepare-local", "desktop.cleanup"].includes(channel) ? 80_000 : 35_000;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = launch ? undefined : setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("Backend request timed out"));
       }, deadline);
       this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(JSON.stringify({ id, channel, payload }) + "\n", error => {
+      this.child.stdin.write(JSON.stringify({ id, channel, payload, launchDeadlineMs }) + "\n", error => {
         if (!error) return;
         clearTimeout(timer);
         this.pending.delete(id);

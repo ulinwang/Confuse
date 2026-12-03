@@ -21,7 +21,7 @@ COMPOSE_FILES = {"docker-compose.yaml", "docker-compose.yml", "compose.yaml", "c
 COMPOSE_DOLLARS = re.compile(r"\$\$|\$(?=[{A-Za-z_])")
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILES = 30_000
-CHECKSUM_VERSION = 2
+CHECKSUM_VERSION = 3
 
 
 def portable(name):
@@ -67,39 +67,56 @@ def entries(path, include_directories):
 
 
 def snapshot(path, destination=None, *, version=CHECKSUM_VERSION):
-    if path.is_symlink() or not path.is_dir():
+    root_mode = path.lstat().st_mode
+    if not stat.S_ISDIR(root_mode):
         raise ValueError("Choose a regular task directory")
-    if version not in (1, CHECKSUM_VERSION):
+    if version not in (1, 2, CHECKSUM_VERSION):
         raise ValueError("Unsupported Harbor snapshot checksum")
     if destination is not None:
         destination.mkdir(parents=True, exist_ok=True)
-    include_directories = version == CHECKSUM_VERSION
+    include_directories = version >= 2
+    include_modes = version >= 3
     digest = hashlib.sha256()
+    directory_modes = []
+    if include_modes:
+        mode = root_mode & 0o777
+        digest.update(b"R" + mode.to_bytes(2, "big"))
+        if destination is not None:
+            directory_modes.append((destination, mode))
     for entry, size in entries(path, include_directories):
         rel = entry.relative_to(path)
         name = rel.as_posix().encode("utf-8")
         if size is None:
             digest.update(b"D" + len(name).to_bytes(4, "big") + name)
+            if include_modes:
+                mode = entry.lstat().st_mode & 0o777
+                digest.update(mode.to_bytes(2, "big"))
             if destination is not None:
-                (destination / rel).mkdir(exist_ok=True)
+                target = destination / rel
+                target.mkdir(exist_ok=True)
+                if include_modes:
+                    directory_modes.append((target, mode))
             continue
         with open(entry, "rb", opener=no_follow) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size != size:
                 raise ValueError("The selected task changed while being copied")
-            executable = info.st_mode & 0o111
+            mode = info.st_mode & (0o777 if include_modes else 0o111)
             if include_directories:
                 digest.update(b"F")
             digest.update(len(name).to_bytes(4, "big") + name + size.to_bytes(8, "big"))
-            digest.update(executable.to_bytes(2, "big"))
+            digest.update(mode.to_bytes(2, "big"))
             if destination is not None:
                 target = destination / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as output:
                     transfer(stream, digest, output, size)
-                target.chmod(0o600 | executable)
+                target.chmod(mode if include_modes else 0o600 | mode)
             else:
                 transfer(stream, digest, None, size)
+    # Copy children before restoring permissions on read-only directories.
+    for directory, mode in reversed(directory_modes):
+        directory.chmod(mode)
     return digest.hexdigest()
 
 
