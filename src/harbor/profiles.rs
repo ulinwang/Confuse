@@ -54,7 +54,7 @@ fn region_options(provider: &str) -> &'static [&'static str] {
     }
 }
 
-fn fields(provider: &str) -> &'static [&'static str] {
+pub(super) fn fields(provider: &str) -> &'static [&'static str] {
     match provider {
         "modal" => &["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"],
         "daytona" => &["DAYTONA_API_KEY"],
@@ -117,6 +117,21 @@ fn publish_profile(
         tx.execute("DELETE FROM harbor_bindings WHERE project=?1 AND provider=?2", params![project,next.provider])?;
         tx.execute("DELETE FROM harbor_keychain_cleanup WHERE project=?1 AND provider=?2 AND generation=?3",
                    params![project,next.provider,next.generation])?;
+        Ok(())
+    })
+}
+
+fn retire_profile(store: &Store, project: &str, profile: &Profile) -> Result<()> {
+    store.transaction(|tx| {
+        track_keychain_cleanup(tx, project, profile)?;
+        tx.execute(
+            "DELETE FROM harbor_profiles WHERE project=?1 AND provider=?2",
+            params![project, profile.provider],
+        )?;
+        tx.execute(
+            "DELETE FROM harbor_bindings WHERE project=?1 AND provider=?2",
+            params![project, profile.provider],
+        )?;
         Ok(())
     })
 }
@@ -237,6 +252,25 @@ fn parse_keys(provider: &str, data: &Value) -> Result<Secrets> {
     Ok(result)
 }
 
+fn require_keys(provider: &str, keys: &Secrets) -> Result<()> {
+    if !fields(provider)
+        .iter()
+        .all(|field| keys.contains_key(*field))
+    {
+        bail!("Enter the required sandbox credentials");
+    }
+    Ok(())
+}
+
+pub(super) fn replacement_keys(provider: &str, data: &Value) -> Result<Secrets> {
+    if data["sameAccount"] != true {
+        bail!("Confirm the replacement credentials belong to the original sandbox account");
+    }
+    let keys = parse_keys(provider, &data["secrets"])?;
+    require_keys(provider, &keys)?;
+    Ok(keys)
+}
+
 impl Harbor {
     async fn retry_profile_keychain_cleanup(&self, project: &str, provider: &str) -> Result<()> {
         let (store, project, provider) = (
@@ -286,12 +320,7 @@ impl Harbor {
             _ => Secrets::new(),
         };
         keys.extend(updates);
-        if !fields(provider)
-            .iter()
-            .all(|field| keys.contains_key(*field))
-        {
-            bail!("Enter the required sandbox credentials");
-        }
+        require_keys(provider, &keys)?;
         // Track a new Keychain item before writing it, until the profile is published.
         self.state
             .store
@@ -340,24 +369,15 @@ impl Harbor {
         let _guard = self.state.store.lock_harbor().await;
         self.require_project(project)?;
         self.ensure_profile_unused(project, provider)?;
-        self.retry_profile_keychain_cleanup(project, provider)
-            .await?;
-        let Some(profile) = lookup(&self.state.store, project, provider)? else {
-            return Ok(json!(false));
-        };
-        let owner = project.to_owned();
-        tokio::task::spawn_blocking(move || delete_keys(&owner, &profile)).await??;
-        self.state.store.transaction(|tx| {
-            tx.execute(
-                "DELETE FROM harbor_profiles WHERE project=?1 AND provider=?2",
-                params![project, provider],
-            )?;
-            tx.execute(
-                "DELETE FROM harbor_bindings WHERE project=?1 AND provider=?2",
-                params![project, provider],
-            )?;
-            Ok(json!(true))
-        })
+        let profile = lookup(&self.state.store, project, provider)?;
+        if let Some(profile) = &profile {
+            retire_profile(&self.state.store, project, profile)?;
+        }
+        let pending = self
+            .retry_profile_keychain_cleanup(project, provider)
+            .await
+            .is_err();
+        Ok(json!({"removed":profile.is_some(),"cleanupPending":pending}))
     }
 }
 
@@ -461,6 +481,51 @@ mod tests {
             assert_eq!(identity, other_account);
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn removal_queues_keys_only_when_the_profile_deletion_commits() -> Result<()> {
+        let store = Store::memory()?;
+        let project = "local";
+        let profile = parse_profile("e2b", &Value::Null)?;
+        publish_profile(&store, project, &profile, None)?;
+        store.access(|conn| {
+            conn.execute("UPDATE harbor_profiles SET verified_at='verified'", [])?;
+            conn.execute_batch(
+                "CREATE TRIGGER fail_remove BEFORE DELETE ON harbor_profiles
+                BEGIN SELECT RAISE(ABORT, 'deletion fixture'); END;",
+            )?;
+            Ok(())
+        })?;
+        let verified = lookup(&store, project, "e2b")?.unwrap();
+        assert!(retire_profile(&store, project, &verified).is_err());
+        assert_eq!(lookup(&store, project, "e2b")?, Some(verified.clone()));
+        store.access(|conn| {
+            let queued: u32 =
+                conn.query_row("SELECT COUNT(*) FROM harbor_keychain_cleanup", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(queued, 0);
+            Ok(conn.execute_batch("DROP TRIGGER fail_remove")?)
+        })?;
+
+        retire_profile(&store, project, &verified)?;
+        assert!(lookup(&store, project, "e2b")?.is_none());
+        let expected = account(project, "e2b", &verified.generation);
+        assert!(
+            clear_pending_accounts(&store, Some(project), Some("e2b"), |identity| {
+                assert_eq!(identity, expected);
+                bail!("Keychain temporarily unavailable")
+            })
+            .is_err()
+        );
+        let mut removed = Vec::new();
+        clear_pending_accounts(&store, Some(project), Some("e2b"), |identity| {
+            removed.push(identity.to_owned());
+            Ok(())
+        })?;
+        assert_eq!(removed, [expected]);
         Ok(())
     }
 }

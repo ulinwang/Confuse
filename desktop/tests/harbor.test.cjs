@@ -46,7 +46,7 @@ test("Harbor file preparation and exports are mediated by native dialogs", () =>
   }
 });
 
-test("Harbor start and rerun keep waiting for the backend acceptance decision", async () => {
+test("Harbor launch and cleanup keep waiting for the backend result", async () => {
   let written;
   const bridge = Object.assign(Object.create(Backend.prototype), {
     ready: Promise.resolve(), nextId: 0, pending: new Map(),
@@ -55,12 +55,13 @@ test("Harbor start and rerun keep waiting for the backend acceptance decision", 
       callback();
     } } },
   });
-  for (const channel of ["harbor.start", "harbor.rerun"]) {
+  for (const channel of ["harbor.start", "harbor.rerun", "harbor.retry-cleanup"]) {
     const sentAt = Date.now();
     const awaiting = bridge.request(channel, { project: "local" });
     await Promise.resolve();
     assert.equal(written.channel, channel);
-    assert(written.launchDeadlineMs >= sentAt + 35_000);
+    if (channel === "harbor.retry-cleanup") assert.equal(written.launchDeadlineMs, undefined);
+    else assert(written.launchDeadlineMs >= sentAt + 35_000);
     assert.equal(bridge.pending.get(written.id).timer, undefined);
     bridge.receive(JSON.stringify({ id: written.id, result: { id: "accepted-run" } }));
     assert.deepEqual(await awaiting, { id: "accepted-run" });
@@ -75,6 +76,8 @@ test("Harbor launch and cloud settings strings have Chinese translations", () =>
     "Allow {agent} to use this model API key inside the sandbox for this run.", "Export trial CSV",
     "Harbor start timed out before the run was accepted. Try again.",
     "Harbor could not read the sealed trial results",
+    "Clean up with replacement credentials", "Sandboxes awaiting cleanup",
+    "Sandbox profile removed. Its Keychain entry is pending cleanup.",
     "Confuse discarded raw output because the run’s original credentials could no longer be verified.",
   ]) assert(chinese[key] && chinese[key] !== key, key);
 });

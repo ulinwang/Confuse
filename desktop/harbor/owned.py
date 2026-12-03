@@ -110,7 +110,7 @@ async def cleanup_owned(provider, handle):
         await asyncio.to_thread(docker_cleanup, handle)
     elif provider == "e2b":
         from e2b import AsyncSandbox
-        await AsyncSandbox.kill(handle, request_timeout=10)
+        return await AsyncSandbox.kill(handle, request_timeout=10)
     elif provider == "modal":
         from modal import Sandbox
         from modal.exception import NotFoundError
@@ -118,15 +118,15 @@ async def cleanup_owned(provider, handle):
             sandbox = await Sandbox.from_id.aio(handle)
             await sandbox.terminate.aio()
         except NotFoundError:
-            pass
+            return False
     elif provider == "daytona":
-        from daytona import Daytona, DaytonaNotFoundError
-        def remove():
-            try:
-                client = Daytona()
-                client.get(handle).delete()
-            except DaytonaNotFoundError:
-                pass
-        await asyncio.to_thread(remove)
+        from daytona import AsyncDaytona, DaytonaNotFoundError
+        try:
+            async with AsyncDaytona() as client:
+                sandbox = await client.get(handle, request_timeout=10)
+                await client.delete(sandbox, timeout=15, wait=True)
+        except DaytonaNotFoundError:
+            return False
     else:
         raise ValueError("Unknown run sandbox provider")
+    return True

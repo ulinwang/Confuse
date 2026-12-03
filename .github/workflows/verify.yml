@@ -40,8 +40,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Verify Harbor task snapshots
-        run: python3 -B -m unittest discover -s desktop/tests -p harbor_snapshot_test.py
+      - name: Verify Harbor snapshots and sandbox cleanup
+        run: python3 -B -m unittest discover -s desktop/tests -p 'harbor_*_test.py'
       - name: Verify official SDKs
         run: cargo build --locked && ./scripts/verify-sdk.sh
   electron:

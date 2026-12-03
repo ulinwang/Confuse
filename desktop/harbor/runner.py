@@ -125,9 +125,7 @@ async def execute(root):
     return 1 if result.stats.n_errored_trials or result.stats.n_cancelled_trials else 0
 
 
-async def cleanup(root):
-    from owned import cleanup_owned
-    spec = json.loads((root / "spec.json").read_text())
+def cleanup_receipts(root):
     job = root / "job"
     if job.is_symlink():
         raise ValueError("Invalid Harbor output directory")
@@ -137,20 +135,52 @@ async def cleanup(root):
         for receipt in folder.glob(".confuse-*.json"):
             domestic = receipt.name == ".confuse-sandbox.json"
             owned = re.fullmatch(r"\.confuse-owned-[a-fA-F0-9]{24}\.json", receipt.name)
-            if receipt.is_symlink() or not receipt.is_file() or not (domestic or owned):
-                continue
-            info = json.loads(receipt.read_text())
-            if domestic:
-                if info["profile"] != spec.get("profile"):
-                    raise ValueError("Domestic sandbox receipt does not match the run")
-                from domestic import worker
-                await worker(info["profile"], op="stop", sandbox=info["id"])
-            else:
-                if info["provider"] != spec["provider"]:
-                    raise ValueError("Sandbox receipt does not match the run")
-                await cleanup_owned(info["provider"], info["id"])
-            receipt.unlink(missing_ok=True)
-    return True
+            if (domestic or owned) and not receipt.is_symlink() and receipt.is_file():
+                yield receipt
+
+
+async def release_receipt(receipt, spec):
+    info = json.loads(receipt.read_text())
+    if receipt.name == ".confuse-sandbox.json":
+        profile = spec["profile"]
+        if info["profile"] != profile or profile["provider"] != spec["provider"]:
+            raise ValueError("Domestic sandbox receipt does not match the run")
+        from domestic import worker
+        return await worker(profile, op="stop", sandbox=info["id"])
+    if info["provider"] != spec["provider"]:
+        raise ValueError("Sandbox receipt does not match the run")
+    from owned import cleanup_owned
+    return await cleanup_owned(spec["provider"], info["id"])
+
+
+async def cleanup(root, *, parallelism, timeout, replacement_profile, confirmed_absent):
+    spec = json.loads((root / "spec.json").read_text())
+    receipts = list(cleanup_receipts(root))
+    if replacement_profile is not None and receipts:
+        try:
+            profile = spec["profile"]
+            if profile != replacement_profile or profile["provider"] != spec["provider"]:
+                raise ValueError("Sandbox profile does not match the run")
+            await asyncio.wait_for(test_profile(profile), timeout)
+        except Exception:
+            return {"credentialsVerified": False, "failed": len(receipts), "unconfirmedAbsent": 0}
+
+    slots = asyncio.Semaphore(parallelism)
+
+    async def attempt(receipt):
+        async with slots:
+            try:
+                found = await asyncio.wait_for(release_receipt(receipt, spec), timeout)
+                if found is False and replacement_profile is not None and not confirmed_absent:
+                    return "unconfirmed"
+                receipt.unlink(missing_ok=True)
+                return "released"
+            except Exception:
+                return "failed"
+
+    outcomes = await asyncio.gather(*(attempt(receipt) for receipt in receipts))
+    return {"credentialsVerified": True, "failed": outcomes.count("failed"),
+            "unconfirmedAbsent": outcomes.count("unconfirmed")}
 
 
 def public_error(error):
@@ -173,7 +203,8 @@ async def query(operation, data):
         from sources import materialize
         return await materialize(Path(data["preview"]), Path(data["source"]), data["tasks"])
     if operation == "cleanup":
-        return await cleanup(Path(data["root"]))
+        return await cleanup(Path(data["root"]), parallelism=data["parallelism"], timeout=data["attemptSeconds"],
+                             replacement_profile=data["replacementProfile"], confirmed_absent=data["confirmedAbsent"])
     raise ValueError("Unknown Harbor operation")
 
 

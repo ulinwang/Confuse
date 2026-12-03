@@ -8,10 +8,11 @@ import { type LangfuseColumnDef } from "@/src/components/table/types";
 import { Button } from "@/src/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/src/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/src/components/ui/dialog";
+import { Input } from "@/src/components/ui/input";
 import { useDesktopLocale } from "@/src/confuse/DesktopLocale";
 import { invoke } from "@/src/confuse/native";
 import {
-  agents, errorMessage, HarborError, HarborPage, isActive, Loading, Missing, providers, routePart, RunStatus,
+  agents, errorMessage, Field, HarborError, HarborPage, isActive, Loading, Missing, providers, routePart, RunStatus,
   searchState, sharesModelKey, useHarbor, useHarborRoute, useRunFormat, type Run, type Trial,
 } from "./shared";
 
@@ -52,6 +53,91 @@ function Artifact({ project, run, trial, kind, active }: {
   );
 }
 
+function CleanupCredentials({ scope, run, project, refresh, disabled }: {
+  scope: NonNullable<Run["cleanupScope"]>; run: Run; project: string; refresh: () => void; disabled: boolean;
+}) {
+  const { t } = useDesktopLocale();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [secrets, setSecrets] = useState<Record<string, string>>({});
+  const [sameAccount, setSameAccount] = useState(false);
+  const [confirmedAbsent, setConfirmedAbsent] = useState(false);
+
+  function changeOpen(value: boolean) {
+    setOpen(value);
+    if (!value) {
+      setSecrets({});
+      setSameAccount(false);
+      setConfirmedAbsent(false);
+      setError("");
+    }
+  }
+
+  async function release() {
+    setBusy(true);
+    setError("");
+    try {
+      await invoke("harbor.retry-cleanup", {
+        project, id: run.id, replacementCredentials: { secrets, sameAccount, confirmedAbsent },
+      });
+      changeOpen(false);
+      toast.success(t("Sandboxes released"));
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  }
+
+  return <Dialog open={open} onOpenChange={value => { if (!busy) changeOpen(value); }}>
+    <DialogTrigger asChild>
+      <Button type="button" variant="outline" disabled={disabled}>{t("Clean up with replacement credentials")}</Button>
+    </DialogTrigger>
+    <DialogContent className="max-h-[90vh] overflow-y-auto">
+      <DialogHeader>
+        <DialogTitle>{t("Clean up with replacement credentials")}</DialogTitle>
+        <DialogDescription>{t("Use a valid credential from the account or workspace that created these sandboxes. It applies only to cleanup for this run.")}</DialogDescription>
+      </DialogHeader>
+      <Facts rows={[
+        [t("Environment"), t(providers[run.provider])],
+        ...(scope.region ? [[t("Region"), scope.region] as [string, string]] : []),
+        ...(scope.template ? [[t(run.provider === "tencent" ? "Sandbox tool name" : "Prebuilt template ID"), scope.template] as [string, string]] : []),
+      ]} />
+      <form className="space-y-3" onSubmit={event => { event.preventDefault(); if (!busy && sameAccount) void release(); }}>
+        {scope.fields.map(field => (
+          <Field key={field} id={`cleanup-${field}`} label={field === "CONFUSE_SANDBOX_KEY" ? t("Sandbox API key") : field}>
+            <Input id={`cleanup-${field}`} type="password" autoComplete="off" spellCheck={false} maxLength={4096} required
+              disabled={busy} value={secrets[field] ?? ""} onChange={event => setSecrets(previous => ({ ...previous, [field]: event.target.value }))} />
+          </Field>
+        ))}
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" className="accent-primary mt-1" checked={sameAccount} disabled={busy}
+            onChange={event => setSameAccount(event.target.checked)} />
+          <span>{t("These credentials are from the original sandbox account or workspace.")}</span>
+        </label>
+        {scope.sandboxIds.length > 0 && <div className="space-y-2">
+          <p className="text-sm font-medium">{t("Sandboxes awaiting cleanup")}</p>
+          <ul className="max-h-24 overflow-y-auto rounded-md border px-3 py-2 text-xs">
+            {scope.sandboxIds.map(id => <li className="break-all" key={id}><code>{id}</code></li>)}
+          </ul>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="accent-primary mt-1" checked={confirmedAbsent} disabled={busy}
+              onChange={event => setConfirmedAbsent(event.target.checked)} />
+            <span>{t("I checked the original provider console and confirmed that any listed sandbox reported missing has already been deleted.")}</span>
+          </label>
+        </div>}
+        {error && <HarborError error={error} />}
+        <DialogFooter>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => changeOpen(false)}>{t("Back")}</Button>
+          <Button type="submit" disabled={busy || !sameAccount}>{t(busy ? "Releasing sandboxes…" : "Retry sandbox cleanup")}</Button>
+        </DialogFooter>
+      </form>
+    </DialogContent>
+  </Dialog>;
+}
+
 function RunActions({ run, project, root, refresh }: { run: Run; project: string; root: string; refresh: () => void }) {
   const { t } = useDesktopLocale();
   const { router } = useHarborRoute();
@@ -82,6 +168,7 @@ function RunActions({ run, project, root, refresh }: { run: Run; project: string
       const message = errorMessage(cause);
       if (dialog) setError(message);
       else toast.error(t(message));
+      if (name === "cleanup") refresh();
     } finally { setBusy(false); }
   }
 
@@ -120,6 +207,7 @@ function RunActions({ run, project, root, refresh }: { run: Run; project: string
       </Dialog>
       {!live && run.cleanupPending &&
         <Button type="button" variant="outline" onClick={() => void perform("cleanup")} disabled={busy}>{t("Retry sandbox cleanup")}</Button>}
+      {!live && run.cleanupScope && <CleanupCredentials scope={run.cleanupScope} run={run} project={project} refresh={refresh} disabled={busy} />}
       {run.canExport && <>
         <Button type="button" variant="outline" onClick={() => void perform("json")} disabled={busy}>{t("Export JSON")}</Button>
         <Button type="button" variant="outline" onClick={() => void perform("csv")} disabled={busy}>{t("Export trial CSV")}</Button>

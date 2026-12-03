@@ -41,6 +41,8 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(35);
 const LAUNCH_EXPIRED: &str = "Harbor start timed out before the run was accepted. Try again.";
 const TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
 const STOP_GRACE: Duration = Duration::from_secs(22);
+const CLEANUP_CONCURRENCY: u64 = 8;
+const CLEANUP_ATTEMPT_SECONDS: u64 = 30;
 const AGENTS: &[&str] = &["oracle", "terminus-2", "codex", "claude-code"];
 const STATES: &[&str] = &[
     "queued",
@@ -112,6 +114,14 @@ struct Run {
     updated_at: String,
     error: Option<String>,
     cleanup_pending: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxCleanupReport {
+    credentials_verified: bool,
+    failed: usize,
+    unconfirmed_absent: usize,
 }
 
 impl Run {
@@ -326,10 +336,24 @@ impl Harbor {
                 Ok(json!(true))
             }
             "harbor.list" => self.list(project, data),
-            "harbor.detail" => self.detail(project, &self.run(project, &identifier(data, "id")?)?),
+            "harbor.detail" => {
+                let run = self.run(project, &identifier(data, "id")?)?;
+                let mut detail = self.detail(project, &run)?;
+                if let Some(scope) = self.cleanup_scope(project, &run) {
+                    detail["cleanupScope"] = scope;
+                }
+                Ok(detail)
+            }
             "harbor.artifact" => self.artifact(project, data),
             "harbor.cancel" => self.cancel(project, &identifier(data, "id")?),
-            "harbor.retry-cleanup" => self.retry_cleanup(project, &identifier(data, "id")?).await,
+            "harbor.retry-cleanup" => {
+                self.retry_cleanup(
+                    project,
+                    &identifier(data, "id")?,
+                    data.get("replacementCredentials"),
+                )
+                .await
+            }
             "harbor.export" => {
                 let run = self.run(project, &identifier(data, "id")?)?;
                 if !self.run_root(project, &run.id)?.join("sealed").is_file() {
@@ -854,7 +878,7 @@ impl Harbor {
             ),
             Err(error) => ("failed", Some(results::redact(&error.to_string(), &keys))),
         };
-        let release = self.release_sandboxes(&root, &keys).await.is_ok();
+        let release = self.release_sandboxes(&root, &keys, None).await.is_ok();
         let sealed = tokio::task::spawn_blocking(move || results::seal(&root, Some(&keys), status))
             .await
             .is_ok_and(|result| result.is_ok());
@@ -862,16 +886,41 @@ impl Harbor {
         let error = error.or_else(|| {
             (!sealed).then_some("Harbor could not prepare run results for export".to_owned())
         });
+        let mut active = self.state.active.lock().unwrap();
         let _ = self.update(&project, &id, status, error.as_deref(), !release || !sealed);
-        self.state.active.lock().unwrap().remove(&(project, id));
+        active.remove(&(project, id));
     }
 
-    async fn release_sandboxes(&self, root: &Path, keys: &Secrets) -> Result<()> {
-        if results::has_receipts(root)? {
-            let mut credentials = keys.clone();
-            credentials.remove("CONFUSE_MODEL_KEY");
-            self.query("cleanup", &json!({"root":root}), &credentials, 24)
-                .await?;
+    async fn release_sandboxes(
+        &self,
+        root: &Path,
+        keys: &Secrets,
+        replacement: Option<(&Profile, bool)>,
+    ) -> Result<()> {
+        let receipts = results::sandbox_receipts(root)?.len() as u64;
+        if receipts == 0 {
+            return Ok(());
+        }
+        let mut credentials = keys.clone();
+        credentials.remove("CONFUSE_MODEL_KEY");
+        let attempts = receipts.div_ceil(CLEANUP_CONCURRENCY) + u64::from(replacement.is_some());
+        let output = self.query("cleanup", &json!({
+            "root":root, "parallelism":CLEANUP_CONCURRENCY, "attemptSeconds":CLEANUP_ATTEMPT_SECONDS,
+            "replacementProfile":replacement.map(|(profile, _)|profile),
+            "confirmedAbsent":replacement.is_some_and(|(_, confirmed)|confirmed),
+        }), &credentials, 12 + attempts * CLEANUP_ATTEMPT_SECONDS).await?;
+        let report: SandboxCleanupReport = serde_json::from_value(output)
+            .context("Harbor did not return a valid sandbox cleanup report")?;
+        if !report.credentials_verified {
+            bail!("The replacement sandbox credentials could not be verified");
+        }
+        if report.unconfirmed_absent > 0 {
+            bail!(
+                "Check the remaining sandboxes in the original provider console before confirming deletion"
+            );
+        }
+        if report.failed > 0 {
+            bail!("Some sandboxes could not be released. Retry sandbox cleanup.");
         }
         Ok(())
     }
@@ -884,10 +933,13 @@ impl Harbor {
         keys: &Secrets,
         mut stop: watch::Receiver<Option<Stop>>,
     ) -> Result<&'static str> {
-        if let Some(stop) = *stop.borrow() {
-            return Ok(stop.status());
+        {
+            let _active = self.state.active.lock().unwrap();
+            if let Some(stop) = *stop.borrow() {
+                return Ok(stop.status());
+            }
+            self.update(project, id, "running", None, true)?;
         }
-        self.update(project, id, "running", None, true)?;
         let output = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -939,10 +991,20 @@ impl Harbor {
 
     fn cancel(&self, project: &str, id: &str) -> Result<Value> {
         let active = self.state.active.lock().unwrap();
-        if let Some(run) = active.get(&(project.to_owned(), id.to_owned())) {
-            self.update(project, id, "canceling", None, true)?;
-            let _ = run.signal.send(Some(Stop::Cancel));
-            return Ok(json!(true));
+        if let Some(run) = active.get(&(project.to_owned(), id.to_owned()))
+            && !run.signal.is_closed()
+        {
+            let changed = self.state.store.access(|conn| {
+                Ok(conn.execute(
+                    "UPDATE harbor_runs SET status='canceling',error=NULL,updated_at=?3,cleanup_pending=1
+                     WHERE project=?1 AND id=?2 AND status IN ('queued','running')",
+                    params![project, id, now()],
+                )? != 0)
+            })?;
+            if changed {
+                let _ = run.signal.send(Some(Stop::Cancel));
+                return Ok(json!(true));
+            }
         }
         self.run(project, id)?;
         Ok(json!(false))
@@ -1077,6 +1139,37 @@ impl Harbor {
         Ok(view)
     }
 
+    fn cleanup_scope(&self, project: &str, run: &Run) -> Option<Value> {
+        if !run.cleanup_pending || matches!(run.status.as_str(), "queued" | "running" | "canceling")
+        {
+            return None;
+        }
+        let profile = run.spec.profile.as_ref()?;
+        let root = self.run_root(project, &run.id).ok()?;
+        let paths = results::sandbox_receipts(&root).ok()?;
+        if paths.is_empty() {
+            return None;
+        }
+        let job = root.join("job");
+        let mut ids: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                let receipt = results::raw_json(&job, path).ok()?;
+                let id = receipt["id"].as_str()?;
+                (!id.is_empty()
+                    && id.len() <= 200
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)))
+                .then(|| id.to_owned())
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(json!({"region":profile.region,"template":profile.template,
+            "fields":profiles::fields(&profile.provider),"sandboxIds":ids}))
+    }
+
     fn artifact(&self, project: &str, data: &Value) -> Result<Value> {
         let id = identifier(data, "id")?;
         self.run(project, &id)?;
@@ -1117,7 +1210,7 @@ impl Harbor {
                     }
                     let mut attempts = 0;
                     while instance
-                        .retry_cleanup(&project, &id)
+                        .retry_cleanup(&project, &id, None)
                         .await
                         .is_err_and(|error| {
                             error
@@ -1134,43 +1227,84 @@ impl Harbor {
         });
     }
 
-    async fn retry_cleanup(&self, project: &str, id: &str) -> Result<Value> {
-        let _guard = self.state.store.lock_harbor().await;
-        let run = self.run(project, id)?;
-        let root = self.run_root(project, id)?;
-        if !run.cleanup_pending
-            && !(root.join("sealed").is_file() && results::has_raw_output(&root))
-        {
-            return Ok(json!(true));
-        }
-        if self.keys_for(project, id).is_some() {
-            bail!("This run is still active")
-        }
-        let _lease = try_file_lease(&root.join(".running.lock"))?.context(
-            "The interrupted Harbor worker is still exiting. Retry sandbox cleanup shortly.",
-        )?;
+    async fn retry_cleanup(
+        &self,
+        project: &str,
+        id: &str,
+        replacement: Option<&Value>,
+    ) -> Result<Value> {
+        let (run, root, _lease, receipts) = {
+            let _guard = self.state.store.lock_harbor().await;
+            let run = self.run(project, id)?;
+            let root = self.run_root(project, id)?;
+            if matches!(run.status.as_str(), "queued" | "running" | "canceling")
+                || self
+                    .state
+                    .active
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(project.to_owned(), id.to_owned()))
+            {
+                bail!("This run is still active");
+            }
+            if !run.cleanup_pending
+                && !(root.join("sealed").is_file() && results::has_raw_output(&root))
+            {
+                return Ok(json!(true));
+            }
+            let lease = try_file_lease(&root.join(".running.lock"))?.context(
+                "The interrupted Harbor worker is still exiting. Retry sandbox cleanup shortly.",
+            )?;
+            let receipts = !results::sandbox_receipts(&root)?.is_empty();
+            if !run.cleanup_pending {
+                self.update(project, id, &run.status, run.error.as_deref(), true)?;
+            }
+            (run, root, lease, receipts)
+        };
         let needs_archive = !results::archive_prepared(&root);
-        let receipts = results::has_receipts(&root)?;
-        let sandbox_keys = if let Some(profile) = &run.spec.profile
-            && (receipts || needs_archive)
-        {
+        let replacement = replacement
+            .map(|data| {
+                let profile = run
+                    .spec
+                    .profile
+                    .as_ref()
+                    .filter(|_| receipts)
+                    .context("This run has no cloud sandbox receipts awaiting cleanup")?;
+                let keys = profiles::replacement_keys(&profile.provider, data)?;
+                Ok::<_, anyhow::Error>((profile, keys, data["confirmedAbsent"] == true))
+            })
+            .transpose()?;
+        let load_original = async {
+            let Some(profile) = &run.spec.profile else {
+                return Ok(Secrets::new());
+            };
             let (owner, profile) = (project.to_owned(), profile.clone());
             tokio::task::spawn_blocking(move || profiles::get_keys(&owner, &profile)).await?
-        } else {
-            Ok(Secrets::new())
         };
-        // Release receipts using the sandbox profile even when the model connection is gone.
-        let (release, keys) = match sandbox_keys {
-            Ok(keys) => {
-                let release = self.release_sandboxes(&root, &keys).await;
-                let keys = if needs_archive {
-                    self.recovery_redaction_keys(project, &run, keys).await.ok()
-                } else {
-                    None
-                };
-                (release, keys)
+        let (release, original) = if let Some((profile, keys, absent)) = replacement {
+            let release = self
+                .release_sandboxes(&root, &keys, Some((profile, absent)))
+                .await;
+            let original = if needs_archive {
+                load_original.await.ok()
+            } else {
+                None
+            };
+            (release, original)
+        } else if receipts || needs_archive {
+            match load_original.await {
+                Ok(keys) => (self.release_sandboxes(&root, &keys, None).await, Some(keys)),
+                Err(error) => (if receipts { Err(error) } else { Ok(()) }, None),
             }
-            Err(error) => (if receipts { Err(error) } else { Ok(()) }, None),
+        } else {
+            (Ok(()), None)
+        };
+        // Only the original run credentials can make its raw output safe to keep.
+        let keys = match original {
+            Some(keys) if needs_archive => {
+                self.recovery_redaction_keys(project, &run, keys).await.ok()
+            }
+            _ => None,
         };
         let status = run.status.clone();
         let seal =

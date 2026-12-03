@@ -244,7 +244,7 @@ runtime=$(dirname "$2")
 : > "$runtime/cleanup-attempted"
 if [ -f "$runtime/allow-release" ]; then
     /bin/rm "$runtime/../Harbor/local/runs/fixture/job/trial/.confuse-owned-0123456789abcdef01234567.json"
-    printf '{"result":true}\n'
+    printf '{"result":{"credentialsVerified":true,"failed":0,"unconfirmedAbsent":0}}\n'
 else
     printf '{"error":"fixture unavailable"}\n'
 fi
@@ -273,7 +273,10 @@ fi
         Ok(())
     })?;
 
-    let error = harbor.retry_cleanup("local", "fixture").await.unwrap_err();
+    let error = harbor
+        .retry_cleanup("local", "fixture", None)
+        .await
+        .unwrap_err();
     assert_eq!(error.to_string(), "fixture unavailable");
     let runtime = data.path().join("test-runtime");
     assert!(runtime.join("cleanup-attempted").is_file());
@@ -285,9 +288,131 @@ fi
     assert_eq!(detail["canExport"], true);
 
     fs::write(runtime.join("allow-release"), [])?;
-    assert_eq!(harbor.retry_cleanup("local", "fixture").await?, true);
+    assert_eq!(harbor.retry_cleanup("local", "fixture", None).await?, true);
     assert!(!root.join("job").exists());
     assert!(!harbor.run("local", "fixture")?.cleanup_pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_credentials_are_scoped_to_a_pending_run_and_do_not_change_the_profile()
+-> Result<()> {
+    let (data, store, harbor) = fixture(
+        r#"
+test "$3" = cleanup
+test "$CONFUSE_SANDBOX_KEY" = replacement-fixture
+test -z "${CONFUSE_MODEL_KEY:-}"
+runtime=$(dirname "$2")
+/bin/cat > "$runtime/cleanup-arguments.json"
+/bin/rm "$runtime"/../Harbor/local/runs/*/job/trial/.confuse-sandbox.json
+printf '{"result":{"credentialsVerified":true,"failed":0,"unconfirmedAbsent":0}}\n'
+"#,
+    )?;
+    let id = Uuid::new_v4().to_string();
+    let generation = Uuid::new_v4().to_string();
+    let profile = json!({"provider":"aliyun","region":"cn-beijing","template":"old-template",
+        "generation":generation,"verifiedAt":now()});
+    let spec = json!({"agent":"oracle","provider":"aliyun","attempts":1,"concurrency":1,
+        "profile":profile,"taskCount":1,"source":"Fixture"});
+    let root = harbor.run_root("local", &id)?;
+    let trial = root.join("job/trial");
+    fs::create_dir_all(&trial)?;
+    fs::write(root.join("spec.json"), spec.to_string())?;
+    let receipt = trial.join(".confuse-sandbox.json");
+    fs::write(
+        &receipt,
+        json!({"id":"owned-sandbox","profile":profile}).to_string(),
+    )?;
+    results::seal(&root, Some(&Secrets::new()), "interrupted")?;
+    store.access(|conn| {
+        conn.execute(
+            "INSERT INTO harbor_profiles(project,provider,region,template,generation,verified_at)
+             VALUES('local','aliyun','cn-beijing','old-template',?1,?2)",
+            params![generation, profile["verifiedAt"].as_str()],
+        )?;
+        conn.execute(
+            "INSERT INTO harbor_runs(project,id,request,name,spec,status,created_at,updated_at,cleanup_pending)
+             VALUES('local',?1,'request','Fixture',?2,'running',?3,?3,1)",
+            params![id, spec.to_string(), now()],
+        )?;
+        Ok(())
+    })?;
+    let mut request = json!({"project":"local","id":id,"replacementCredentials":{
+        "sameAccount":true,"secrets":{"CONFUSE_SANDBOX_KEY":"replacement-fixture"},"region":"cn-shanghai"
+    }});
+    assert_eq!(
+        harbor
+            .handle("harbor.retry-cleanup", &request)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "This run is still active"
+    );
+    harbor.update("local", &id, "interrupted", None, true)?;
+    let detail = harbor.handle("harbor.detail", &request).await?;
+    assert_eq!(detail["cleanupScope"]["region"], "cn-beijing");
+    assert_eq!(
+        detail["cleanupScope"]["sandboxIds"],
+        json!(["owned-sandbox"])
+    );
+    assert!(harbor.ensure_profile_unused("local", "aliyun").is_err());
+
+    request["replacementCredentials"]["sameAccount"] = json!(false);
+    assert!(
+        harbor
+            .handle("harbor.retry-cleanup", &request)
+            .await
+            .is_err()
+    );
+    assert!(receipt.exists());
+    let arguments = data.path().join("test-runtime/cleanup-arguments.json");
+    assert!(!arguments.exists());
+    request["replacementCredentials"]["sameAccount"] = json!(true);
+    assert_eq!(harbor.handle("harbor.retry-cleanup", &request).await?, true);
+    assert!(!receipt.exists());
+    let sent: Value = serde_json::from_slice(&fs::read(arguments)?)?;
+    assert_eq!(sent["replacementProfile"], profile);
+    assert!(!sent.to_string().contains("replacement-fixture"));
+    assert!(!harbor.run("local", &id)?.cleanup_pending);
+    let persisted = profiles::lookup(&store, "local", "aliyun")?.unwrap();
+    assert_eq!(serde_json::to_value(persisted)?, profile);
+    harbor.ensure_profile_unused("local", "aliyun")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_cannot_overwrite_a_terminal_run_or_signal_a_closed_worker() -> Result<()> {
+    let (_data, store, harbor) = fixture("exit 1")?;
+    let id = Uuid::new_v4().to_string();
+    let spec = json!({"agent":"oracle","provider":"docker","attempts":1,"concurrency":1,
+        "taskCount":1,"source":"Fixture"});
+    store.access(|conn| {
+        conn.execute(
+            "INSERT INTO harbor_runs(project,id,request,name,spec,status,created_at,updated_at,error)
+             VALUES('local',?1,'request','Fixture',?2,'failed',?3,?3,'terminal error')",
+            params![id, spec.to_string(), now()],
+        )?;
+        Ok(())
+    })?;
+    let (signal, worker) = watch::channel(None);
+    harbor.state.active.lock().unwrap().insert(
+        ("local".into(), id.clone()),
+        Active {
+            signal,
+            keys: Secrets::new(),
+        },
+    );
+    assert_eq!(harbor.cancel("local", &id)?, false);
+    let run = harbor.run("local", &id)?;
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.error.as_deref(), Some("terminal error"));
+    assert!(!run.cleanup_pending);
+    assert!(worker.borrow().is_none());
+
+    drop(worker);
+    harbor.update("local", &id, "running", None, true)?;
+    assert_eq!(harbor.cancel("local", &id)?, false);
+    assert_eq!(harbor.run("local", &id)?.status, "running");
     Ok(())
 }
 

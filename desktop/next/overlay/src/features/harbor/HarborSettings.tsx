@@ -55,10 +55,14 @@ function ProfileCard({ profile, project, refresh }: { profile: Profile; project:
         await invoke("harbor.test-profile", { project, provider });
         toast.success(t("Sandbox credentials verified"));
       } else {
-        await invoke("harbor.remove-profile", { project, provider });
+        const result = await invoke<{ cleanupPending: boolean }>("harbor.remove-profile", { project, provider });
         setConfirm(false);
         setSecrets({});
-        toast.success(t("Sandbox credentials removed"));
+        if (result.cleanupPending) {
+          toast.warning(t("Sandbox profile removed. Its Keychain entry is pending cleanup."));
+        } else {
+          toast.success(t("Sandbox credentials removed"));
+        }
       }
     } catch (cause) {
       setError(errorMessage(cause));

@@ -57,8 +57,7 @@ def operate(profile, request):
     if not isinstance(sandbox_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", sandbox_id):
         raise ValueError("Invalid sandbox identifier")
     if op == "stop":
-        Sandbox.kill(sandbox_id, **options)
-        return True
+        return Sandbox.kill(sandbox_id, **options)
     sandbox = Sandbox.connect(sandbox_id, **options)
     if op == "exec":
         try:

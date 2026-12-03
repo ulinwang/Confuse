@@ -426,27 +426,28 @@ fn receipt_name(name: &OsStr) -> bool {
             })
 }
 
-pub(super) fn has_receipts(root: &Path) -> Result<bool> {
+pub(super) fn sandbox_receipts(root: &Path) -> Result<Vec<PathBuf>> {
     let job = root.join("job");
     match fs::symlink_metadata(&job) {
-        Ok(info) if !info.is_dir() => return Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Ok(info) if !info.is_dir() => return Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         result => {
             result?;
         }
     }
+    let mut receipts = Vec::new();
     for trial in fs::read_dir(job)? {
         let trial = trial?;
         if trial.file_type()?.is_dir() {
             for entry in fs::read_dir(trial.path())? {
                 let entry = entry?;
                 if receipt_name(&entry.file_name()) && entry.file_type()?.is_file() {
-                    return Ok(true);
+                    receipts.push(Path::new(&trial.file_name()).join(entry.file_name()));
                 }
             }
         }
     }
-    Ok(false)
+    Ok(receipts)
 }
 
 fn missing_ok(result: std::io::Result<()>) -> Result<()> {
@@ -468,7 +469,7 @@ fn remove_output(path: &Path) -> Result<()> {
 fn discard_raw_output(root: &Path) -> Result<()> {
     remove_output(&root.join("runner.log"))?;
     let job = root.join("job");
-    if !has_receipts(root)? {
+    if sandbox_receipts(root)?.is_empty() {
         return remove_output(&job);
     }
     for trial in fs::read_dir(&job)? {
