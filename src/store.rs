@@ -15,7 +15,12 @@ use uuid::Uuid;
 pub const DEFAULT_PROJECT: &str = "local";
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>);
+pub struct Store(Arc<StoreState>);
+
+struct StoreState {
+    connection: Mutex<Connection>,
+    harbor_mutations: tokio::sync::Mutex<()>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
@@ -74,11 +79,15 @@ impl Store {
         tx.execute_batch(include_str!("resources.sql"))?;
         tx.commit()?;
         conn.execute_batch(include_str!("topics.sql"))?;
+        conn.execute_batch(crate::harbor::SCHEMA)?;
         conn.execute(
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],
         )?;
-        let store = Self(Arc::new(Mutex::new(conn)));
+        let store = Self(Arc::new(StoreState {
+            connection: Mutex::new(conn),
+            harbor_mutations: tokio::sync::Mutex::new(()),
+        }));
         crate::agents::codex::migrate_turn_spans(&store)?;
         crate::agents::migrate_kimi_tool_ids(&store)?;
         Ok(store)
@@ -87,9 +96,24 @@ impl Store {
     pub(crate) fn access<T>(&self, action: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut conn = self
             .0
+            .connection
             .lock()
             .map_err(|_| anyhow!("database lock poisoned"))?;
         action(&mut conn)
+    }
+
+    pub(crate) async fn lock_harbor(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.harbor_mutations.lock().await
+    }
+
+    pub(crate) fn has_project(&self, id: &str) -> Result<bool> {
+        self.access(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     pub(crate) fn transaction<T>(

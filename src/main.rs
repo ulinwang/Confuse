@@ -18,7 +18,7 @@ fn main() -> Result<()> {
             let home = PathBuf::from(env::var_os("HOME").context("HOME is unavailable")?);
             let store = Store::open(data_dir.join("confuse.sqlite"))?;
             let runtime = tokio::runtime::Runtime::new()?;
-            let result = runtime.block_on(confuse::desktop::run(store, home));
+            let result = runtime.block_on(confuse::desktop::run(store, home, data_dir));
             runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             result?;
         }

@@ -2,6 +2,7 @@
 // the MIT-licensed Confuse desktop shell (see LICENSE).
 const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, protocol, shell, utilityProcess } = require("electron");
 const { mkdirSync } = require("node:fs");
+const { mkdtemp, rename, rm, writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const { Backend } = require("./backend.cjs");
 const { WorkspaceRenderer } = require("./next/window.cjs");
@@ -142,6 +143,35 @@ async function invoke(event, message) {
     const result = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0];
   }
+  if (channel === "desktop.harbor-pick-source") {
+    const result = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
+    if (result.canceled || !result.filePaths[0]) return null;
+    return backend.request("harbor.prepare-local", { project: payload?.project, path: result.filePaths[0] });
+  }
+  if (channel === "desktop.harbor-export") {
+    const format = payload?.format;
+    const id = payload?.id;
+    if (!["json", "csv"].includes(format) || typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id)) {
+      throw new Error("Invalid Harbor export");
+    }
+    const content = await backend.request("harbor.export", { project: payload?.project, id, format });
+    if (typeof content !== "string" || Buffer.byteLength(content) > 12_000_000) {
+      throw new Error("Harbor export exceeds the size limit");
+    }
+    const result = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: `harbor-${id}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    const staging = await mkdtemp(path.join(path.dirname(result.filePath), ".confuse-harbor-"));
+    try {
+      const temporary = path.join(staging, "export");
+      await writeFile(temporary, content, { mode: 0o600, flag: "wx" });
+      await rename(temporary, result.filePath);
+      return true;
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
   if (channel === "desktop.copy") {
     if (typeof payload?.text !== "string" || payload.text.length > 1_000_000) throw new Error("Invalid clipboard text");
     clipboard.writeText(payload.text);
@@ -189,7 +219,9 @@ function stopServices() {
 async function setup() {
   const executable = app.isPackaged ? path.join(process.resourcesPath, "confuse-backend")
     : path.join(__dirname, "..", "target", "debug", "confuse");
-  backend = new Backend(executable, data);
+  const runtime = app.isPackaged ? path.join(process.resourcesPath, "harbor-runtime")
+    : path.join(__dirname, "build", "harbor-runtime");
+  backend = new Backend(executable, data, runtime);
   const workspaceRoot = app.isPackaged ? path.join(process.resourcesPath, "standalone")
     : path.join(__dirname, "next", ".workspace", "web", ".next", "standalone");
   workspaceRenderer = new WorkspaceRenderer({

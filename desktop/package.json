@@ -12,6 +12,7 @@
     "build": "node next/build.mjs",
     "audit:next": "node next/audit.mjs",
     "start": "electron .",
+    "build:harbor": "node scripts/harbor-runtime.mjs",
     "package": "node scripts/package.mjs",
     "test": "node --test tests/*.test.cjs"
   },
