@@ -226,6 +226,7 @@ function RunBody({ project, root, back, run, refresh, title }: {
         </CardContent>
       </Card>
       {run.error && <HarborError error={run.error} />}
+      {run.outputDiscarded && <HarborError error="Confuse discarded raw output because the run’s original credentials could no longer be verified." />}
       {!isActive(run.status) && run.cleanupPending && <HarborError error="Sandbox cleanup is pending. Retry when the provider or Docker engine is available." />}
       <Tabs defaultValue="trials">
         <Tabs.List aria-label={t("Run results")} variant="underline">

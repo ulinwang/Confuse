@@ -366,6 +366,8 @@
   "Harbor could not prepare run results for export": "Harbor 未能准备可导出的运行结果",
   "Harbor request timed out": "Harbor 请求超时",
   "Prepare a task snapshot first": "请先准备任务快照",
+  "A Harbor snapshot is already being prepared for this project": "此项目正在准备 Harbor 任务快照",
+  "Confuse discarded raw output because the run’s original credentials could no longer be verified.": "Confuse 无法验证本次运行使用的原始凭据，已清理原始输出。",
   "Verify sandbox credentials in Harbor settings first": "请先在 Harbor 设置中验证沙箱凭据",
   "Sandbox credentials or template changed. Create a new run with the current configuration.": "沙箱凭据或模板已更改。请使用当前配置新建运行。",
   "Model connection settings changed. Create a new run with the current configuration.": "模型连接已更改。请使用当前配置新建运行。",

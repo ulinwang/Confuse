@@ -11,12 +11,16 @@ pub(super) fn deletion_protection(store: &Store, project: &str) -> Result<Value>
     }))
 }
 
-pub(super) fn delete(store: &Store, project: &str) -> Result<Value> {
+pub(super) async fn delete(store: &Store, project: &str) -> Result<Value> {
     if project == DEFAULT_PROJECT {
         return Err(fail(
             "CONFLICT",
             "The default local project holds the workspace configuration",
         ));
+    }
+    let _guard = store.lock_harbor().await;
+    if !store.has_project(project)? {
+        return Err(fail("NOT_FOUND", "Project not found"));
     }
     crate::harbor::remove_project(store, project)?;
     batch_exports::remove_project_files(store, project)?;
@@ -56,8 +60,8 @@ pub(super) fn delete(store: &Store, project: &str) -> Result<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn deleting_a_project_revokes_its_keys_and_clears_its_gateway_configuration() {
+    #[tokio::test]
+    async fn deleting_a_project_revokes_its_keys_and_clears_its_gateway_configuration() {
         let store = Store::memory().unwrap();
         let project = store.create_project("QA project").unwrap().id;
         let key = store.create_key(&project, "sdk").unwrap();
@@ -84,7 +88,7 @@ mod tests {
             deletion_protection(&store, &project).unwrap()["isGatewayIngestionProject"],
             true
         );
-        assert_eq!(delete(&store, &project).unwrap(), true);
+        assert_eq!(delete(&store, &project).await.unwrap(), true);
         assert!(gateway::get(&store).unwrap().is_null());
         assert!(
             store
@@ -99,7 +103,7 @@ mod tests {
                 .as_deref(),
             Some(DEFAULT_PROJECT)
         );
-        assert!(delete(&store, DEFAULT_PROJECT).is_err());
+        assert!(delete(&store, DEFAULT_PROJECT).await.is_err());
         assert_eq!(store.projects().unwrap().len(), 1);
     }
 }

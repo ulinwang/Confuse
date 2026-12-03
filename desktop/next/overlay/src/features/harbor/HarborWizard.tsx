@@ -16,6 +16,10 @@ const steps = ["Choose tasks", "Configure runner", "Review and start"];
 const supportedDatasets = ["terminal-bench/terminal-bench@5", "swe-bench/swe-bench-verified@2"];
 type SourceKind = "smoke" | "registry" | "local";
 
+function discardPreview(project: string, id: string) {
+  void invoke("harbor.discard-preview", { project, id }).catch(() => {});
+}
+
 export function HarborWizard() {
   const { router, project } = useHarborRoute();
   const dataset = routePart(router.query.dataset);
@@ -44,7 +48,9 @@ function Wizard({ initialDataset }: { initialDataset: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
-  const requestId = useRef("");
+  const mounted = useRef(false);
+  const startingPreview = useRef("");
+  const request = useRef<{ preview: string; id: string } | undefined>(undefined);
   const settings = useHarbor<Settings>("harbor.settings", { project }, step > 0);
   const docker = useHarbor<Doctor>("harbor.doctor", { project }, step > 0 && provider === "docker");
   const profile = settings.value?.profiles.find(item => item.provider === provider);
@@ -57,6 +63,19 @@ function Wizard({ initialDataset }: { initialDataset: string }) {
   const title = t("New Harbor run");
 
   useEffect(() => { heading.current?.focus(); }, [step]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const previewId = preview?.id;
+  useEffect(() => {
+    if (!previewId) return;
+    return () => {
+      if (startingPreview.current !== previewId) discardPreview(project, previewId);
+    };
+  }, [project, previewId]);
 
   function go(next: number) {
     setError("");
@@ -96,7 +115,12 @@ function Wizard({ initialDataset }: { initialDataset: string }) {
     setError("");
     setBusy(true);
     try {
-      setPreview(await invoke<Preview>("harbor.preview", { project, sourceId: source.id, tasks: selected }));
+      const prepared = await invoke<Preview>("harbor.preview", { project, sourceId: source.id, tasks: selected });
+      if (!mounted.current) {
+        discardPreview(project, prepared.id);
+        return;
+      }
+      setPreview(prepared);
       setBind(false);
       go(1);
     } catch (cause) { setError(errorMessage(cause)); }
@@ -105,17 +129,25 @@ function Wizard({ initialDataset }: { initialDataset: string }) {
 
   async function launch() {
     if (!preview || busy) return;
-    const id = requestId.current || (requestId.current = crypto.randomUUID());
+    if (request.current?.preview !== preview.id) {
+      request.current = { preview: preview.id, id: crypto.randomUUID() };
+    }
+    startingPreview.current = preview.id;
     setBusy(true);
     setError("");
     try {
       const run = await invoke<{ id: string }>("harbor.start", {
-        project, requestId: id, previewId: preview.id, name, provider, agent, modelId: model,
+        project, requestId: request.current.id, previewId: preview.id, name, provider, agent, modelId: model,
         attempts, concurrency, allowModelKey: share, bindTemplate: bind,
       });
-      await router.push(root + "/" + run.id);
-    } catch (cause) { setError(errorMessage(cause)); }
-    finally { setBusy(false); }
+      if (mounted.current) await router.push(root + "/" + run.id);
+    } catch (cause) {
+      if (mounted.current) setError(errorMessage(cause));
+      else discardPreview(project, preview.id);
+    } finally {
+      startingPreview.current = "";
+      setBusy(false);
+    }
   }
 
   const limitsValid = attempts >= 1 && attempts <= 5 && concurrency >= 1 && concurrency <= 16 &&

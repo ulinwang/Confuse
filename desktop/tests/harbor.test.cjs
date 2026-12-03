@@ -40,7 +40,7 @@ test("Harbor file preparation and exports are mediated by native dialogs", () =>
   assert(shell.has("desktop.harbor-export"));
   assert(!backend.has("harbor.prepare-local"));
   assert(!backend.has("harbor.export"));
-  for (const channel of ["settings", "preview", "start", "cancel", "rerun", "artifact", "test-profile"]) {
+  for (const channel of ["settings", "preview", "discard-preview", "start", "cancel", "rerun", "artifact", "test-profile"]) {
     assert(backend.has("harbor." + channel), "missing Harbor bridge action " + channel);
   }
 });
@@ -51,6 +51,7 @@ test("Harbor launch and cloud settings strings have Chinese translations", () =>
     "Alibaba Cloud Agent Sandbox", "Tencent Cloud Agent Sandbox", "Volcengine AgentKit",
     "Credentials verified", "Sandbox tool name", "Prebuilt template binding", "Environment fingerprint",
     "Allow {agent} to use this model API key inside the sandbox for this run.", "Export trial CSV",
+    "Confuse discarded raw output because the run’s original credentials could no longer be verified.",
   ]) assert(chinese[key] && chinese[key] !== key, key);
 });
 

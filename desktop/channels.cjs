@@ -8,7 +8,7 @@ const backend = new Set([
   "workspace.list", "workspace.save", "workspace.delete", "workspace.labels", "workspace.metrics", "workspace.export",
   "workspace.playground", "workspace.run-experiment", "workspace.evaluate",
   "harbor.settings", "harbor.doctor", "harbor.save-profile", "harbor.test-profile", "harbor.remove-profile",
-  "harbor.prepare-source", "harbor.preview", "harbor.start", "harbor.rerun", "harbor.list", "harbor.detail",
+  "harbor.prepare-source", "harbor.preview", "harbor.discard-preview", "harbor.start", "harbor.rerun", "harbor.list", "harbor.detail",
   "harbor.cancel", "harbor.artifact", "harbor.retry-cleanup",
   "topics.list", "topics.estimate", "topics.save", "topics.change", "topics.delete", "topics.result", "topics.history"
 ]);

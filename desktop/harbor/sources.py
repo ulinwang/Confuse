@@ -9,13 +9,6 @@ import stat
 import tomllib
 from urllib.parse import urlsplit
 
-from harbor.models.job.config import DatasetConfig
-from harbor.models.task.id import GitTaskId, LocalTaskId, PackageTaskId
-from harbor.models.task.task import Task
-from harbor.models.trial.config import TaskConfig
-from harbor.tasks.client import TaskClient
-import yaml
-
 DATASET = re.compile(r"(?P<name>[a-zA-Z0-9][\w.-]*(?:/[a-zA-Z0-9][\w.-]*)?)(?:@(?P<ref>[a-zA-Z0-9][\w.:-]*))?\Z", re.ASCII)
 COMPOSE_KEYS = {"services", "name"}
 SERVICE_KEYS = {
@@ -26,6 +19,7 @@ SERVICE_KEYS = {
 BUILD_KEYS = {"context", "dockerfile", "target", "args", "platforms"}
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILES = 30_000
+CHECKSUM_VERSION = 2
 
 
 def portable(name):
@@ -40,7 +34,7 @@ def write_json(path, value):
     tmp.replace(path)
 
 
-def entries(path):
+def entries(path, include_directories):
     count = size = 0
     for root, folders, files in os.walk(path, followlinks=False):
         folders.sort()
@@ -51,6 +45,11 @@ def entries(path):
                 raise ValueError("Tasks cannot contain symlinks or special files")
             if folder == ".git":
                 folders.remove(folder)
+            elif include_directories:
+                count += 1
+                if count > MAX_FILES:
+                    raise ValueError("The task snapshot exceeds Confuse's size limit")
+                yield entry, None
         for filename in sorted(files):
             entry = directory / filename
             info = entry.lstat()
@@ -65,18 +64,30 @@ def entries(path):
             yield entry, info.st_size
 
 
-def snapshot(path, destination=None):
+def snapshot(path, destination=None, *, version=CHECKSUM_VERSION):
     if path.is_symlink() or not path.is_dir():
         raise ValueError("Choose a regular task directory")
+    if version not in (1, CHECKSUM_VERSION):
+        raise ValueError("Unsupported Harbor snapshot checksum")
+    if destination is not None:
+        destination.mkdir(parents=True, exist_ok=True)
+    include_directories = version == CHECKSUM_VERSION
     digest = hashlib.sha256()
-    for entry, size in entries(path):
+    for entry, size in entries(path, include_directories):
         rel = entry.relative_to(path)
         name = rel.as_posix().encode("utf-8")
+        if size is None:
+            digest.update(b"D" + len(name).to_bytes(4, "big") + name)
+            if destination is not None:
+                (destination / rel).mkdir(exist_ok=True)
+            continue
         with open(entry, "rb", opener=no_follow) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size != size:
                 raise ValueError("The selected task changed while being copied")
             executable = info.st_mode & 0o111
+            if include_directories:
+                digest.update(b"F")
             digest.update(len(name).to_bytes(4, "big") + name + size.to_bytes(8, "big"))
             digest.update(executable.to_bytes(2, "big"))
             if destination is not None:
@@ -113,6 +124,8 @@ def contained_path(base, value):
 
 
 def validate_compose(path):
+    import yaml
+
     raw = path.read_text()
     if len(raw) > 131_072 or "${" in raw:
         raise ValueError("Compose interpolation and external configuration are unavailable")
@@ -150,6 +163,8 @@ def validate_compose(path):
 
 
 def validate_task(path, name):
+    from harbor.models.task.task import Task
+
     if not Task.is_valid_dir(path):
         raise ValueError(f"{name} is missing required Harbor task files")
     raw = (path / "task.toml").read_bytes()
@@ -208,6 +223,10 @@ def public_manifest(manifest):
 
 
 async def prepare(data, root, bundled_smoke):
+    from harbor.models.job.config import DatasetConfig
+    from harbor.models.task.id import GitTaskId, LocalTaskId, PackageTaskId
+    from harbor.models.task.task import Task
+
     kind = data["kind"]
     if kind == "registry":
         dataset = data["dataset"]
@@ -249,6 +268,9 @@ async def prepare(data, root, bundled_smoke):
 
 
 async def materialize(preview, source, selected):
+    from harbor.models.trial.config import TaskConfig
+    from harbor.tasks.client import TaskClient
+
     manifest = json.loads((source / "source.json").read_text())
     by_name = {item["name"]: item for item in manifest["tasks"]}
     if not all(name in by_name for name in selected):
@@ -275,6 +297,7 @@ async def materialize(preview, source, selected):
         records.append(record)
     if cache.exists():
         shutil.rmtree(cache)
-    result = {"label": manifest["label"], "revision": manifest["revision"], "kind": manifest["kind"], "tasks": records}
+    result = {"label": manifest["label"], "revision": manifest["revision"], "kind": manifest["kind"],
+              "checksumVersion": CHECKSUM_VERSION, "tasks": records}
     write_json(preview / "manifest.json", result)
     return result

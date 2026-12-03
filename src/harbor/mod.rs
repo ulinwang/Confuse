@@ -1,8 +1,10 @@
 mod profiles;
 mod results;
+#[cfg(test)]
+mod tests;
 
 use crate::{
-    model::{iso, now_ns},
+    model::{iso, now_ns, stable_id},
     store::Store,
 };
 use anyhow::{Context, Result, bail};
@@ -13,6 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
+    io::ErrorKind,
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -59,7 +62,6 @@ struct State {
     home: PathBuf,
     stopping: AtomicBool,
     active: Mutex<HashMap<(String, String), Active>>,
-    pub mutations: tokio::sync::Mutex<()>,
 }
 
 struct Active {
@@ -86,6 +88,16 @@ struct Spec {
     source: String,
     revision: Option<String>,
     parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_fingerprint: Option<String>,
+}
+
+fn key_fingerprint(id: &str, keys: &Secrets) -> String {
+    let mut parts = vec!["harbor-result-redaction-v1", id];
+    for (name, key) in keys {
+        parts.extend([name.as_str(), key.as_str()]);
+    }
+    stable_id(&parts, 32)
 }
 
 struct Run {
@@ -162,6 +174,30 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn remove_directory(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+fn try_file_lease(path: &Path) -> Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == ErrorKind::WouldBlock {
+        return Ok(None);
+    }
+    Err(error.into())
+}
+
 fn project_directory(root: &Path, project: &str) -> Result<PathBuf> {
     if project.is_empty()
         || project.len() > 160
@@ -188,7 +224,7 @@ impl Harbor {
             )?;
             Ok(())
         })?;
-        Ok(Self {
+        let harbor = Self {
             state: Arc::new(State {
                 store,
                 runtime,
@@ -196,9 +232,11 @@ impl Harbor {
                 home,
                 stopping: AtomicBool::new(false),
                 active: Mutex::new(HashMap::new()),
-                mutations: tokio::sync::Mutex::new(()),
             }),
-        })
+        };
+        // Established runs own their snapshots. Wizard previews expire with the desktop session.
+        let _ = harbor.discard_all_previews()?;
+        Ok(harbor)
     }
 
     pub(crate) async fn handle(&self, channel: &str, data: &Value) -> Result<Value> {
@@ -206,15 +244,7 @@ impl Harbor {
             bail!("Confuse is closing")
         }
         let project = field(data, "project", 160)?;
-        if !self
-            .state
-            .store
-            .projects()?
-            .iter()
-            .any(|item| item.id == project)
-        {
-            bail!("Project not found");
-        }
+        self.require_project(project)?;
         match channel {
             "harbor.settings" => self.settings(project),
             "harbor.doctor" => self.query("doctor", &json!({}), &Secrets::new(), 19).await,
@@ -232,6 +262,13 @@ impl Harbor {
             "harbor.prepare-source" => self.prepare_source(project, data, false).await,
             "harbor.prepare-local" => self.prepare_source(project, data, true).await,
             "harbor.preview" => self.preview(project, data).await,
+            "harbor.discard-preview" => {
+                let id = identifier(data, "id")?;
+                let _guard = self.state.store.lock_harbor().await;
+                self.require_project(project)?;
+                remove_directory(&self.project_root(project)?.join("previews").join(id))?;
+                Ok(json!(true))
+            }
             "harbor.start" | "harbor.rerun" => {
                 self.start(project, data, channel == "harbor.rerun").await
             }
@@ -258,6 +295,13 @@ impl Harbor {
             }
             _ => bail!("Unsupported Harbor action"),
         }
+    }
+
+    fn require_project(&self, project: &str) -> Result<()> {
+        if !self.state.store.has_project(project)? {
+            bail!("Project not found");
+        }
+        Ok(())
     }
 
     fn project_root(&self, project: &str) -> Result<PathBuf> {
@@ -302,7 +346,11 @@ impl Harbor {
                 _ => bail!("Choose a Harbor task source"),
             }
         };
-        private_dir(&root)?;
+        {
+            let _guard = self.state.store.lock_harbor().await;
+            self.require_project(project)?;
+            private_dir(&root)?;
+        }
         arguments["root"] = json!(root);
         let result = self
             .query("prepare-source", &arguments, &Secrets::new(), 70)
@@ -339,27 +387,60 @@ impl Harbor {
             bail!("Select between 1 and 64 unique tasks");
         }
         let id = Uuid::new_v4().to_string();
-        let preview = self.project_root(project)?.join("previews").join(&id);
-        private_dir(&preview)?;
-        let result = self
+        let (_lease, preview) = {
+            let _guard = self.state.store.lock_harbor().await;
+            self.require_project(project)?;
+            let root = self.project_root(project)?;
+            private_dir(&root)?;
+            let lease = try_file_lease(&root.join(".preview.lock"))?
+                .context("A Harbor snapshot is already being prepared for this project")?;
+            let storage = root.join("previews");
+            remove_directory(&storage)?;
+            private_dir(&storage)?;
+            let preview = tempfile::Builder::new()
+                .prefix(&id)
+                .rand_bytes(0)
+                .tempdir_in(storage)?;
+            (lease, preview)
+        };
+        let mut value = self
             .query(
                 "materialize",
-                &json!({"source":source,"preview":preview,"tasks":tasks}),
+                &json!({"source":source,"preview":preview.path(),"tasks":tasks}),
                 &Secrets::new(),
                 285,
             )
-            .await;
-        match result {
-            Ok(mut value) => {
-                value["id"] = json!(id);
-                value["bindings"] = json!(self.bound_providers(project, &value)?);
-                Ok(value)
-            }
-            Err(error) => {
-                let _ = fs::remove_dir_all(preview);
-                Err(error)
+            .await?;
+        let _guard = self.state.store.lock_harbor().await;
+        self.require_project(project)?;
+        value["id"] = json!(id);
+        value["bindings"] = json!(self.bound_providers(project, &value)?);
+        let _ = preview.keep();
+        Ok(value)
+    }
+
+    pub(crate) fn discard_all_previews(&self) -> Result<Option<tokio::task::JoinHandle<()>>> {
+        let retired = self.state.directory.join(".retired-previews");
+        for project in self.state.store.projects()? {
+            let directory = self.project_root(&project.id)?.join("previews");
+            if fs::symlink_metadata(&directory).is_ok() {
+                private_dir(&retired)?;
+                // Detach stale previews before accepting requests. Deleting a large tree can take longer.
+                if let Err(error) = fs::rename(&directory, retired.join(Uuid::new_v4().to_string()))
+                {
+                    eprintln!("Harbor could not retire a task preview: {error}");
+                }
             }
         }
+        Ok(retired.is_dir().then(|| {
+            tokio::task::spawn_blocking(move || {
+                for entry in fs::read_dir(retired).into_iter().flatten().flatten() {
+                    if let Err(error) = remove_directory(&entry.path()) {
+                        eprintln!("Harbor could not remove a task preview: {error}");
+                    }
+                }
+            })
+        }))
     }
 
     fn bound_providers(&self, project: &str, manifest: &Value) -> Result<Vec<String>> {
@@ -397,7 +478,8 @@ impl Harbor {
     }
 
     async fn start(&self, project: &str, data: &Value, rerun: bool) -> Result<Value> {
-        let _guard = self.state.mutations.lock().await;
+        let _guard = self.state.store.lock_harbor().await;
+        self.require_project(project)?;
         let request = identifier(data, "requestId")?;
         if let Some(id) = self.state.store.access(|conn| {
             Ok(conn
@@ -436,6 +518,7 @@ impl Harbor {
                 source: String::new(),
                 revision: None,
                 parent: None,
+                key_fingerprint: None,
             };
             (field(data, "name", 180)?.to_owned(), source, spec)
         };
@@ -523,6 +606,7 @@ impl Harbor {
             bail!("Confuse is closing")
         }
         let id = Uuid::new_v4().to_string();
+        spec.key_fingerprint = Some(key_fingerprint(&id, &keys));
         let root = self.run_root(project, &id)?;
         private_dir(&root)?;
         let destination = root.join("snapshot");
@@ -666,20 +750,26 @@ impl Harbor {
             ),
             Err(error) => ("failed", Some(results::redact(&error.to_string(), &keys))),
         };
-        let release = if has_receipts(&root) {
-            self.query("cleanup", &json!({"root":root}), &keys, 24)
-                .await
-                .is_ok()
-        } else {
-            true
-        };
-        let sealed = results::seal(&root, &keys).is_ok();
-        let _guard = self.state.mutations.lock().await;
+        let release = self.release_sandboxes(&root, &keys).await.is_ok();
+        let sealed = tokio::task::spawn_blocking(move || results::seal(&root, Some(&keys)))
+            .await
+            .is_ok_and(|result| result.is_ok());
+        let _guard = self.state.store.lock_harbor().await;
         let error = error.or_else(|| {
             (!sealed).then_some("Harbor could not prepare run results for export".to_owned())
         });
         let _ = self.update(&project, &id, status, error.as_deref(), !release || !sealed);
         self.state.active.lock().unwrap().remove(&(project, id));
+    }
+
+    async fn release_sandboxes(&self, root: &Path, keys: &Secrets) -> Result<()> {
+        if results::has_receipts(root)? {
+            let mut credentials = keys.clone();
+            credentials.remove("CONFUSE_MODEL_KEY");
+            self.query("cleanup", &json!({"root":root}), &credentials, 24)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn run_process(
@@ -758,7 +848,7 @@ impl Harbor {
         self.state.stopping.store(true, Ordering::Relaxed);
         // Serialize with a start in progress so its supervisor gets this signal too.
         {
-            let _guard = self.state.mutations.lock().await;
+            let _guard = self.state.store.lock_harbor().await;
             for active in self.state.active.lock().unwrap().values() {
                 if active.signal.borrow().is_none() {
                     let _ = active.signal.send(Some(Stop::Interrupt));
@@ -870,6 +960,7 @@ impl Harbor {
                 view["trials"] = json!(results::public_trials(&root, &keys));
             }
             view["canExport"] = json!(root.join("sealed").is_file());
+            view["outputDiscarded"] = json!(root.join("public/.output-discarded").is_file());
             if let Ok(manifest) = results::raw_json(&root, Path::new("snapshot/manifest.json")) {
                 view["snapshot"] = manifest;
             }
@@ -898,15 +989,22 @@ impl Harbor {
         tokio::spawn(async move {
             let rows = instance.state.store.access(|conn| {
                 let mut stmt =
-                    conn.prepare("SELECT project,id FROM harbor_runs WHERE cleanup_pending=1")?;
+                    conn.prepare("SELECT project,id,cleanup_pending FROM harbor_runs ORDER BY cleanup_pending DESC")?;
                 Ok(stmt
                     .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()?)
             });
             if let Ok(rows) = rows {
-                for (project, id) in rows {
+                for (project, id, pending) in rows {
+                    if !pending
+                        && !instance.run_root(&project, &id).is_ok_and(|root| {
+                            root.join("sealed").is_file() && results::has_raw_output(&root)
+                        })
+                    {
+                        continue;
+                    }
                     let mut attempts = 0;
                     while instance
                         .retry_cleanup(&project, &id)
@@ -927,56 +1025,87 @@ impl Harbor {
     }
 
     async fn retry_cleanup(&self, project: &str, id: &str) -> Result<Value> {
-        let _guard = self.state.mutations.lock().await;
+        let _guard = self.state.store.lock_harbor().await;
         let run = self.run(project, id)?;
-        if !run.cleanup_pending {
+        let root = self.run_root(project, id)?;
+        if !run.cleanup_pending
+            && !(root.join("sealed").is_file() && results::has_raw_output(&root))
+        {
             return Ok(json!(true));
         }
         if self.keys_for(project, id).is_some() {
             bail!("This run is still active")
         }
-        let root = self.run_root(project, id)?;
-        let _lease = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(root.join(".running.lock"))?;
-        if unsafe { libc::flock(_lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            bail!("The interrupted Harbor worker is still exiting. Retry sandbox cleanup shortly.");
-        }
-        let needs_seal = !root.join("sealed").is_file();
-        let receipts = has_receipts(&root);
-        let mut keys = Secrets::new();
-        if (needs_seal || receipts)
-            && let Some(profile) = &run.spec.profile
+        let _lease = try_file_lease(&root.join(".running.lock"))?.context(
+            "The interrupted Harbor worker is still exiting. Retry sandbox cleanup shortly.",
+        )?;
+        let needs_archive = !results::archive_prepared(&root);
+        let receipts = results::has_receipts(&root)?;
+        let sandbox_keys = if let Some(profile) = &run.spec.profile
+            && (receipts || needs_archive)
         {
             let (owner, profile) = (project.to_owned(), profile.clone());
-            keys =
-                tokio::task::spawn_blocking(move || profiles::get_keys(&owner, &profile)).await??;
-        }
-        if needs_seal && let Some(model) = &run.spec.model {
+            tokio::task::spawn_blocking(move || profiles::get_keys(&owner, &profile)).await?
+        } else {
+            Ok(Secrets::new())
+        };
+        // Release receipts using the sandbox profile even when the model connection is gone.
+        let (release, keys) = match sandbox_keys {
+            Ok(keys) => {
+                let release = self.release_sandboxes(&root, &keys).await;
+                let keys = if needs_archive {
+                    self.recovery_redaction_keys(project, &run, keys).await.ok()
+                } else {
+                    None
+                };
+                (release, keys)
+            }
+            Err(error) => (if receipts { Err(error) } else { Ok(()) }, None),
+        };
+        let seal = tokio::task::spawn_blocking(move || results::seal(&root, keys.as_ref())).await?;
+        self.update(
+            project,
+            id,
+            &run.status,
+            run.error.as_deref(),
+            release.is_err() || seal.is_err(),
+        )?;
+        release?;
+        seal?;
+        Ok(json!(true))
+    }
+
+    async fn recovery_redaction_keys(
+        &self,
+        project: &str,
+        run: &Run,
+        mut keys: Secrets,
+    ) -> Result<Secrets> {
+        if let Some(model) = run
+            .spec
+            .model
+            .as_ref()
+            .filter(|model| model["hasKey"] == true)
+        {
+            // Legacy runs cannot prove whether a model credential was rotated since launch.
+            if run.spec.key_fingerprint.is_none() {
+                bail!("The original model credential cannot be verified");
+            }
             let provider = self
                 .state
                 .store
                 .provider(project, field(model, "id", 160)?)?;
-            let (current, secret) = provider.harbor_config(project, &run.spec.agent).await?;
-            if current != *model {
-                bail!("Restore the run's model connection to recover artifacts")
-            }
+            let (_, secret) = provider.harbor_config(project, &run.spec.agent).await?;
             if let Some(secret) = secret {
                 keys.insert("CONFUSE_MODEL_KEY".to_owned(), secret);
             }
         }
-        if receipts {
-            self.query("cleanup", &json!({"root":root}), &keys, 24)
-                .await?;
+        if let Some(expected) = &run.spec.key_fingerprint
+            && *expected != key_fingerprint(&run.id, &keys)
+        {
+            bail!("The original Harbor credentials cannot be verified");
         }
-        if needs_seal {
-            results::seal(&root, &keys)?;
-        }
-        self.update(project, id, &run.status, run.error.as_deref(), false)?;
-        Ok(json!(true))
+        Ok(keys)
     }
 }
 
@@ -1014,27 +1143,6 @@ fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn has_receipts(root: &Path) -> bool {
-    fs::read_dir(root.join("job"))
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .any(|trial| {
-            fs::read_dir(trial.path())
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|entry| {
-                    entry.file_name().to_str().is_some_and(|name| {
-                        name.starts_with(".confuse-") && name.ends_with(".json")
-                    })
-                })
-        })
-}
-
 impl Stop {
     fn status(self) -> &'static str {
         match self {
@@ -1064,7 +1172,7 @@ async fn stop_child(child: &mut Child) {
 pub(crate) fn remove_project(store: &Store, project: &str) -> Result<()> {
     let database = store.access(|conn| {
         let pending: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harbor_runs WHERE project=?1 AND (cleanup_pending=1 OR status='queued'))",
+            "SELECT EXISTS(SELECT 1 FROM harbor_runs WHERE project=?1 AND (cleanup_pending=1 OR status IN ('queued','running','canceling')))",
             [project], |row| row.get(0),
         )?;
         if pending { bail!("Finish Harbor runs and release their sandboxes before deleting this project"); }
@@ -1073,10 +1181,7 @@ pub(crate) fn remove_project(store: &Store, project: &str) -> Result<()> {
     profiles::remove_project_keys(store, project)?;
     if let Some(root) = database.as_deref().and_then(Path::parent) {
         let folder = project_directory(&root.join("Harbor"), project)?;
-        match fs::remove_dir_all(folder) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            result => result?,
-        }
+        remove_directory(&folder)?;
     }
     Ok(())
 }

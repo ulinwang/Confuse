@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -92,7 +93,7 @@ async def execute(root):
     tasks = []
     for entry in manifest["tasks"]:
         task = source / "tasks" / entry["name"]
-        if snapshot(task) != entry["checksum"]:
+        if snapshot(task, version=manifest.get("checksumVersion", 1)) != entry["checksum"]:
             raise ValueError("The saved task snapshot changed")
         tasks.append(TaskConfig(path=task, source=manifest["label"]))
     provider = spec["provider"]
@@ -122,24 +123,27 @@ async def execute(root):
 async def cleanup(root):
     from owned import cleanup_owned
     spec = json.loads((root / "spec.json").read_text())
-    for folder in (root / "job").glob("*"):
+    job = root / "job"
+    if job.is_symlink():
+        raise ValueError("Invalid Harbor output directory")
+    for folder in job.glob("*"):
         if not folder.is_dir() or folder.is_symlink():
             continue
         for receipt in folder.glob(".confuse-*.json"):
-            if receipt.is_symlink():
+            domestic = receipt.name == ".confuse-sandbox.json"
+            owned = re.fullmatch(r"\.confuse-owned-[a-fA-F0-9]{24}\.json", receipt.name)
+            if receipt.is_symlink() or not receipt.is_file() or not (domestic or owned):
                 continue
             info = json.loads(receipt.read_text())
-            if receipt.name == ".confuse-sandbox.json":
+            if domestic:
                 if info["profile"] != spec.get("profile"):
                     raise ValueError("Domestic sandbox receipt does not match the run")
                 from domestic import worker
                 await worker(info["profile"], op="stop", sandbox=info["id"])
-            elif receipt.name.startswith(".confuse-owned-"):
+            else:
                 if info["provider"] != spec["provider"]:
                     raise ValueError("Sandbox receipt does not match the run")
                 await cleanup_owned(info["provider"], info["id"])
-            else:
-                continue
             receipt.unlink(missing_ok=True)
     return True
 

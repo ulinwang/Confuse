@@ -56,6 +56,7 @@ export type Run = {
   id: string; name: string; status: Status; agent: Agent; provider: Provider; model?: string;
   source: string; revision?: string; parent?: string; taskCount: number; attempts: number; concurrency: number;
   createdAt: string; updatedAt: string; cleanupPending: boolean; error?: string; canExport?: boolean;
+  outputDiscarded?: boolean;
   trials?: Trial[]; snapshot?: Preview;
   result?: {
     n_total_trials: number; started_at?: string; finished_at?: string;

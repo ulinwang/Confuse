@@ -3,9 +3,9 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::OpenOptionsExt,
@@ -343,12 +343,114 @@ fn text_file(root: &Path, path: &Path, keys: &Secrets, json_only: bool) -> Resul
     })
 }
 
-pub(super) fn seal(root: &Path, keys: &Secrets) -> Result<()> {
-    if root.join("sealed").is_file() {
-        return Ok(());
+pub(super) fn archive_prepared(root: &Path) -> bool {
+    root.join("sealed").is_file() || root.join(".archive-ready").is_file()
+}
+
+pub(super) fn has_raw_output(root: &Path) -> bool {
+    ["runner.log", "job"]
+        .iter()
+        .any(|name| fs::symlink_metadata(root.join(name)).is_ok())
+}
+
+fn receipt_name(name: &OsStr) -> bool {
+    name == ".confuse-sandbox.json"
+        || name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".confuse-owned-")?.strip_suffix(".json"))
+            .is_some_and(|digest| {
+                digest.len() == 24 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
+pub(super) fn has_receipts(root: &Path) -> Result<bool> {
+    let job = root.join("job");
+    match fs::symlink_metadata(&job) {
+        Ok(info) if !info.is_dir() => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        result => {
+            result?;
+        }
     }
-    let public = root.join("public");
-    fs::create_dir_all(&public)?;
+    for trial in fs::read_dir(job)? {
+        let trial = trial?;
+        if trial.file_type()?.is_dir() {
+            for entry in fs::read_dir(trial.path())? {
+                let entry = entry?;
+                if receipt_name(&entry.file_name()) && entry.file_type()?.is_file() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn missing_ok(result: std::io::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+fn remove_output(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(info) if info.is_dir() => missing_ok(fs::remove_dir_all(path)),
+        Ok(_) => missing_ok(fs::remove_file(path)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn discard_raw_output(root: &Path) -> Result<()> {
+    remove_output(&root.join("runner.log"))?;
+    let job = root.join("job");
+    if !has_receipts(root)? {
+        return remove_output(&job);
+    }
+    for trial in fs::read_dir(&job)? {
+        let trial = trial?;
+        if !trial.file_type()?.is_dir() {
+            remove_output(&trial.path())?;
+            continue;
+        }
+        let mut keep = false;
+        for entry in fs::read_dir(trial.path())? {
+            let entry = entry?;
+            // Harbor writes these receipts at the trial root, outside the guest's mounts.
+            if receipt_name(&entry.file_name()) && entry.file_type()?.is_file() {
+                keep = true;
+            } else {
+                remove_output(&entry.path())?;
+            }
+        }
+        if !keep {
+            missing_ok(fs::remove_dir(trial.path()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn seal(root: &Path, keys: Option<&Secrets>) -> Result<()> {
+    if !archive_prepared(root) {
+        let public = root.join("public");
+        remove_output(&public)?;
+        fs::create_dir(&public)?;
+        if let Some(keys) = keys {
+            write_archive(root, &public, keys)?;
+        } else {
+            fs::write(public.join(".output-discarded"), [])?;
+        }
+        // A retry can finish purging raw files after the safe archive is complete.
+        fs::write(root.join(".archive-ready"), [])?;
+    }
+    discard_raw_output(root)?;
+    fs::write(root.join("sealed"), [])?;
+    missing_ok(fs::remove_file(root.join(".archive-ready")))?;
+    Ok(())
+}
+
+fn write_archive(root: &Path, public: &Path, keys: &Secrets) -> Result<()> {
     fs::write(
         public.join("result.json"),
         serde_json::to_vec(&job_result(root, keys))?,
@@ -376,8 +478,6 @@ pub(super) fn seal(root: &Path, keys: &Secrets) -> Result<()> {
         list.push(row);
     }
     fs::write(public.join("trials.json"), serde_json::to_vec(&list)?)?;
-    fs::write(root.join("sealed"), [])?;
-    let _ = fs::remove_file(root.join("runner.log"));
     Ok(())
 }
 
@@ -455,6 +555,86 @@ mod tests {
             "[REDACTED] and [REDACTED]"
         );
         assert!(csv(&[json!({"task":"  =SUM(A1)"})]).contains("'  =SUM"));
+        Ok(())
+    }
+
+    #[test]
+    fn seal_retires_raw_outputs_and_keeps_the_redacted_archive_and_receipt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let trial = root.join("job/trial");
+        let keys = Secrets::from([("CONFUSE_MODEL_KEY".into(), "fixture-secret".into())]);
+        fs::create_dir_all(trial.join("agent"))?;
+        fs::create_dir_all(trial.join("verifier"))?;
+        fs::write(root.join("runner.log"), "runner fixture-secret")?;
+        fs::write(trial.join("agent/agent.log"), "agent fixture-secret")?;
+        fs::write(trial.join("verifier/stdout.txt"), "verifier fixture-secret")?;
+        fs::write(trial.join("agent/binary-output"), b"\0fixture-secret")?;
+        fs::write(
+            trial.join("result.json"),
+            r#"{"task_name":"test","exception_info":{"exception_message":"fixture-secret"}}"#,
+        )?;
+        fs::write(trial.join(".confuse-arbitrary.json"), "fixture-secret")?;
+        let receipt = trial.join(".confuse-sandbox.json");
+        fs::write(
+            &receipt,
+            r#"{"id":"sandbox-1","profile":{"provider":"aliyun"}}"#,
+        )?;
+        let outside = tempfile::NamedTempFile::new()?;
+        std::os::unix::fs::symlink(outside.path(), trial.join("untrusted-link"))?;
+
+        seal(root, Some(&keys))?;
+        assert!(root.join("sealed").is_file());
+        assert!(!root.join("runner.log").exists());
+        assert!(outside.path().exists());
+        assert_eq!(
+            fs::read_dir(&trial)?
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&receipt),
+        );
+        let no_keys = Secrets::new();
+        assert_eq!(
+            artifact(root, None, "run", &no_keys)?["text"],
+            "runner [REDACTED]"
+        );
+        assert_eq!(
+            artifact(root, Some("trial"), "agent", &no_keys)?["entries"][0]["text"],
+            "agent [REDACTED]"
+        );
+        assert_eq!(
+            artifact(root, Some("trial"), "verifier", &no_keys)?["entries"][0]["text"],
+            "verifier [REDACTED]"
+        );
+        assert_eq!(public_trials(root, &no_keys)[0]["error"], "[REDACTED]");
+
+        fs::remove_file(receipt)?;
+        seal(root, None)?;
+        assert!(!root.join("job").exists());
+        assert_eq!(public_trials(root, &no_keys)[0]["error"], "[REDACTED]");
+        Ok(())
+    }
+
+    #[test]
+    fn a_seal_retry_keeps_the_archive_if_purging_was_interrupted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("public"))?;
+        fs::write(root.join("runner.log"), "raw credential")?;
+        write_archive(
+            root,
+            &root.join("public"),
+            &Secrets::from([("KEY".into(), "raw credential".into())]),
+        )?;
+        fs::write(root.join(".archive-ready"), [])?;
+
+        seal(root, None)?;
+        assert!(!root.join("runner.log").exists());
+        assert!(!root.join("public/.output-discarded").exists());
+        assert_eq!(
+            artifact(root, None, "run", &Secrets::new())?["text"],
+            "[REDACTED]"
+        );
         Ok(())
     }
 }

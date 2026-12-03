@@ -174,6 +174,9 @@ async fn serve(
     }
     harbor.shutdown().await;
     harbor_requests.shutdown().await;
+    if let Ok(Some(cleanup)) = harbor.discard_all_previews() {
+        let _ = cleanup.await;
+    }
     for (_, stream) in streams {
         stream.abort();
     }

@@ -157,7 +157,8 @@ impl Harbor {
         provider: &str,
         data: &Value,
     ) -> Result<Value> {
-        let _guard = self.state.mutations.lock().await;
+        let _guard = self.state.store.lock_harbor().await;
+        self.require_project(project)?;
         self.ensure_profile_unused(project, provider)?;
         let next = parse_profile(provider, data)?;
         let updates = parse_keys(provider, &data["secrets"])?;
@@ -233,7 +234,8 @@ impl Harbor {
     }
 
     pub(super) async fn remove_profile(&self, project: &str, provider: &str) -> Result<Value> {
-        let _guard = self.state.mutations.lock().await;
+        let _guard = self.state.store.lock_harbor().await;
+        self.require_project(project)?;
         self.ensure_profile_unused(project, provider)?;
         let Some(profile) = lookup(&self.state.store, project, provider)? else {
             return Ok(json!(false));
