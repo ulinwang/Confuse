@@ -156,10 +156,10 @@ function TrialTable({ run, root }: { run: Run; root: string }) {
     { accessorKey: "task", header: t("Task"), isFlexWidth: true, cell: ({ row }) =>
       <Link href={root + "/" + run.id + "/trials/" + encodeURIComponent(row.original.id) + suffix}
         className="block truncate font-medium underline-offset-4 hover:underline">
-        {row.original.task}<span className="ml-1 text-muted-foreground text-xs">{row.original.id.split("__").at(-1)}</span>
+        {row.original.task}<span className="ml-1 text-muted-foreground text-xs">{row.original.id.slice(-8)}</span>
       </Link> },
     { accessorKey: "status", header: t("Status"), size: 100, cell: ({ row }) =>
-      <RunStatus value={row.original.status === "running" && !isActive(run.status) ? run.status : row.original.status} /> },
+      <RunStatus value={row.original.status} /> },
     { accessorKey: "rewards", header: t("Rewards"), size: 160, cell: ({ row }) => rewardText(row.original.rewards, number) },
     { id: "duration", accessorKey: "startedAt", header: t("Duration"), size: 100, cell: ({ row }) =>
       duration(row.original.startedAt, row.original.finishedAt ?? (!isActive(run.status) ? run.updatedAt : undefined)) },
@@ -265,7 +265,7 @@ export function HarborTrial() {
     <HarborPage title={trial.task} trail={[{ name: "Harbor", href: back }, { name: run.name, href: runHref }, { name: trial.task }]}>
       <Card>
         <CardHeader><div className="flex flex-wrap items-center gap-2">
-          <RunStatus value={trial.status === "running" && !active ? run.status : trial.status} />
+          <RunStatus value={trial.status} />
           <code className="text-muted-foreground break-all text-xs">{trial.id}</code></div></CardHeader>
         <CardContent><Facts rows={[
           [t("Started at"), date(trial.startedAt)], [t("Finished at"), date(trial.finishedAt)],

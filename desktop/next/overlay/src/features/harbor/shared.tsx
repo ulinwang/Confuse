@@ -198,10 +198,17 @@ export function useRunFormat() {
   const cost = (value: number | null | undefined) => value == null ? "—" : new Intl.NumberFormat(locale, {
     style: "currency", currency: "USD", maximumFractionDigits: 6,
   }).format(value);
-  const date = (value?: string) => value ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
+  const date = (value?: string) => {
+    const timestamp = value ? Date.parse(value) : NaN;
+    return Number.isFinite(timestamp)
+      ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(timestamp)
+      : "—";
+  };
   const duration = (start?: string, end?: string) => {
     if (!start) return "—";
-    const seconds = Math.max(0, Math.round(((end ? Date.parse(end) : Date.now()) - Date.parse(start)) / 1_000));
+    const elapsed = (end ? Date.parse(end) : Date.now()) - Date.parse(start);
+    if (!Number.isFinite(elapsed)) return "—";
+    const seconds = Math.max(0, Math.round(elapsed / 1_000));
     return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
       .map(value => String(value).padStart(2, "0")).join(":");
   };

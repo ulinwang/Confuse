@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "packages"), str(ROOT)]
 sys.dont_write_bytecode = True
 
+from docker_env import docker_subprocess_env
+
 PACKAGE_VERSION = "0.27.0"
 TARBALL = "20261124"
 TELEMETRY_SETTINGS = {
@@ -30,7 +32,8 @@ os.environ.update(TELEMETRY_SETTINGS)
 
 
 def process(command, seconds=10):
-    return subprocess.run(command, capture_output=True, text=True, check=False, timeout=seconds)
+    return subprocess.run(command, env=docker_subprocess_env(), capture_output=True, text=True,
+                          check=False, timeout=seconds)
 
 
 def check_docker():
@@ -85,18 +88,20 @@ async def execute(root):
     from harbor.job import Job
     from harbor.models.job.config import JobConfig
     from harbor.models.trial.config import EnvironmentConfig, TaskConfig
-    from sources import snapshot
+    from sources import snapshot, validate_task_files
 
     spec = json.loads((root / "spec.json").read_text())
     source = root / "snapshot"
     manifest = json.loads((source / "manifest.json").read_text())
+    provider = spec["provider"]
     tasks = []
     for entry in manifest["tasks"]:
         task = source / "tasks" / entry["name"]
         if snapshot(task, version=manifest.get("checksumVersion", 1)) != entry["checksum"]:
             raise ValueError("The saved task snapshot changed")
+        if provider == "docker":
+            validate_task_files(task, entry["name"])
         tasks.append(TaskConfig(path=task, source=manifest["label"]))
-    provider = spec["provider"]
     profile = spec.get("profile")
     if provider == "docker" and check_docker() != "ready":
         raise ValueError("Start Docker Desktop and check Docker Compose")

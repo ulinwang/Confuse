@@ -7,6 +7,12 @@ CREATE TABLE IF NOT EXISTS harbor_profiles (
   verified_at TEXT,
   PRIMARY KEY(project,provider)
 );
+CREATE TABLE IF NOT EXISTS harbor_keychain_cleanup (
+  project TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  PRIMARY KEY(project,provider,generation)
+);
 CREATE TABLE IF NOT EXISTS harbor_runs (
   project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   id TEXT NOT NULL,

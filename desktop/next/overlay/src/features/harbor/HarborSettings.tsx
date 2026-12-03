@@ -44,9 +44,13 @@ function ProfileCard({ profile, project, refresh }: { profile: Profile; project:
     setBusy(name);
     try {
       if (name === "save") {
-        await invoke("harbor.save-profile", { project, provider, region, template, secrets });
+        const result = await invoke<{ cleanupPending?: boolean }>("harbor.save-profile", { project, provider, region, template, secrets });
         setSecrets({});
-        toast.success(t("Sandbox credentials saved"));
+        if (result.cleanupPending) {
+          toast.warning(t("Sandbox credentials saved. Older Keychain entries are pending cleanup."));
+        } else {
+          toast.success(t("Sandbox credentials saved"));
+        }
       } else if (name === "test") {
         await invoke("harbor.test-profile", { project, provider });
         toast.success(t("Sandbox credentials verified"));

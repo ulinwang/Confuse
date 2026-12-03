@@ -288,7 +288,7 @@ impl Harbor {
                 let root = self.run_root(project, &run.id)?;
                 let export = match data["format"].as_str() {
                     Some("json") => serde_json::to_string_pretty(&self.detail(project, &run))?,
-                    Some("csv") => results::csv(&results::public_trials(&root, &keys)),
+                    Some("csv") => results::csv(&results::public_trials(&root, &keys, &run.status)),
                     _ => bail!("Unknown Harbor export format"),
                 };
                 Ok(json!(export))
@@ -751,7 +751,7 @@ impl Harbor {
             Err(error) => ("failed", Some(results::redact(&error.to_string(), &keys))),
         };
         let release = self.release_sandboxes(&root, &keys).await.is_ok();
-        let sealed = tokio::task::spawn_blocking(move || results::seal(&root, Some(&keys)))
+        let sealed = tokio::task::spawn_blocking(move || results::seal(&root, Some(&keys), status))
             .await
             .is_ok_and(|result| result.is_ok());
         let _guard = self.state.store.lock_harbor().await;
@@ -865,6 +865,7 @@ impl Harbor {
 
     pub(crate) async fn purge_keys(&self) -> Result<()> {
         self.shutdown().await;
+        let _guard = self.state.store.lock_harbor().await;
         let projects = self.state.store.projects()?;
         for project in &projects {
             let rows = self.state.store.access(|conn| {
@@ -878,6 +879,10 @@ impl Harbor {
                 self.state.stopping.store(false, Ordering::Relaxed);
                 bail!("Release pending Harbor sandboxes before uninstalling Confuse");
             }
+        }
+        if let Err(error) = profiles::retry_keychain_cleanup(&self.state.store, None, None) {
+            self.state.stopping.store(false, Ordering::Relaxed);
+            return Err(error);
         }
         for project in &projects {
             if let Err(error) = profiles::remove_project_keys(&self.state.store, &project.id) {
@@ -957,7 +962,7 @@ impl Harbor {
                 .keys_for(project, &run.id)
                 .or_else(|| root.join("sealed").is_file().then(Secrets::new));
             if let Some(keys) = keys {
-                view["trials"] = json!(results::public_trials(&root, &keys));
+                view["trials"] = json!(results::public_trials(&root, &keys, &run.status));
             }
             view["canExport"] = json!(root.join("sealed").is_file());
             view["outputDiscarded"] = json!(root.join("public/.output-discarded").is_file());
@@ -985,6 +990,15 @@ impl Harbor {
     }
 
     pub(crate) fn recover(&self) {
+        let store = self.state.store.clone();
+        tokio::spawn(async move {
+            let _guard = store.lock_harbor().await;
+            let cleanup = store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                profiles::retry_keychain_cleanup(&cleanup, None, None)
+            })
+            .await;
+        });
         let instance = self.clone();
         tokio::spawn(async move {
             let rows = instance.state.store.access(|conn| {
@@ -1062,7 +1076,10 @@ impl Harbor {
             }
             Err(error) => (if receipts { Err(error) } else { Ok(()) }, None),
         };
-        let seal = tokio::task::spawn_blocking(move || results::seal(&root, keys.as_ref())).await?;
+        let status = run.status.clone();
+        let seal =
+            tokio::task::spawn_blocking(move || results::seal(&root, keys.as_ref(), &status))
+                .await?;
         self.update(
             project,
             id,

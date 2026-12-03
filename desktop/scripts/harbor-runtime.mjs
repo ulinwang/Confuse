@@ -9,7 +9,7 @@ const source = path.join(desktop, "harbor");
 const build = path.join(desktop, "build");
 const asset = "cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only_stripped.tar.gz";
 const archiveSha = "9d6d9d0d85feda3f9cb4eb3e048f0fed21ed280feda087927eaa4fbc7124826f";
-const files = ["runner.py", "sources.py", "domestic.py", "domestic_worker.py", "owned.py", "LICENSE", "NOTICE.md", "runtime.lock", "compat.lock"];
+const files = ["runner.py", "sources.py", "docker_env.py", "domestic.py", "domestic_worker.py", "owned.py", "LICENSE", "NOTICE.md", "runtime.lock", "compat.lock"];
 const digest = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 
 export function prepareHarborRuntime() {

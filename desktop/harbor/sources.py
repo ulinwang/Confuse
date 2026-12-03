@@ -17,6 +17,8 @@ SERVICE_KEYS = {
     "cpus", "mem_limit", "shm_size", "platform", "deploy", "stop_grace_period",
 }
 BUILD_KEYS = {"context", "dockerfile", "target", "args", "platforms"}
+COMPOSE_FILES = {"docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml"}
+COMPOSE_DOLLARS = re.compile(r"\$\$|\$(?=[{A-Za-z_])")
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILES = 30_000
 CHECKSUM_VERSION = 2
@@ -120,14 +122,23 @@ def transfer(stream, digest, output, remaining):
 
 def contained_path(base, value):
     path = Path(value)
-    return not path.is_absolute() and not ".." in path.parts and (base / path).resolve().is_relative_to(base)
+    return not path.is_absolute() and ".." not in path.parts and (base / path).resolve().is_relative_to(base.resolve())
+
+
+def has_compose_interpolation(value):
+    return any(match[0] == "$" for match in COMPOSE_DOLLARS.finditer(value))
 
 
 def validate_compose(path):
     import yaml
 
     raw = path.read_text()
-    if len(raw) > 131_072 or "${" in raw:
+    # Inspect decoded YAML scalars so escaped characters and aliases follow
+    # the same validation as ordinary values. Compose treats $$ as literal.
+    if len(raw) > 131_072 or any(
+        isinstance(token, yaml.ScalarToken) and has_compose_interpolation(token.value)
+        for token in yaml.scan(raw)
+    ):
         raise ValueError("Compose interpolation and external configuration are unavailable")
     spec = yaml.safe_load(raw)
     if not isinstance(spec, dict) or set(spec) - COMPOSE_KEYS:
@@ -162,6 +173,14 @@ def validate_compose(path):
             raise ValueError("Compose deployment configuration is unavailable in Confuse")
 
 
+def validate_task_files(path, name):
+    for item in path.rglob("*"):
+        if item.name == ".env":
+            raise ValueError(f"{name} includes a .env file")
+        if item.name in COMPOSE_FILES:
+            validate_compose(item)
+
+
 def validate_task(path, name):
     from harbor.models.task.task import Task
 
@@ -188,16 +207,11 @@ def validate_task(path, name):
             raise ValueError(f"{name} requests environment variables from the host")
         if phase.get("skills_dir") and not contained_path(path, phase["skills_dir"]):
             raise ValueError(f"{name} uses a skill path outside its task")
-    for item in path.rglob("*"):
-        if item.name == ".env":
-            raise ValueError(f"{name} includes a .env file")
-        if item.name in {"docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml"}:
-            validate_compose(item)
+    validate_task_files(path, name)
     from harbor.models.task.config import TaskConfig as TaskDefinition
     task = TaskDefinition.model_validate(config)
     env = task.environment
-    compose = any((path / "environment" / filename).exists()
-                  for filename in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml"))
+    compose = any((path / "environment" / filename).exists() for filename in COMPOSE_FILES)
     separate = verifier.get("environment_mode") == "separate" or bool(verifier.get("environment"))
     network = env.network_mode.value
     compatible = (

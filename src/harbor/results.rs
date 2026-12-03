@@ -1,4 +1,5 @@
 use super::profiles::Secrets;
+use crate::model::stable_id;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -121,21 +122,23 @@ pub(super) fn job_result(root: &Path, keys: &Secrets) -> Value {
         return value;
     }
     let stats = &value["stats"];
-    sanitized(
-        json!({
-            "n_total_trials":value["n_total_trials"],
-            "started_at":value["started_at"],
-            "finished_at":value["finished_at"],
-            "stats":{
-                "n_completed_trials":stats["n_completed_trials"], "n_errored_trials":stats["n_errored_trials"],
-                "n_running_trials":stats["n_running_trials"], "n_pending_trials":stats["n_pending_trials"],
-                "n_cancelled_trials":stats["n_cancelled_trials"], "n_input_tokens":stats["n_input_tokens"],
-                "n_output_tokens":stats["n_output_tokens"], "n_cache_tokens":stats["n_cache_tokens"],
-                "cost_usd":stats["cost_usd"],
-            },
-        }),
-        keys,
-    )
+    let clean = |field: &Value| sanitized(field.clone(), keys);
+    json!({
+        "n_total_trials":value["n_total_trials"].as_u64(),
+        "started_at":clean(&value["started_at"]),
+        "finished_at":clean(&value["finished_at"]),
+        "stats":{
+            "n_completed_trials":stats["n_completed_trials"].as_u64(),
+            "n_errored_trials":stats["n_errored_trials"].as_u64(),
+            "n_running_trials":stats["n_running_trials"].as_u64(),
+            "n_pending_trials":stats["n_pending_trials"].as_u64(),
+            "n_cancelled_trials":stats["n_cancelled_trials"].as_u64(),
+            "n_input_tokens":stats["n_input_tokens"].as_u64(),
+            "n_output_tokens":stats["n_output_tokens"].as_u64(),
+            "n_cache_tokens":stats["n_cache_tokens"].as_u64(),
+            "cost_usd":stats["cost_usd"].as_f64(),
+        },
+    })
 }
 
 pub(super) fn valid_trial(value: &str) -> bool {
@@ -148,15 +151,40 @@ pub(super) fn valid_trial(value: &str) -> bool {
             .any(|c| c == '/' || c == '\\' || c.is_control())
 }
 
-pub(super) fn trial_result(root: &Path, trial: &str, keys: &Secrets) -> Result<Value> {
-    if !valid_trial(trial) {
-        bail!("Invalid trial identifier")
+fn trial_id(root: &Path, name: &str) -> String {
+    let run = root.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    stable_id(&["harbor-trial", run, name], 16)
+}
+
+fn trial_status<'a>(status: &'a str, run_status: &'a str) -> &'a str {
+    if status == "running"
+        && matches!(
+            run_status,
+            "completed" | "failed" | "canceled" | "interrupted"
+        )
+    {
+        run_status
+    } else {
+        status
     }
-    let path = result_source(root);
-    let directory = path.join(trial);
-    if !fs::symlink_metadata(&directory).is_ok_and(|info| info.is_dir()) {
-        bail!("Trial not found");
-    }
+}
+
+fn trial_names(root: &Path) -> impl Iterator<Item = String> {
+    let job = root.join("job");
+    fs::symlink_metadata(&job)
+        .ok()
+        .filter(|info| info.is_dir())
+        .and_then(|_| fs::read_dir(job).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| valid_trial(name))
+}
+
+fn trial_result(root: &Path, trial: &str, keys: &Secrets, run_status: &str) -> Value {
+    let path = root.join("job");
     let relative = Path::new(trial).join("result.json");
     let item = raw_json(&path, &relative).unwrap_or(Value::Null);
     let config = raw_json(&path, &Path::new(trial).join("config.json")).unwrap_or(Value::Null);
@@ -169,19 +197,21 @@ pub(super) fn trial_result(root: &Path, trial: &str, keys: &Secrets) -> Result<V
         })
         .unwrap_or_else(|| trial.split("__").next().unwrap_or(trial));
     let agent = &item["agent_result"];
-    let steps: Vec<_> = item["step_results"]
+    let steps = item["step_results"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .map(|step| {
-            json!({
-                "name":step["step_name"], "rewards":step["verifier_result"]["rewards"],
-                "error":step["exception_info"]["exception_type"],
-            })
-        })
-        .collect();
-    let status = if item["exception_info"].is_object()
-        || steps.iter().any(|step| step["error"].is_string())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let exception = &item["exception_info"];
+    let status = if exception["exception_type"] == "CancelledError" {
+        if run_status == "interrupted" {
+            "interrupted"
+        } else {
+            "canceled"
+        }
+    } else if exception.is_object()
+        || steps
+            .iter()
+            .any(|step| step["exception_info"]["exception_type"].is_string())
     {
         "failed"
     } else if item["finished_at"].is_string() {
@@ -189,30 +219,43 @@ pub(super) fn trial_result(root: &Path, trial: &str, keys: &Secrets) -> Result<V
     } else {
         "running"
     };
-    let info = json!({
-        "id":trial, "task":task, "status":status, "startedAt":item["started_at"], "finishedAt":item["finished_at"],
-        "timing":{"environment":item["environment_setup"], "setup":item["agent_setup"],
-            "agent":item["agent_execution"], "verifier":item["verifier"]},
-        "rewards":item["verifier_result"]["rewards"], "steps":steps, "agentVersion":item["agent_info"]["version"],
-        "usage":{"input":agent["n_input_tokens"],"output":agent["n_output_tokens"],
-            "cache":agent["n_cache_tokens"], "cost":agent["cost_usd"]},
-        "error":item["exception_info"]["exception_message"].as_str().map(|message| message.chars().take(2_000).collect::<String>()),
-    });
-    Ok(sanitized(info, keys))
-}
-
-pub(super) fn trials(root: &Path, keys: &Secrets) -> Vec<Value> {
-    let mut entries = fs::read_dir(result_source(root))
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter_map(|id| trial_result(root, &id, keys).ok())
-        .collect::<Vec<_>>();
-    entries.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    entries
+    let clean = |value: &Value| sanitized(value.clone(), keys);
+    let steps: Vec<_> = steps
+        .iter()
+        .map(|step| {
+            json!({
+                "name":clean(&step["step_name"]),
+                "rewards":clean(&step["verifier_result"]["rewards"]),
+                "error":clean(&step["exception_info"]["exception_type"]),
+            })
+        })
+        .collect();
+    // The opaque ID and fixed field names also remain stable for short credentials.
+    json!({
+        "id":trial_id(root, trial),
+        "task":redact(task, keys),
+        "status":trial_status(status, run_status),
+        "startedAt":clean(&item["started_at"]),
+        "finishedAt":clean(&item["finished_at"]),
+        "timing":{
+            "environment":clean(&item["environment_setup"]),
+            "setup":clean(&item["agent_setup"]),
+            "agent":clean(&item["agent_execution"]),
+            "verifier":clean(&item["verifier"]),
+        },
+        "rewards":clean(&item["verifier_result"]["rewards"]),
+        "steps":steps,
+        "agentVersion":clean(&item["agent_info"]["version"]),
+        "usage":{
+            "input":clean(&agent["n_input_tokens"]),
+            "output":clean(&agent["n_output_tokens"]),
+            "cache":clean(&agent["n_cache_tokens"]),
+            "cost":clean(&agent["cost_usd"]),
+        },
+        "error":exception["exception_message"].as_str().map(|message| {
+            redact(&message.chars().take(2_000).collect::<String>(), keys)
+        }),
+    })
 }
 
 const ARTIFACTS: &[(&str, &[&str])] = &[
@@ -270,6 +313,19 @@ pub(super) fn artifact(
         )
         .unwrap_or_else(|_| json!({"text":"","available":false})));
     }
+    let Some(name) = trial_names(root).find(|name| trial_id(root, name) == trial) else {
+        return Ok(json!({"available":false, "entries":[]}));
+    };
+    Ok(read_trial_artifact(root, &name, kind, paths, keys))
+}
+
+fn read_trial_artifact(
+    root: &Path,
+    trial: &str,
+    kind: &str,
+    paths: &[&str],
+    keys: &Secrets,
+) -> Value {
     let output_root = root.join("job");
     let directory = Path::new(trial);
     let mut files = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -302,10 +358,15 @@ pub(super) fn artifact(
         ) && !value.is_empty()
         {
             size += value.len() as u64;
-            entries.push(json!({"file":relative.to_string_lossy(),"text":value}));
+            let label = if relative.starts_with("steps") {
+                redact(&relative.to_string_lossy(), keys)
+            } else {
+                relative.to_string_lossy().into_owned()
+            };
+            entries.push(json!({"file":label,"text":value}));
         }
     }
-    Ok(json!({"available":!entries.is_empty(),"entries":entries}))
+    json!({"available":!entries.is_empty(),"entries":entries})
 }
 
 fn text_file(root: &Path, path: &Path, keys: &Secrets, json_only: bool) -> Result<String> {
@@ -431,13 +492,13 @@ fn discard_raw_output(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn seal(root: &Path, keys: Option<&Secrets>) -> Result<()> {
+pub(super) fn seal(root: &Path, keys: Option<&Secrets>, run_status: &str) -> Result<()> {
     if !archive_prepared(root) {
         let public = root.join("public");
         remove_output(&public)?;
         fs::create_dir(&public)?;
         if let Some(keys) = keys {
-            write_archive(root, &public, keys)?;
+            write_archive(root, &public, keys, run_status)?;
         } else {
             fs::write(public.join(".output-discarded"), [])?;
         }
@@ -450,7 +511,7 @@ pub(super) fn seal(root: &Path, keys: Option<&Secrets>) -> Result<()> {
     Ok(())
 }
 
-fn write_archive(root: &Path, public: &Path, keys: &Secrets) -> Result<()> {
+fn write_archive(root: &Path, public: &Path, keys: &Secrets, run_status: &str) -> Result<()> {
     fs::write(
         public.join("result.json"),
         serde_json::to_vec(&job_result(root, keys))?,
@@ -462,33 +523,50 @@ fn write_archive(root: &Path, public: &Path, keys: &Secrets) -> Result<()> {
             .unwrap_or_default(),
     )?;
     let mut list = Vec::new();
-    for row in trials(root, keys) {
-        let trial = row["id"]
-            .as_str()
-            .filter(|id| valid_trial(id))
-            .context("Invalid trial result")?;
-        let destination = public.join(trial);
+    for name in trial_names(root) {
+        let row = trial_result(root, &name, keys, run_status);
+        let destination = public.join(trial_id(root, &name));
         fs::create_dir_all(&destination)?;
-        for (kind, _) in ARTIFACTS {
+        for (kind, paths) in ARTIFACTS {
             fs::write(
                 destination.join(format!("{kind}.json")),
-                serde_json::to_vec(&artifact(root, Some(trial), kind, keys)?)?,
+                serde_json::to_vec(&read_trial_artifact(root, &name, kind, paths, keys))?,
             )?;
         }
         list.push(row);
     }
+    sort_trials(&mut list);
     fs::write(public.join("trials.json"), serde_json::to_vec(&list)?)?;
     Ok(())
 }
 
-pub(super) fn public_trials(root: &Path, keys: &Secrets) -> Vec<Value> {
+fn sort_trials(trials: &mut [Value]) {
+    trials.sort_by(|left, right| {
+        left["task"]
+            .as_str()
+            .cmp(&right["task"].as_str())
+            .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+    });
+}
+
+pub(super) fn public_trials(root: &Path, keys: &Secrets, run_status: &str) -> Vec<Value> {
     if root.join("sealed").is_file() {
-        return raw_json(&root.join("public"), Path::new("trials.json"))
+        let mut items = raw_json(&root.join("public"), Path::new("trials.json"))
             .ok()
             .and_then(|result| result.as_array().cloned())
             .unwrap_or_default();
+        for item in &mut items {
+            if item["status"] == "running" {
+                item["status"] = json!(trial_status("running", run_status));
+            }
+        }
+        return items;
     }
-    trials(root, keys)
+    let mut items: Vec<_> = trial_names(root)
+        .map(|name| trial_result(root, &name, keys, run_status))
+        .collect();
+    sort_trials(&mut items);
+    items
 }
 
 pub(super) fn csv(items: &[Value]) -> String {
@@ -543,8 +621,9 @@ mod tests {
         fs::create_dir(temp.path().join("job"))?;
         fs::create_dir(temp.path().join("job/trial"))?;
         std::os::unix::fs::symlink(outside.path(), temp.path().join("job/trial/trial.log"))?;
+        let trial_id = trial_id(temp.path(), "trial");
         assert_eq!(
-            artifact(temp.path(), Some("trial"), "trial", &Secrets::new())?["available"],
+            artifact(temp.path(), Some(&trial_id), "trial", &Secrets::new())?["available"],
             false
         );
         assert_eq!(
@@ -562,19 +641,25 @@ mod tests {
     fn seal_retires_raw_outputs_and_keeps_the_redacted_archive_and_receipt() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        let trial = root.join("job/trial");
-        let keys = Secrets::from([("CONFUSE_MODEL_KEY".into(), "fixture-secret".into())]);
+        let raw_name = "task__at";
+        let public_id = trial_id(root, raw_name);
+        let trial = root.join("job").join(raw_name);
+        let keys = Secrets::from([("CONFUSE_MODEL_KEY".into(), "at".into())]);
         fs::create_dir_all(trial.join("agent"))?;
         fs::create_dir_all(trial.join("verifier"))?;
-        fs::write(root.join("runner.log"), "runner fixture-secret")?;
-        fs::write(trial.join("agent/agent.log"), "agent fixture-secret")?;
-        fs::write(trial.join("verifier/stdout.txt"), "verifier fixture-secret")?;
-        fs::write(trial.join("agent/binary-output"), b"\0fixture-secret")?;
+        fs::write(root.join("runner.log"), "runner at")?;
+        fs::write(trial.join("agent/agent.log"), "agent at")?;
+        fs::write(trial.join("verifier/stdout.txt"), "verifier at")?;
+        fs::write(trial.join("agent/binary-output"), b"\0at")?;
+        fs::write(
+            root.join("job/result.json"),
+            r#"{"n_total_trials":1,"stats":{"n_errored_trials":1}}"#,
+        )?;
         fs::write(
             trial.join("result.json"),
-            r#"{"task_name":"test","exception_info":{"exception_message":"fixture-secret"}}"#,
+            r#"{"task_name":"test","exception_info":{"exception_message":"at"}}"#,
         )?;
-        fs::write(trial.join(".confuse-arbitrary.json"), "fixture-secret")?;
+        fs::write(trial.join(".confuse-arbitrary.json"), "at")?;
         let receipt = trial.join(".confuse-sandbox.json");
         fs::write(
             &receipt,
@@ -583,7 +668,15 @@ mod tests {
         let outside = tempfile::NamedTempFile::new()?;
         std::os::unix::fs::symlink(outside.path(), trial.join("untrusted-link"))?;
 
-        seal(root, Some(&keys))?;
+        let live = public_trials(root, &keys, "running");
+        assert_eq!(live[0]["id"], public_id);
+        assert!(!public_id.contains("at"));
+        assert_eq!(
+            artifact(root, Some(&public_id), "agent", &keys)?["entries"][0]["text"],
+            "agent [REDACTED]"
+        );
+
+        seal(root, Some(&keys), "failed")?;
         assert!(root.join("sealed").is_file());
         assert!(!root.join("runner.log").exists());
         assert!(outside.path().exists());
@@ -594,24 +687,26 @@ mod tests {
             std::slice::from_ref(&receipt),
         );
         let no_keys = Secrets::new();
+        assert_eq!(job_result(root, &no_keys)["stats"]["n_errored_trials"], 1);
         assert_eq!(
             artifact(root, None, "run", &no_keys)?["text"],
             "runner [REDACTED]"
         );
         assert_eq!(
-            artifact(root, Some("trial"), "agent", &no_keys)?["entries"][0]["text"],
+            artifact(root, Some(&public_id), "agent", &no_keys)?["entries"][0]["text"],
             "agent [REDACTED]"
         );
         assert_eq!(
-            artifact(root, Some("trial"), "verifier", &no_keys)?["entries"][0]["text"],
+            artifact(root, Some(&public_id), "verifier", &no_keys)?["entries"][0]["text"],
             "verifier [REDACTED]"
         );
-        assert_eq!(public_trials(root, &no_keys)[0]["error"], "[REDACTED]");
+        assert_eq!(public_trials(root, &no_keys, "failed"), live);
+        assert_eq!(live[0]["error"], "[REDACTED]");
 
         fs::remove_file(receipt)?;
-        seal(root, None)?;
+        seal(root, None, "failed")?;
         assert!(!root.join("job").exists());
-        assert_eq!(public_trials(root, &no_keys)[0]["error"], "[REDACTED]");
+        assert_eq!(public_trials(root, &no_keys, "failed"), live);
         Ok(())
     }
 
@@ -625,15 +720,83 @@ mod tests {
             root,
             &root.join("public"),
             &Secrets::from([("KEY".into(), "raw credential".into())]),
+            "interrupted",
         )?;
         fs::write(root.join(".archive-ready"), [])?;
 
-        seal(root, None)?;
+        seal(root, None, "interrupted")?;
         assert!(!root.join("runner.log").exists());
         assert!(!root.join("public/.output-discarded").exists());
         assert_eq!(
             artifact(root, None, "run", &Secrets::new())?["text"],
             "[REDACTED]"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_and_csv_only_change_unfinished_trials_to_the_run_status() -> Result<()> {
+        let keys = Secrets::new();
+        for run_status in ["canceled", "interrupted"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let trials = [
+                ("completed", json!({"finished_at":"2026-12-03T00:00:00Z"})),
+                (
+                    "failed",
+                    json!({"exception_info":{"exception_message":"fixture error"}}),
+                ),
+                (
+                    "stopped",
+                    json!({"finished_at":"2026-12-03T00:00:00Z",
+                        "exception_info":{"exception_type":"CancelledError"}}),
+                ),
+                ("unfinished", json!({"started_at":"2026-12-03T00:00:00Z"})),
+            ];
+            for (task, result) in trials {
+                let directory = root.join("job").join(format!("{task}__fixture"));
+                fs::create_dir_all(&directory)?;
+                fs::write(directory.join("result.json"), serde_json::to_vec(&result)?)?;
+            }
+            assert_eq!(
+                public_trials(root, &keys, "running")[3]["status"],
+                "running"
+            );
+
+            seal(root, Some(&keys), run_status)?;
+            let archived = raw_json(&root.join("public"), Path::new("trials.json"))?;
+            assert_eq!(archived[0]["status"], "completed");
+            assert_eq!(archived[1]["status"], "failed");
+            assert_eq!(archived[2]["status"], run_status);
+            assert_eq!(archived[3]["status"], run_status);
+            let exported = public_trials(root, &keys, run_status);
+            assert_eq!(json!(exported), archived);
+            assert!(csv(&exported).contains(&format!("\"unfinished\",\"{run_status}\"")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_archive_keeps_its_log_id_and_uses_the_run_status() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("public/legacy-trial"))?;
+        fs::write(root.join("sealed"), [])?;
+        fs::write(
+            root.join("public/trials.json"),
+            r#"[{"id":"legacy-trial","status":"running"}]"#,
+        )?;
+        fs::write(
+            root.join("public/legacy-trial/agent.json"),
+            r#"{"available":true}"#,
+        )?;
+        let keys = Secrets::new();
+        let rows = public_trials(root, &keys, "interrupted");
+        assert_eq!(rows[0]["status"], "interrupted");
+        assert_eq!(rows[0]["id"], "legacy-trial");
+        assert_eq!(
+            artifact(root, Some("legacy-trial"), "agent", &keys)?["available"],
+            true
         );
         Ok(())
     }

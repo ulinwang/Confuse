@@ -1,7 +1,7 @@
 use super::{Harbor, optional};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use security_framework::passwords;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,23 +65,110 @@ fn fields(provider: &str) -> &'static [&'static str] {
 
 pub(super) type Secrets = BTreeMap<String, String>;
 
-fn account(project: &str, profile: &Profile) -> String {
-    format!("{}:{}:{}", project, profile.provider, profile.generation)
+fn account(project: &str, provider: &str, generation: &str) -> String {
+    format!("{project}:{provider}:{generation}")
 }
 
 pub(super) fn get_keys(project: &str, profile: &Profile) -> Result<Secrets> {
-    let raw = passwords::get_generic_password(KEYCHAIN, &account(project, profile))
-        .context("Sandbox credentials are unavailable in Keychain")?;
+    let raw = passwords::get_generic_password(
+        KEYCHAIN,
+        &account(project, &profile.provider, &profile.generation),
+    )
+    .context("Sandbox credentials are unavailable in Keychain")?;
     serde_json::from_slice(&raw).context("Invalid sandbox credentials")
 }
 
-pub(super) fn delete_keys(project: &str, profile: &Profile) -> Result<()> {
-    match passwords::delete_generic_password(KEYCHAIN, &account(project, profile)) {
+fn delete_account(account: &str) -> Result<()> {
+    match passwords::delete_generic_password(KEYCHAIN, account) {
         Ok(()) => Ok(()),
         Err(error) if error.code() == NOT_FOUND => Ok(()),
         Err(error) => Err(anyhow::Error::new(error)
             .context("Sandbox credentials could not be removed from Keychain")),
     }
+}
+
+fn delete_keys(project: &str, profile: &Profile) -> Result<()> {
+    delete_account(&account(project, &profile.provider, &profile.generation))
+}
+
+fn track_keychain_cleanup(conn: &Connection, project: &str, profile: &Profile) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO harbor_keychain_cleanup(project,provider,generation) VALUES(?1,?2,?3)",
+        params![project, profile.provider, profile.generation],
+    )?;
+    Ok(())
+}
+
+fn publish_profile(
+    store: &Store,
+    project: &str,
+    next: &Profile,
+    previous: Option<&Profile>,
+) -> Result<()> {
+    store.transaction(|tx| {
+        if let Some(previous) = previous {
+            track_keychain_cleanup(tx, project, previous)?;
+        }
+        tx.execute("INSERT INTO harbor_profiles(project,provider,region,template,generation,verified_at)
+                    VALUES(?1,?2,?3,?4,?5,NULL)
+                    ON CONFLICT(project,provider) DO UPDATE SET region=excluded.region,
+                    template=excluded.template,generation=excluded.generation,verified_at=NULL",
+                   params![project,next.provider,next.region,next.template,next.generation])?;
+        tx.execute("DELETE FROM harbor_bindings WHERE project=?1 AND provider=?2", params![project,next.provider])?;
+        tx.execute("DELETE FROM harbor_keychain_cleanup WHERE project=?1 AND provider=?2 AND generation=?3",
+                   params![project,next.provider,next.generation])?;
+        Ok(())
+    })
+}
+
+fn clear_pending_accounts(
+    store: &Store,
+    project: Option<&str>,
+    provider: Option<&str>,
+    mut delete: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let pending = store.access(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT c.project,c.provider,c.generation FROM harbor_keychain_cleanup c
+             WHERE (?1 IS NULL OR c.project=?1) AND (?2 IS NULL OR c.provider=?2)
+             AND NOT EXISTS(SELECT 1 FROM harbor_profiles p WHERE p.project=c.project
+                            AND p.provider=c.provider AND p.generation=c.generation)",
+        )?;
+        Ok(stmt
+            .query_map(params![project, provider], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut first_error = None;
+    for (project, provider, generation) in pending {
+        let result = delete(&account(&project, &provider, &generation)).and_then(|()| {
+            store.access(|conn| {
+                conn.execute(
+                    "DELETE FROM harbor_keychain_cleanup WHERE project=?1 AND provider=?2 AND generation=?3",
+                    params![project,provider,generation],
+                )?;
+                Ok(())
+            })
+        });
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+// Callers hold the Harbor mutation lock while this checks and deletes retired generations.
+pub(super) fn retry_keychain_cleanup(
+    store: &Store,
+    project: Option<&str>,
+    provider: Option<&str>,
+) -> Result<()> {
+    clear_pending_accounts(store, project, provider, delete_account)
 }
 
 pub(super) fn lookup(store: &Store, project: &str, provider: &str) -> Result<Option<Profile>> {
@@ -151,6 +238,28 @@ fn parse_keys(provider: &str, data: &Value) -> Result<Secrets> {
 }
 
 impl Harbor {
+    async fn retry_profile_keychain_cleanup(&self, project: &str, provider: &str) -> Result<()> {
+        let (store, project, provider) = (
+            self.state.store.clone(),
+            project.to_owned(),
+            provider.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            retry_keychain_cleanup(&store, Some(&project), Some(&provider))
+        })
+        .await?
+    }
+
+    async fn saved_profile(&self, project: &str, profile: &Profile) -> Value {
+        let mut response = json!(profile);
+        response["cleanupPending"] = json!(
+            self.retry_profile_keychain_cleanup(project, &profile.provider)
+                .await
+                .is_err()
+        );
+        response
+    }
+
     pub(super) async fn save_profile(
         &self,
         project: &str,
@@ -167,7 +276,7 @@ impl Harbor {
             && let Some(previous) = &previous
             && next.scope() == previous.scope()
         {
-            return Ok(json!(previous));
+            return Ok(self.saved_profile(project, previous).await);
         }
         let mut keys = match &previous {
             Some(old) if old.region == next.region && updates.len() != fields(provider).len() => {
@@ -183,34 +292,28 @@ impl Harbor {
         {
             bail!("Enter the required sandbox credentials");
         }
+        // Track a new Keychain item before writing it, until the profile is published.
+        self.state
+            .store
+            .access(|conn| track_keychain_cleanup(conn, project, &next))?;
         let owner = project.to_owned();
         let item = next.clone();
-        tokio::task::spawn_blocking(move || {
+        let written = tokio::task::spawn_blocking(move || {
             passwords::set_generic_password(
                 KEYCHAIN,
-                &account(&owner, &item),
+                &account(&owner, &item.provider, &item.generation),
                 &serde_json::to_vec(&keys)?,
             )
             .context("Sandbox credentials could not be saved in Keychain")
         })
-        .await??;
-        let stored = self.state.store.transaction(|tx| {
-            tx.execute("INSERT INTO harbor_profiles(project,provider,region,template,generation,verified_at)
-                        VALUES(?1,?2,?3,?4,?5,NULL)
-                        ON CONFLICT(project,provider) DO UPDATE SET region=excluded.region,
-                        template=excluded.template,generation=excluded.generation,verified_at=NULL",
-                       params![project,provider,next.region,next.template,next.generation])?;
-            tx.execute("DELETE FROM harbor_bindings WHERE project=?1 AND provider=?2", params![project,provider])?;
-            Ok(())
-        });
-        if let Err(error) = stored {
-            let _ = delete_keys(project, &next);
+        .await?;
+        if let Err(error) = written
+            .and_then(|()| publish_profile(&self.state.store, project, &next, previous.as_ref()))
+        {
+            let _ = self.retry_profile_keychain_cleanup(project, provider).await;
             return Err(error);
         }
-        if let Some(previous) = previous {
-            delete_keys(project, &previous)?;
-        }
-        Ok(json!(next))
+        Ok(self.saved_profile(project, &next).await)
     }
 
     pub(super) async fn test_profile(&self, project: &str, provider: &str) -> Result<Value> {
@@ -237,6 +340,8 @@ impl Harbor {
         let _guard = self.state.store.lock_harbor().await;
         self.require_project(project)?;
         self.ensure_profile_unused(project, provider)?;
+        self.retry_profile_keychain_cleanup(project, provider)
+            .await?;
         let Some(profile) = lookup(&self.state.store, project, provider)? else {
             return Ok(json!(false));
         };
@@ -257,6 +362,7 @@ impl Harbor {
 }
 
 pub(crate) fn remove_project_keys(store: &Store, project: &str) -> Result<()> {
+    retry_keychain_cleanup(store, Some(project), None)?;
     for provider in CLOUDS {
         if let Some(profile) = lookup(store, project, provider)? {
             delete_keys(project, &profile)?;
@@ -295,5 +401,66 @@ mod tests {
         assert!(parse_keys("aliyun", &json!({"E2B_API_KEY":"foreign-key"})).is_err());
         let keys = parse_keys("aliyun", &json!({"CONFUSE_SANDBOX_KEY":" provider-only "})).unwrap();
         assert_eq!(keys["CONFUSE_SANDBOX_KEY"], "provider-only");
+    }
+
+    #[test]
+    fn failed_keychain_cleanup_survives_restart_and_never_removes_the_active_key() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let db = data.path().join("confuse.sqlite");
+        let store = Store::open(&db)?;
+        let project = store.create_project("Rotation")?.id;
+        let other_project = store.create_project("Other")?.id;
+        let old = parse_profile("e2b", &Value::Null)?;
+        let new = parse_profile("e2b", &Value::Null)?;
+        let unfinished = parse_profile("e2b", &Value::Null)?;
+        publish_profile(&store, &project, &old, None)?;
+        store.access(|conn| track_keychain_cleanup(conn, &project, &new))?;
+        publish_profile(&store, &project, &new, Some(&old))?;
+
+        let old_account = account(&project, "e2b", &old.generation);
+        let new_account = account(&project, "e2b", &new.generation);
+        let unfinished_account = account(&project, "e2b", &unfinished.generation);
+        let other_account = account(&other_project, "e2b", &old.generation);
+        let mut keys = std::collections::BTreeSet::from([
+            old_account.clone(),
+            new_account.clone(),
+            unfinished_account.clone(),
+            other_account.clone(),
+        ]);
+        assert!(
+            clear_pending_accounts(&store, Some(&project), Some("e2b"), |identity| {
+                assert_eq!(identity, old_account);
+                bail!("Keychain temporarily unavailable")
+            })
+            .is_err()
+        );
+        // The process can also stop after writing a new key and before publishing it.
+        store.access(|conn| {
+            track_keychain_cleanup(conn, &project, &unfinished)?;
+            track_keychain_cleanup(conn, &other_project, &old)
+        })?;
+        drop(store);
+
+        let reopened = Store::open(&db)?;
+        clear_pending_accounts(&reopened, Some(&project), None, |identity| {
+            assert!(keys.remove(identity));
+            Ok(())
+        })?;
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([new_account, other_account.clone()])
+        );
+        assert_eq!(
+            lookup(&reopened, &project, "e2b")?.unwrap().generation,
+            new.generation
+        );
+        clear_pending_accounts(&reopened, Some(&project), None, |_| {
+            panic!("Cleanup was already cleared")
+        })?;
+        clear_pending_accounts(&reopened, None, None, |identity| {
+            assert_eq!(identity, other_account);
+            Ok(())
+        })?;
+        Ok(())
     }
 }

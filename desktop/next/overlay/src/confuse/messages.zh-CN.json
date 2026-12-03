@@ -313,6 +313,7 @@
   "Sandbox tool name": "沙箱工具名称",
   "Sandbox credentials removed": "已移除沙箱凭据",
   "Sandbox credentials saved": "已保存沙箱凭据",
+  "Sandbox credentials saved. Older Keychain entries are pending cleanup.": "已保存沙箱凭据，钥匙串中的旧凭据仍待清理。",
   "Sandbox credentials verified": "沙箱凭据已验证",
   "Sandbox settings": "沙箱设置",
   "Saved in macOS Keychain": "已保存在 macOS 钥匙串",
