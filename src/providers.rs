@@ -65,6 +65,28 @@ impl Provider {
         Ok(self.base.join(relative.trim_start_matches('/'))?)
     }
 
+    pub(crate) fn completion_fingerprint(&self) -> String {
+        stable_id(
+            &[
+                &self.id,
+                &self.format,
+                self.base.as_str(),
+                &self.model,
+                if self.organization_owned {
+                    "organization"
+                } else {
+                    "project"
+                },
+                if self.has_key {
+                    "authenticated"
+                } else {
+                    "keyless"
+                },
+            ],
+            32,
+        )
+    }
+
     async fn with_key(
         &self,
         project: &str,

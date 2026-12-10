@@ -33,6 +33,11 @@ test("Recap and its card actions have Simplified Chinese labels", () => {
   assert.equal(chinese["Saved Prompt version was deleted."], "原提示词版本已删除。");
 });
 
+test("Recap distinguishes the active connection from a saved model change", () => {
+  assert.equal(chinese["Current run uses {connection} · {model}"], "本次回顾使用 {connection} · {model}");
+  assert.equal(chinese["Saved model changes take effect on the next recap."], "保存的模型设置将在下一次回顾时生效。");
+});
+
 const staged = path.join(__dirname, "../next/.workspace/web");
 const manifestPath = path.join(staged, "confuse-upstream.json");
 test("the staged workspace serves Recap from its desktop overlay", { skip: !existsSync(manifestPath) }, async () => {

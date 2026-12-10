@@ -486,18 +486,10 @@ impl Session {
             self.model = string(line, "modelId");
             return None;
         }
-        let role = match message["role"].as_str().unwrap_or(record_type) {
-            "user" => {
-                if has_tool_result(&message["content"]) {
-                    "tool"
-                } else {
-                    "user"
-                }
-            }
-            "assistant" => "assistant",
-            "toolResult" | "tool" | "tool_result" => "tool",
-            _ => return None,
-        };
+        let role = message_role(
+            message["role"].as_str().unwrap_or(record_type),
+            &message["content"],
+        )?;
         let token_usage = &message["usage"];
         let identifier = if agent == Agent::ClaudeCode && role == "assistant" {
             string(message, "id").or_else(|| string(line, "uuid"))
@@ -818,10 +810,18 @@ fn identifier(data: &Value, key: &str) -> Option<String> {
     string(data, key).or_else(|| data.get(key)?.as_u64().map(|n| n.to_string()))
 }
 
-fn has_tool_result(content: &Value) -> bool {
-    content
-        .as_array()
-        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool_result"))
+pub(crate) fn message_role(role: &str, content: &Value) -> Option<&'static str> {
+    match role {
+        "user" => {
+            let is_tool_result = content
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool_result"));
+            Some(if is_tool_result { "tool" } else { "user" })
+        }
+        "assistant" => Some("assistant"),
+        "toolResult" | "tool" | "tool_result" => Some("tool"),
+        _ => None,
+    }
 }
 
 fn visible_content(value: &Value) -> Value {

@@ -7,7 +7,7 @@ use crate::{
     providers::Provider,
     store::Store,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -39,6 +39,9 @@ struct RunView {
     cards_created: i64,
     finished_at: Option<String>,
     error: Option<String>,
+    provider_id: String,
+    connection_name: Option<String>,
+    model: Option<String>,
 }
 
 struct Settings {
@@ -103,11 +106,15 @@ fn run_view(row: &Row<'_>) -> rusqlite::Result<RunView> {
         cards_created: row.get(6)?,
         finished_at: row.get::<_, Option<i64>>(7)?.map(iso),
         error: row.get(8)?,
+        provider_id: row.get(9)?,
+        connection_name: row.get(10)?,
+        model: row.get(11)?,
     })
 }
 
-const VIEW: &str =
-    "SELECT id,kind,status,total,checked,analyzed,cards_created,finished_ns,error FROM recap_runs";
+const VIEW: &str = "SELECT r.id,r.kind,r.status,r.total,r.checked,r.analyzed,r.cards_created,
+    r.finished_ns,r.error,r.provider,m.name,m.model FROM recap_runs r
+    LEFT JOIN recap_run_models m ON m.project=r.project AND m.run=r.id";
 
 fn state(store: &Store, project: &str) -> Result<Value> {
     let providers = store
@@ -122,7 +129,9 @@ fn state(store: &Store, project: &str) -> Result<Value> {
         let config = settings(conn, project)?;
         let run = conn
             .query_row(
-                &format!("{VIEW} WHERE project=?1 ORDER BY queued_ns DESC,rowid DESC LIMIT 1"),
+                &format!(
+                    "{VIEW} WHERE r.project=?1 ORDER BY r.queued_ns DESC,r.rowid DESC LIMIT 1"
+                ),
                 [project],
                 run_view,
             )
@@ -165,7 +174,7 @@ fn configure(store: &Store, project: &str, provider: &str) -> Result<()> {
 fn enqueue(tx: &Transaction<'_>, project: &str, now: i64) -> Result<RunView> {
     if let Some(active) = tx
         .query_row(
-            &format!("{VIEW} WHERE project=?1 AND status IN ('queued','running')"),
+            &format!("{VIEW} WHERE r.project=?1 AND r.status IN ('queued','running')"),
             [project],
             run_view,
         )
@@ -187,7 +196,7 @@ fn enqueue(tx: &Transaction<'_>, project: &str, now: i64) -> Result<RunView> {
         params![project,id,config.provider,kind,now],
     )?;
     Ok(tx.query_row(
-        &format!("{VIEW} WHERE project=?1 AND id=?2"),
+        &format!("{VIEW} WHERE r.project=?1 AND r.id=?2"),
         params![project, id],
         run_view,
     )?)
@@ -241,25 +250,48 @@ impl Run {
             params![self.project,self.id,self.claim], |row| row.get(0),
         )?)
     }
+
+    fn ensure_current(&self, conn: &Connection) -> Result<()> {
+        ensure!(self.is_current(conn)?, "Recap run was cancelled");
+        Ok(())
+    }
+
+    async fn wait_for_cancellation(&self, store: &Store) -> Result<()> {
+        loop {
+            let deleted = store.project_deleted().notified();
+            if !store.access(|conn| self.is_current(conn))? {
+                return Ok(());
+            }
+            deleted.await;
+        }
+    }
+}
+
+fn recover_interrupted(store: &Store) -> Result<()> {
+    store.transaction(|tx| {
+        // Recheck evidence and reuse matching extractions while keeping the run's trace snapshot.
+        tx.execute_batch(
+            "UPDATE recap_run_traces SET fingerprint=NULL,signals=NULL
+             WHERE (project,run) IN (SELECT project,id FROM recap_runs WHERE status='running');
+             UPDATE recap_runs SET status='queued',claim=NULL,checked=0,analyzed=0 WHERE status='running';",
+        )?;
+        Ok(())
+    })
 }
 
 pub(crate) async fn worker(store: Store) {
-    // The desktop backend owns the worker. Run snapshots and checked batches survive its exit.
-    if store
-        .access(|conn| {
-            conn.execute(
-                "UPDATE recap_runs SET status='queued',claim=NULL WHERE status='running'",
-                [],
-            )?;
-            Ok(())
-        })
-        .is_err()
-    {
-        eprintln!("Could not recover interrupted Recap runs");
-        return;
+    let poll_interval = Duration::from_secs(1);
+    if recover_interrupted(&store).is_err() {
+        eprintln!("Retrying recovery of interrupted Recap runs");
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            if recover_interrupted(&store).is_ok() {
+                break;
+            }
+        }
     }
     let mut jobs = JoinSet::new();
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval(poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
@@ -270,12 +302,23 @@ pub(crate) async fn worker(store: Store) {
             };
             let store = store.clone();
             jobs.spawn(async move {
-                if let Err(error) = process(&store, &run).await {
+                let result = tokio::select! {
+                    biased;
+                    result = run.wait_for_cancellation(&store) => result,
+                    result = process(&store, &run) => result,
+                };
+                if let Err(error) = result {
                     let code = error
                         .downcast_ref::<RunError>()
                         .map_or("storage", |value| value.0);
                     if finish_failed(&store, &run, code, now_ns()).is_err() {
-                        eprintln!("Could not record Recap failure");
+                        eprintln!("Retrying persistence of Recap failure");
+                        loop {
+                            tokio::time::sleep(poll_interval).await;
+                            if finish_failed(&store, &run, code, now_ns()).is_ok() {
+                                break;
+                            }
+                        }
                     }
                 }
             });
@@ -292,6 +335,18 @@ async fn process(store: &Store, run: &Run) -> Result<()> {
     let provider = store
         .provider(&run.project, &run.provider)
         .map_err(|_| RunError("connection-unavailable"))?;
+    if provider.id != run.provider {
+        return Err(RunError("connection-unavailable").into());
+    }
+    store.transaction(|tx| {
+        run.ensure_current(tx)?;
+        tx.execute(
+            "INSERT INTO recap_run_models(project,run,name,model) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(project,run) DO UPDATE SET name=excluded.name,model=excluded.model",
+            params![run.project, run.id, provider.name, provider.model],
+        )?;
+        Ok(())
+    })?;
     analysis::review(store, run, &provider).await?;
     let review = cards::prepare(store, run, &provider).await?;
     let now = now_ns();

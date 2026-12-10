@@ -275,6 +275,7 @@ pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Re
         }
         let input = batch.iter().map(|(_, input, _)| input).collect::<Vec<_>>();
         let output: Drafts = model_json(
+            store,
             run,
             provider,
             COMPOSE,
@@ -318,6 +319,7 @@ async fn collect_groups(store: &Store, run: &Run) -> Result<BTreeMap<String, Gro
     let next_page = group_page_sql(true);
     loop {
         let page = store.access(|conn| {
+            run.ensure_current(conn)?;
             let bindings = params![run.project, run.id, cursor];
             let (sql, bindings) = if cursor.is_some() {
                 (&next_page, bindings)

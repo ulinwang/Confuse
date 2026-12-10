@@ -7,6 +7,7 @@ mod normalize;
 
 pub use discover::{Discovery, Installation};
 pub(crate) use kimi::migrate_tool_ids as migrate_kimi_tool_ids;
+pub(crate) use normalize::message_role;
 
 use crate::{
     model::{Record, iso, now_ns, parse_time, stable_id},

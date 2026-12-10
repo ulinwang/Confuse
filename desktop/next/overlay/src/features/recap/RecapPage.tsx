@@ -25,6 +25,7 @@ type RecapCard = {
 };
 type Run = {
   status: "queued" | "running" | "succeeded" | "failed";
+  providerId: string; connectionName: string | null; model: string | null;
   totalTraces: number; checkedTraces: number; analyzedTraces: number; cardsCreated: number;
   error: "request-failed" | "connection-unavailable" | "invalid-response" | "storage" | null;
 };
@@ -214,6 +215,9 @@ function RunControls({ project, state, busy, onConfigure, onRun }: {
   const candidate = choice ?? selected?.id ?? "";
   const run = state.run;
   const running = run?.status === "running" || run?.status === "queued";
+  const activeConnection = run?.connectionName && run.model
+    ? { name: run.connectionName, model: run.model }
+    : state.providers.find((provider) => provider.id === run?.providerId);
   const settingsHref = `/project/${encodeURIComponent(project)}/settings/llm-connections`;
   const modelPicker = (
     <div className="space-y-3">
@@ -244,6 +248,9 @@ function RunControls({ project, state, busy, onConfigure, onRun }: {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div role="status" className="space-y-1">
             {run && <p className="text-sm font-semibold">{t(runLabels[run.status])}</p>}
+            {running && activeConnection && (
+              <p className="break-words text-sm text-muted-foreground">{t("Current run uses {connection} · {model}", { connection: activeConnection.name, model: activeConnection.model })}</p>
+            )}
             {run?.status === "running" && (
               <p className="text-sm text-muted-foreground">{t("{checked} of {total} traces checked", { checked: String(run.checkedTraces), total: String(run.totalTraces) })}</p>
             )}
@@ -254,6 +261,7 @@ function RunControls({ project, state, busy, onConfigure, onRun }: {
           </div>
           <Button disabled={busy || running || !selected} onClick={onRun}>{t(run?.status === "failed" ? "Retry" : "Run Recap")}</Button>
         </div>
+        {running && <p className="text-sm text-muted-foreground">{t("Saved model changes take effect on the next recap.")}</p>}
         {state.nextWeeklyAt && <p className="text-sm text-muted-foreground">
           {t("Next weekly recap {date}", { date: new Date(state.nextWeeklyAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) })}
         </p>}

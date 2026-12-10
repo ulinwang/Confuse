@@ -14,6 +14,11 @@ CREATE TABLE IF NOT EXISTS recap_runs (
 CREATE UNIQUE INDEX IF NOT EXISTS recap_active_run ON recap_runs(project)
     WHERE status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS recap_run_history ON recap_runs(project,queued_ns DESC);
+CREATE TABLE IF NOT EXISTS recap_run_models (
+    project TEXT NOT NULL, run TEXT NOT NULL, name TEXT NOT NULL, model TEXT NOT NULL,
+    PRIMARY KEY(project,run),
+    FOREIGN KEY(project,run) REFERENCES recap_runs(project,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS recap_run_traces (
     project TEXT NOT NULL, run TEXT NOT NULL, trace TEXT NOT NULL,
     fingerprint TEXT, signals TEXT,
@@ -22,6 +27,11 @@ CREATE TABLE IF NOT EXISTS recap_run_traces (
 );
 CREATE INDEX IF NOT EXISTS recap_unchecked_traces ON recap_run_traces(project,run,trace)
     WHERE fingerprint IS NULL;
+CREATE TABLE IF NOT EXISTS recap_extractions (
+    project TEXT NOT NULL, trace TEXT NOT NULL, input_hash TEXT NOT NULL, signals TEXT NOT NULL,
+    PRIMARY KEY(project,trace),
+    FOREIGN KEY(project,trace) REFERENCES traces(project,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS recap_summaries (
     project TEXT NOT NULL, trace TEXT NOT NULL, fingerprint TEXT NOT NULL, signals TEXT NOT NULL,
     PRIMARY KEY(project,trace),

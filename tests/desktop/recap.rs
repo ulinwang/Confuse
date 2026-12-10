@@ -24,9 +24,13 @@ const CONNECTION: &str = "recap-model";
 #[derive(Default)]
 struct Model {
     requests: Mutex<Vec<Vec<Value>>>,
+    connections: Mutex<Vec<String>>,
     compositions: AtomicUsize,
+    fail_composition_at: AtomicUsize,
+    pause_composition_at: AtomicUsize,
     pause_at: AtomicUsize,
     entered: AtomicBool,
+    invalid_signals: AtomicBool,
     malformed: AtomicBool,
 }
 
@@ -61,6 +65,11 @@ async fn complete(
     State(model): State<Arc<Model>>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    model
+        .connections
+        .lock()
+        .unwrap()
+        .push(body["model"].as_str().unwrap().to_owned());
     let messages = body["messages"].as_array().unwrap();
     let input: Value =
         serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
@@ -91,11 +100,22 @@ async fn complete(
                 if prompt.contains("Draft a launch note") {
                     item["scenario"] = json!({"key":"launch-notes","label":"Prepare launch notes","summary":prompt});
                 }
+                if let Some(key) = prompt.strip_prefix("Fixture pattern ").and_then(|prompt| prompt.split_whitespace().next()) {
+                    item["scenario"] = json!({"key":key,"label":key,"summary":prompt});
+                }
                 if trace["observations"].to_string().contains("Verification failed") {
                     item["behavior"] = json!({"key":"unchecked-claim","label":"Unchecked release claim","summary":trace["observations"][0]["status"]});
                 }
                 if prompt == "Make it better." || prompt == "Fix everything." {
                     item["advice"] = json!({"key": if prompt.starts_with("Make") {"success-criteria"} else {"scope"}, "reason":"Specify the output and what counts as success.","rewrite":"Rewrite the notes for customers in three bullets and list only verified changes."});
+                }
+                if model.invalid_signals.load(SeqCst) {
+                    match trace["traceId"].as_str().unwrap() {
+                        "invalid-scenario" => item["scenario"]["key"] = json!("发布说明"),
+                        "invalid-behavior" => item["behavior"]["summary"] = json!(" "),
+                        "invalid-advice" => item["advice"]["rewrite"] = json!(prompt),
+                        _ => {}
+                    }
                 }
                 item
             }).collect();
@@ -103,7 +123,13 @@ async fn complete(
             json!({"items": items})
         }
         "compose" => {
-            model.compositions.fetch_add(1, SeqCst);
+            let batch = model.compositions.fetch_add(1, SeqCst) + 1;
+            while model.pause_composition_at.load(SeqCst) == batch {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            if model.fail_composition_at.load(SeqCst) == batch {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+            }
             json!({"items": input["groups"].as_array().unwrap().iter().map(|group| {
                 let (title, content) = if group["kind"] == "prompt" {
                     ("Launch notes", "Draft notes for {{audience}} using {{changes}}.")
@@ -139,6 +165,22 @@ async fn setup(root: &Path) -> (Store, Arc<Model>) {
         "id":CONNECTION,"name":"Recap fixture","format":"openai","model":"fixture","baseUrl":format!("http://{address}/v1/")
     })).unwrap();
     (store, model)
+}
+
+fn add_connection(store: &Store, project: &str, id: &str, name: &str, model: &str) {
+    let base = store
+        .resource(DEFAULT_PROJECT, "llm-connections", CONNECTION)
+        .unwrap()
+        .unwrap()["baseUrl"]
+        .clone();
+    store
+        .configure_provider(
+            project,
+            json!({
+                "id":id,"name":name,"format":"openai","model":model,"baseUrl":base,
+            }),
+        )
+        .unwrap();
 }
 
 fn record(id: &str, source: &str, prompt: &str, failed: bool) -> Record {
@@ -202,8 +244,349 @@ fn launch_note_traces() -> [Record; 2] {
     ]
 }
 
+fn multi_draft_traces() -> Vec<Record> {
+    ["alpha", "bravo", "charlie", "delta"]
+        .into_iter()
+        .flat_map(|key| {
+            (0..3).map(move |index| {
+                record(
+                    &format!("{key}-{index}"),
+                    "SDK",
+                    &format!("Fixture pattern {key} sample {index}."),
+                    false,
+                )
+            })
+        })
+        .collect()
+}
+
 fn accept_card(card: &Value) -> Value {
     json!({"cardId":card["id"],"decision":"accept","revision":card["revision"]})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_retries_invalid_signals_without_resubmitting_valid_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[
+                record(
+                    "invalid-scenario",
+                    "SDK",
+                    "Draft a launch note for customers.",
+                    false,
+                ),
+                record("invalid-behavior", "SDK", "Verify release notes.", true),
+                record("invalid-advice", "SDK", "Make it better.", false),
+                record("valid-empty", "SDK", "Summarize the report.", false),
+                record(
+                    "valid-scenario",
+                    "SDK",
+                    "Draft a launch note for the dashboard.",
+                    false,
+                ),
+            ],
+        )
+        .unwrap();
+    model.invalid_signals.store(true, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let failed = app.wait_for("recap.state", |state| {
+        matches!(
+            state["run"]["status"].as_str(),
+            Some("failed" | "succeeded")
+        )
+    });
+    assert_eq!(failed["run"]["id"], initial["run"]["id"]);
+    assert_eq!(failed["run"]["status"], "failed", "{failed}");
+    assert_eq!(failed["run"]["error"], "invalid-response");
+    assert_eq!(failed["run"]["checkedTraces"], 2);
+    model.invalid_signals.store(false, SeqCst);
+
+    let retry = app.request("recap.run", json!({}));
+    let done = wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(done["run"]["checkedTraces"], 5);
+    assert_eq!(
+        model.batches()[1],
+        ["invalid-advice", "invalid-behavior", "invalid-scenario"]
+    );
+    assert!(
+        list(&mut app, DEFAULT_PROJECT, "pending")
+            .iter()
+            .any(|card| card["kind"] == "prompt")
+    );
+
+    let unchanged = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &unchanged["id"], "succeeded");
+    assert_eq!(model.batches().len(), 2);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_reuses_compatible_extractions_after_a_late_draft_failure_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let records = multi_draft_traces();
+    store.ingest(DEFAULT_PROJECT, &records).unwrap();
+    model.fail_composition_at.store(2, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let failed = wait_for_run(&mut app, &initial["run"]["id"], "failed");
+    assert_eq!(failed["run"]["error"], "request-failed");
+    assert_eq!(failed["run"]["checkedTraces"], 12);
+    assert_eq!(model.batches().len(), 2);
+    assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+    assert!(store.notifications(DEFAULT_PROJECT).unwrap().is_empty());
+    app.quit();
+
+    let mut edited = records[0].clone();
+    edited.trace.input = json!("Fixture pattern alpha with updated evidence.");
+    store.ingest(DEFAULT_PROJECT, &[edited]).unwrap();
+    let mut app = Desktop::launch(dir.path());
+    let retry = app.request("recap.run", json!({}));
+    let done = wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(done["run"]["checkedTraces"], 12);
+    assert_eq!(&model.batches()[2..], &[["alpha-0"]]);
+    let cards = list(&mut app, DEFAULT_PROJECT, "pending");
+    assert_eq!(cards.len(), 4);
+    assert!(
+        cards
+            .iter()
+            .any(|card| card["evidence"].to_string().contains("updated evidence"))
+    );
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_rechecks_failed_run_extractions_after_the_connection_model_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    store
+        .ingest(DEFAULT_PROJECT, &launch_note_traces())
+        .unwrap();
+    model.fail_composition_at.store(1, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    wait_for_run(&mut app, &initial["run"]["id"], "failed");
+
+    add_connection(
+        &store,
+        DEFAULT_PROJECT,
+        CONNECTION,
+        "Recap fixture",
+        "new-model",
+    );
+    let retry = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(
+        model.batches(),
+        [["agent-a", "agent-b"], ["agent-a", "agent-b"]]
+    );
+    assert_eq!(
+        *model.connections.lock().unwrap(),
+        ["fixture", "fixture", "new-model", "new-model"]
+    );
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_records_a_failed_run_after_temporary_storage_failure_without_restarting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    store
+        .ingest(DEFAULT_PROJECT, &launch_note_traces())
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER block_recap_failure BEFORE UPDATE OF status ON recap_runs
+         WHEN NEW.status='failed' BEGIN SELECT RAISE(FAIL,'temporary write failure'); END;",
+    )
+    .unwrap();
+    model.pause_composition_at.store(1, SeqCst);
+    model.fail_composition_at.store(1, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    app.wait_for("recap.state", |state| {
+        state["run"]["status"] == "running" && model.compositions.load(SeqCst) == 1
+    });
+    model.pause_composition_at.store(0, SeqCst);
+    thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(
+        app.request("recap.state", json!({}))["run"]["status"],
+        "running"
+    );
+    db.execute_batch("DROP TRIGGER block_recap_failure")
+        .unwrap();
+
+    let failed = wait_for_run(&mut app, &initial["run"]["id"], "failed");
+    assert_eq!(failed["run"]["error"], "request-failed");
+    let retry = app.request("recap.run", json!({}));
+    assert_ne!(retry["id"], initial["run"]["id"]);
+    wait_for_run(&mut app, &retry["id"], "succeeded");
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_cancels_an_in_flight_draft_and_frees_its_worker_slot_when_a_project_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let project = store.create_project("Disposable project").unwrap().id;
+    let next = store.create_project("Queued project").unwrap().id;
+    add_connection(
+        &store,
+        &project,
+        CONNECTION,
+        "Disposable connection",
+        "disposable-model",
+    );
+    add_connection(
+        &store,
+        &next,
+        CONNECTION,
+        "Queued connection",
+        "queued-model",
+    );
+    store.ingest(&project, &multi_draft_traces()).unwrap();
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record("hold-slot", "SDK", "Summarize the report.", false)],
+        )
+        .unwrap();
+    model.pause_composition_at.store(1, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    app.request(
+        "recap.configure",
+        json!({"project":project,"providerId":CONNECTION}),
+    );
+    app.wait_for("recap.state", |_| model.compositions.load(SeqCst) == 1);
+    model.pause_at.store(3, SeqCst);
+    let other = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    model.wait_until_paused();
+    let queued = app.request(
+        "recap.configure",
+        json!({"project":next,"providerId":CONNECTION}),
+    );
+    assert_eq!(queued["run"]["status"], "queued");
+
+    let result = app.request(
+        "langfuse.request",
+        json!({"procedure":"projects.delete","input":{"projectId":project}}),
+    );
+    assert_eq!(result["data"], true, "{result}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = app.request("recap.state", json!({"project":next}));
+        if state["run"]["status"] == "succeeded" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "deleted project still holds a worker slot: {state}"
+        );
+        thread::sleep(Duration::from_millis(60));
+    }
+    assert_eq!(
+        app.request("recap.state", json!({}))["run"]["status"],
+        "running"
+    );
+    model.pause_composition_at.store(0, SeqCst);
+    model.pause_at.store(0, SeqCst);
+    wait_for_run(&mut app, &other["run"]["id"], "succeeded");
+    assert_eq!(model.compositions.load(SeqCst), 1);
+    assert!(store.notifications(&project).unwrap().is_empty());
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_advice_uses_the_latest_human_question_before_an_anthropic_tool_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let tool = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"lookup","content":"Fix everything."}]});
+    let mut asked = record("asked", "SDK", "Make it better.", false);
+    asked.trace.input = json!({"messages":[
+        {"role":"user","content":"Earlier question."},
+        {"role":"user","content":[{"type":"text","text":"Make it better."}]},
+        {"role":"assistant","content":[{"type":"tool_use","id":"lookup","name":"lookup"}]},
+        tool,
+    ]});
+    let mut no_human = record("tool-only", "SDK", "", false);
+    no_human.trace.input = tool.clone();
+    no_human.observation.as_mut().unwrap().input = json!([tool]);
+    store.ingest(DEFAULT_PROJECT, &[asked, no_human]).unwrap();
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+    let submissions = model.requests.lock().unwrap();
+    assert_eq!(submissions[0][0]["prompt"], "Make it better.");
+    assert_eq!(submissions[0][1]["prompt"], "");
+    let advice = list(&mut app, DEFAULT_PROJECT, "pending");
+    assert_eq!(advice.len(), 1);
+    assert_eq!(advice[0]["kind"], "advice");
+    assert_eq!(advice[0]["before"], "Make it better.");
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_reports_the_current_connection_until_the_next_run_uses_new_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    add_connection(
+        &store,
+        DEFAULT_PROJECT,
+        "local-fixture",
+        "Local fixture",
+        "local-model",
+    );
+    store
+        .ingest(DEFAULT_PROJECT, &multi_draft_traces())
+        .unwrap();
+    model.pause_at.store(1, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    assert_eq!(initial["run"]["providerId"], CONNECTION);
+    model.wait_until_paused();
+    add_connection(
+        &store,
+        DEFAULT_PROJECT,
+        CONNECTION,
+        "Renamed fixture",
+        "edited-model",
+    );
+    let saved = app.request("recap.configure", json!({"providerId":"local-fixture"}));
+    assert_eq!(saved["providerId"], "local-fixture");
+    assert_eq!(saved["run"]["providerId"], CONNECTION);
+    assert_eq!(saved["run"]["connectionName"], "Recap fixture");
+    assert_eq!(saved["run"]["model"], "fixture");
+    model.pause_at.store(0, SeqCst);
+    wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+    assert!(
+        model
+            .connections
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|name| name == "fixture")
+    );
+
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record("new-trace", "SDK", "Summarize the report.", false)],
+        )
+        .unwrap();
+    let next = app.request("recap.run", json!({}));
+    assert_eq!(next["providerId"], "local-fixture");
+    let done = wait_for_run(&mut app, &next["id"], "succeeded");
+    assert_eq!(done["run"]["connectionName"], "Local fixture");
+    assert_eq!(done["run"]["model"], "local-model");
+    assert_eq!(
+        model.connections.lock().unwrap().last().unwrap(),
+        "local-model"
+    );
+    app.quit();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

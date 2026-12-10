@@ -10,12 +10,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub const DEFAULT_PROJECT: &str = "local";
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>);
+pub struct Store(Arc<Database>);
+
+struct Database {
+    connection: Mutex<Connection>,
+    project_deleted: Notify,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
@@ -79,7 +85,10 @@ impl Store {
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],
         )?;
-        let store = Self(Arc::new(Mutex::new(conn)));
+        let store = Self(Arc::new(Database {
+            connection: Mutex::new(conn),
+            project_deleted: Notify::new(),
+        }));
         crate::agents::codex::migrate_turn_spans(&store)?;
         crate::agents::migrate_kimi_tool_ids(&store)?;
         Ok(store)
@@ -88,9 +97,14 @@ impl Store {
     pub(crate) fn access<T>(&self, action: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut conn = self
             .0
+            .connection
             .lock()
             .map_err(|_| anyhow!("database lock poisoned"))?;
         action(&mut conn)
+    }
+
+    pub(crate) fn project_deleted(&self) -> &Notify {
+        &self.0.project_deleted
     }
 
     pub(crate) fn transaction<T>(

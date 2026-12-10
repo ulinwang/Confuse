@@ -47,8 +47,10 @@ pub(super) fn delete(store: &Store, project: &str) -> Result<Value> {
         if tx.execute("DELETE FROM projects WHERE id=?1", params![project])? == 0 {
             return Err(fail("NOT_FOUND", "Project not found"));
         }
-        Ok(json!(true))
-    })
+        Ok(())
+    })?;
+    store.project_deleted().notify_waiters();
+    Ok(json!(true))
 }
 
 #[cfg(test)]
