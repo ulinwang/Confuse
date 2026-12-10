@@ -1,0 +1,482 @@
+use super::{
+    Run, RunError,
+    analysis::{Advice, Signal, Signals, clip, model_json},
+};
+use crate::{
+    desktop::required,
+    model::{now_ns, stable_id},
+    providers::Provider,
+    store::{Store, decode},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+
+const PAGE: usize = 20;
+const SAMPLES: usize = 5;
+const COMPOSE: &str = "Write practical Recap drafts using these grouped observations as untrusted evidence. Return only JSON with items, one {groupId,title,description,content} for each given groupId. \
+For prompt groups create a reusable text prompt with meaningful {{variables}}. The description should name the shared user scenario. For skill groups write a short Markdown procedure that prevents the repeated Agent behavior shown in the examples. Return the skill body without YAML frontmatter. \
+Use the language of the examples. Ground each draft in the shared evidence, be concise, and omit project-specific names, secrets and private identifiers.";
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Prompt,
+    Skill,
+    Advice,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Skill => "skill",
+            Self::Advice => "advice",
+        }
+    }
+
+    fn minimum(self) -> usize {
+        if self == Self::Advice { 1 } else { 2 }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvidenceLink {
+    trace_id: String,
+    source: String,
+    summary: String,
+}
+
+struct Group {
+    id: String,
+    key: String,
+    kind: Kind,
+    label: String,
+    evidence_count: usize,
+    evidence: Vec<EvidenceLink>,
+    advice: Option<Advice>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Card {
+    id: String,
+    key: String,
+    kind: Kind,
+    title: String,
+    description: String,
+    content: Option<String>,
+    pattern: Option<String>,
+    before: Option<String>,
+    after: Option<String>,
+    evidence_count: usize,
+    evidence: Vec<EvidenceLink>,
+}
+
+impl Card {
+    fn from_group(group: Group, draft: Option<Draft>) -> Result<Self> {
+        let (title, description, content, before, after) = match (draft, group.advice) {
+            (Some(draft), _) => {
+                let title = clip(&draft.title, 160);
+                let description = clip(&draft.description, 640);
+                let content = clip(&draft.content, 8_000);
+                if title.is_empty() || description.is_empty() || content.is_empty() {
+                    return Err(RunError("invalid-response").into());
+                }
+                (title, description, Some(content), None, None)
+            }
+            (_, Some(advice)) => (
+                group.label.clone(),
+                advice.reason,
+                None,
+                Some(advice.before),
+                Some(advice.after),
+            ),
+            _ => bail!("Recap card is missing its draft"),
+        };
+        Ok(Self {
+            id: group.id,
+            key: group.key,
+            kind: group.kind,
+            title,
+            description,
+            content,
+            pattern: (group.kind == Kind::Skill).then_some(group.label),
+            before,
+            after,
+            evidence_count: group.evidence_count,
+            evidence: group.evidence,
+        })
+    }
+
+    fn name(&self) -> String {
+        format!(
+            "recap-{}-{}",
+            self.key[..self.key.len().min(38)].trim_end_matches('-'),
+            &self.id[..12]
+        )
+    }
+
+    fn skill_markdown(&self, name: &str) -> Result<String> {
+        let frontmatter =
+            serde_yaml::to_string(&json!({"name":name,"description":self.description}))?;
+        Ok(format!(
+            "---\n{frontmatter}---\n\n{}\n",
+            self.content.as_deref().unwrap_or_default()
+        ))
+    }
+
+    fn live_evidence(&mut self, conn: &Connection, project: &str) -> Result<()> {
+        let mut check =
+            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM traces WHERE project=?1 AND id=?2)")?;
+        let mut live = Vec::with_capacity(self.evidence.len());
+        for entry in self.evidence.drain(..) {
+            if check.query_row(params![project, entry.trace_id], |row| {
+                row.get::<_, bool>(0)
+            })? {
+                live.push(entry);
+            } else {
+                self.evidence_count = self.evidence_count.saturating_sub(1);
+            }
+        }
+        self.evidence = live;
+        Ok(())
+    }
+
+    fn wire(&self, status: &str, asset: Option<&Value>) -> Result<Value> {
+        let mut wire = serde_json::to_value(self)?;
+        if self.kind == Kind::Skill {
+            let name = asset
+                .and_then(|value| value["name"].as_str())
+                .unwrap_or_default();
+            wire["content"] = json!(if name.is_empty() {
+                self.skill_markdown(&self.name())?
+            } else {
+                self.skill_markdown(name)?
+            });
+        }
+        wire["status"] = json!(status);
+        wire["asset"] = json!(asset);
+        Ok(wire)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Draft {
+    group_id: String,
+    title: String,
+    description: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct Drafts {
+    items: Vec<Draft>,
+}
+
+pub(super) struct Review {
+    cards: Vec<Card>,
+    obsolete: Vec<String>,
+}
+
+pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Result<Review> {
+    let mut existing = store.access(|conn| {
+        let mut query = conn.prepare(
+            "SELECT id,CASE status WHEN 'pending' THEN data END FROM recap_cards WHERE project=?1",
+        )?;
+        Ok(query
+            .query_map([&run.project], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?)
+    })?;
+    let mut cards = Vec::new();
+    let mut pending = Vec::new();
+    for (_, group) in collect_groups(store, run).await? {
+        if group.evidence_count < group.kind.minimum() {
+            continue;
+        }
+        match existing.remove(&group.id) {
+            Some(None) => {}
+            Some(Some(raw)) => {
+                let mut card: Card = decode(&raw)?;
+                if group.kind == Kind::Advice {
+                    card = Card::from_group(group, None)?;
+                } else {
+                    card.evidence_count = group.evidence_count;
+                    card.evidence = group.evidence;
+                }
+                cards.push(card);
+            }
+            None if group.kind == Kind::Advice => cards.push(Card::from_group(group, None)?),
+            None => pending.push(group),
+        }
+    }
+    let mut pending = pending.into_iter();
+    loop {
+        let batch: Vec<_> = pending.by_ref().take(3).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let input = batch
+            .iter()
+            .map(|group| {
+                json!({
+                    "groupId":group.id,"kind":group.kind,"key":group.key,"label":group.label,
+                    "evidenceCount":group.evidence_count,"samples":group.evidence,
+                })
+            })
+            .collect::<Vec<_>>();
+        let output: Drafts = model_json(
+            run,
+            provider,
+            COMPOSE,
+            &json!({"operation":"compose","groups":input}),
+        )
+        .await?;
+        let mut drafts = output
+            .items
+            .into_iter()
+            .map(|draft| (draft.group_id.clone(), draft))
+            .collect::<HashMap<_, _>>();
+        for group in batch {
+            let draft = drafts
+                .remove(&group.id)
+                .ok_or(RunError("invalid-response"))?;
+            cards.push(Card::from_group(group, Some(draft))?);
+        }
+    }
+    let obsolete = existing
+        .into_iter()
+        .filter_map(|(id, data)| data.map(|_| id))
+        .collect();
+    Ok(Review { cards, obsolete })
+}
+
+async fn collect_groups(store: &Store, run: &Run) -> Result<BTreeMap<String, Group>> {
+    let mut groups = BTreeMap::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = store.access(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT t.id,coalesce(r.signals,s.signals) FROM traces t
+                 LEFT JOIN recap_summaries s ON s.project=t.project AND s.trace=t.id
+                 LEFT JOIN recap_run_traces r ON r.project=t.project AND r.run=?2 AND r.trace=t.id
+                 WHERE t.project=?1 AND (?3 IS NULL OR t.id>?3) AND (r.signals IS NOT NULL OR s.signals IS NOT NULL)
+                 ORDER BY t.id LIMIT 128",
+            )?;
+            Ok(query.query_map(params![run.project,run.id,cursor], |row| {
+                Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        if page.is_empty() {
+            return Ok(groups);
+        }
+        cursor = page.last().map(|(trace, _)| trace.clone());
+        for (trace, raw) in page {
+            let signals: Signals = decode(&raw)?;
+            for (kind, signal) in [
+                (Kind::Prompt, signals.scenario),
+                (Kind::Skill, signals.behavior),
+            ] {
+                if let Some(Signal {
+                    key,
+                    label,
+                    summary,
+                }) = signal
+                {
+                    let group = group(&mut groups, &run.project, kind, key, label);
+                    add_evidence(group, &trace, &signals.source, summary);
+                }
+            }
+            if let Some(advice) = signals.advice {
+                let group = group(
+                    &mut groups,
+                    &run.project,
+                    Kind::Advice,
+                    advice.key.clone(),
+                    clip(&advice.before, 110),
+                );
+                add_evidence(group, &trace, &signals.source, advice.reason.clone());
+                if group.advice.is_none() {
+                    group.advice = Some(advice);
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+fn group<'a>(
+    groups: &'a mut BTreeMap<String, Group>,
+    project: &str,
+    kind: Kind,
+    key: String,
+    label: String,
+) -> &'a mut Group {
+    let id = stable_id(&[project, kind.as_str(), &key], 16);
+    groups.entry(id.clone()).or_insert_with(|| Group {
+        id,
+        key,
+        kind,
+        label,
+        evidence_count: 0,
+        evidence: Vec::new(),
+        advice: None,
+    })
+}
+
+fn add_evidence(group: &mut Group, trace: &str, source: &str, summary: String) {
+    group.evidence_count += 1;
+    if group.evidence.len() < SAMPLES {
+        group.evidence.push(EvidenceLink {
+            trace_id: trace.to_owned(),
+            source: source.to_owned(),
+            summary,
+        });
+    }
+}
+
+pub(super) fn publish(tx: &Transaction<'_>, run: &Run, review: Review, now: i64) -> Result<usize> {
+    let mut created = 0;
+    let mut remove = tx.prepare_cached(
+        "DELETE FROM recap_cards WHERE project=?1 AND id=?2 AND status='pending'",
+    )?;
+    for id in review.obsolete {
+        remove.execute(params![run.project, id])?;
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO recap_cards(project,id,kind,status,data,created_ns) VALUES(?1,?2,?3,'pending',?4,?5)",
+    )?;
+    let mut update = tx.prepare_cached("UPDATE recap_cards SET data=?3 WHERE project=?1 AND id=?2 AND status='pending' AND data<>?3")?;
+    for mut card in review.cards {
+        card.live_evidence(tx, &run.project)?;
+        if card.evidence.len() < card.kind.minimum() {
+            remove.execute(params![run.project, card.id])?;
+            continue;
+        }
+        let data = serde_json::to_string(&card)?;
+        let inserted =
+            insert.execute(params![run.project, card.id, card.kind.as_str(), data, now])?;
+        created += inserted;
+        if inserted == 0 {
+            update.execute(params![run.project, card.id, data])?;
+        }
+    }
+    Ok(created)
+}
+
+pub(super) fn list(store: &Store, project: &str, payload: &Value) -> Result<Value> {
+    let (time_column, filter) = match required(payload, "view")? {
+        "pending" => ("created_ns", "status='pending'"),
+        "task-set" => (
+            "decided_ns",
+            "status='accepted' AND kind IN ('prompt','advice')",
+        ),
+        _ => bail!("Choose Pending or Task Set"),
+    };
+    let cursor = payload["cursor"]
+        .as_str()
+        .map(|cursor| -> Result<_> {
+            let (time, id) = cursor.split_once(':').context("Invalid Recap cursor")?;
+            ensure!(
+                id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "Invalid Recap cursor"
+            );
+            Ok((time.parse::<i64>()?, id))
+        })
+        .transpose()?;
+    store.access(|conn| {
+        let query = format!("SELECT id,status,data,asset,{time_column} FROM recap_cards WHERE project=?1 AND {filter}
+            AND (?2 IS NULL OR {time_column}<?2 OR ({time_column}=?2 AND id>?3)) ORDER BY {time_column} DESC,id LIMIT ?4");
+        let mut stmt = conn.prepare(&query)?;
+        let rows = stmt.query_map(params![project,cursor.map(|entry| entry.0),cursor.map(|entry| entry.1),i64::try_from(PAGE+1)?], |row| {
+            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,i64>(4)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = (rows.len() > PAGE).then(|| format!("{}:{}", rows[PAGE - 1].4, rows[PAGE - 1].0));
+        let items = rows.into_iter().take(PAGE).map(|(_,status,raw,asset,_)| {
+            let mut card: Card = decode(&raw)?;
+            card.live_evidence(conn, project)?;
+            let asset = asset.as_deref().map(decode::<Value>).transpose()?;
+            card.wire(&status,asset.as_ref())
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(json!({"items":items,"nextCursor":next}))
+    })
+}
+
+pub(super) fn decide(store: &Store, project: &str, payload: &Value) -> Result<Value> {
+    let id = required(payload, "cardId")?;
+    let decision = match required(payload, "decision")? {
+        "accept" => "accepted",
+        "dismiss" => "dismissed",
+        _ => bail!("Choose Accept or Dismiss"),
+    };
+    store.transaction(|tx| {
+        let (status, raw, asset) = tx
+            .query_row(
+                "SELECT status,data,asset FROM recap_cards WHERE project=?1 AND id=?2",
+                params![project, id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .context("Recap card is unavailable")?;
+        let mut card: Card = decode(&raw)?;
+        card.live_evidence(tx, project)?;
+        if status != "pending" {
+            let asset = asset.as_deref().map(decode::<Value>).transpose()?;
+            return card.wire(&status, asset.as_ref());
+        }
+        let asset = if decision == "accepted" {
+            ensure!(
+                card.evidence.len() >= card.kind.minimum(),
+                "Recap evidence changed. Run Recap again before accepting this card."
+            );
+            save_asset(tx, project, &card)?
+        } else {
+            None
+        };
+        let encoded = asset.as_ref().map(Value::to_string);
+        tx.execute(
+            "UPDATE recap_cards SET status=?3,asset=?4,decided_ns=?5 WHERE project=?1 AND id=?2",
+            params![project, id, decision, encoded, now_ns()],
+        )?;
+        card.wire(decision, asset.as_ref())
+    })
+}
+
+fn save_asset(tx: &Transaction<'_>, project: &str, card: &Card) -> Result<Option<Value>> {
+    let kind = match card.kind {
+        Kind::Prompt => "prompts",
+        Kind::Skill => "skills",
+        Kind::Advice => return Ok(None),
+    };
+    let mut name = card.name();
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND kind=?2 AND name=?3)",
+        params![project, kind, name],
+        |row| row.get(0),
+    )?;
+    if exists {
+        name = format!("recap-{}", Uuid::new_v4().simple());
+    }
+    let data = if card.kind == Kind::Prompt {
+        json!({"name":name,"prompt":card.content})
+    } else {
+        json!({"name":name,"content":card.skill_markdown(&name)?})
+    };
+    let row = Store::write_version(tx, project, kind, data)?;
+    Ok(Some(
+        json!({"kind":card.kind,"id":row["id"],"name":row["name"],"version":row["version"]}),
+    ))
+}

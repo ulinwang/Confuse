@@ -1,0 +1,478 @@
+use super::Desktop;
+use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use confuse::{
+    model::{Observation, Record, Trace, iso, now_ns},
+    store::{DEFAULT_PROJECT, Store},
+};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::net::TcpListener;
+
+const WEEK: i64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+const OLD: i64 = 1_700_000_000_000_000_000;
+const CONNECTION: &str = "recap-model";
+
+#[derive(Default)]
+struct Model {
+    requests: Mutex<Vec<Vec<String>>>,
+    pause_at: AtomicUsize,
+    entered: AtomicBool,
+    malformed: AtomicBool,
+}
+
+impl Model {
+    fn batches(&self) -> Vec<Vec<String>> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn wait_until_paused(&self) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !self.entered.load(SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "mock model never received the batch"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+async fn complete(
+    State(model): State<Arc<Model>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let messages = body["messages"].as_array().unwrap();
+    let input: Value =
+        serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+    let result = match input["operation"].as_str().unwrap() {
+        "extract" => {
+            let traces = input["traces"].as_array().unwrap();
+            let batch = {
+                let mut calls = model.requests.lock().unwrap();
+                calls.push(
+                    traces
+                        .iter()
+                        .map(|trace| trace["traceId"].as_str().unwrap().to_owned())
+                        .collect(),
+                );
+                calls.len()
+            };
+            if model.pause_at.load(SeqCst) == batch {
+                model.entered.store(true, SeqCst);
+                let until = Instant::now() + Duration::from_secs(10);
+                while model.pause_at.load(SeqCst) == batch && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }
+            if model.malformed.swap(false, SeqCst) {
+                return (
+                    StatusCode::OK,
+                    Json(json!({"choices":[{"message":{"content":"This is not JSON"}}]})),
+                );
+            }
+            let mut items: Vec<_> = traces.iter().map(|trace| {
+                let prompt = trace["prompt"].as_str().unwrap_or_default();
+                let mut item = json!({"traceId": trace["traceId"]});
+                if prompt.contains("Draft a launch note") {
+                    item["scenario"] = json!({"key":"launch-notes","label":"Prepare launch notes","summary":"Draft release notes based on changes and an audience."});
+                }
+                if trace["observations"].to_string().contains("Verification failed") {
+                    item["behavior"] = json!({"key":"unchecked-claim","label":"Unchecked release claim","summary":"The Agent presented an unverified claim as confirmed."});
+                }
+                if prompt == "Make it better." || prompt == "Fix everything." {
+                    item["advice"] = json!({"key": if prompt.starts_with("Make") {"success-criteria"} else {"scope"}, "reason":"Specify the output and what counts as success.","rewrite":"Rewrite the notes for customers in three bullets and list only verified changes."});
+                }
+                item
+            }).collect();
+            items.push(json!({"traceId":"other-project-trace","scenario":{"key":"launch-notes","label":"Foreign","summary":"Fabricated evidence."}}));
+            json!({"items": items})
+        }
+        "compose" => json!({"items": input["groups"].as_array().unwrap().iter().map(|group| {
+            let (title, content) = if group["kind"] == "prompt" {
+                ("Launch notes", "Draft notes for {{audience}} using {{changes}}.")
+            } else {
+                ("Verify release claims", "## Verify each claim\n\nCheck the release source before making a claim.")
+            };
+            json!({"groupId":group["groupId"],"title":title,"description":"Use source evidence for release notes.","content":content})
+        }).collect::<Vec<_>>() }),
+        operation => panic!("unexpected model operation {operation}"),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({"choices":[{"message":{"content":result.to_string()}}]})),
+    )
+}
+
+async fn setup(root: &Path) -> (Store, Arc<Model>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let model = Arc::new(Model::default());
+    let router = Router::new()
+        .route("/v1/chat/completions", post(complete))
+        .with_state(model.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let store = Store::open(root.join("confuse.sqlite")).unwrap();
+    store.configure_provider(DEFAULT_PROJECT, json!({
+        "id":CONNECTION,"name":"Recap fixture","format":"openai","model":"fixture","baseUrl":format!("http://{address}/v1/")
+    })).unwrap();
+    (store, model)
+}
+
+fn record(id: &str, source: &str, prompt: &str, failed: bool) -> Record {
+    let failure = failed.then(|| "Verification failed".to_owned());
+    Record {
+        trace: Trace {
+            id: id.to_owned(),
+            name: source.to_owned(),
+            source: source.to_owned(),
+            session_id: Some(format!("session-{id}")),
+            input: json!(prompt),
+            output: json!("Here are the results."),
+            start_ns: OLD,
+            end_ns: OLD + 100,
+            received_ns: OLD + 100,
+            ..Default::default()
+        },
+        observation: Some(Observation {
+            id: format!("observation-{id}"),
+            trace_id: id.to_owned(),
+            kind: "GENERATION".to_owned(),
+            level: if failed { "ERROR" } else { "DEFAULT" }.to_owned(),
+            status_message: failure,
+            input: json!([{"role":"user","content":prompt}]),
+            output: json!("Here are the results."),
+            start_ns: OLD + 10,
+            end_ns: OLD + 100,
+            ..Default::default()
+        }),
+        root: true,
+    }
+}
+
+fn list(app: &mut Desktop, project: &str, view: &str) -> Vec<Value> {
+    app.request("recap.list", json!({"project":project,"view":view}))["items"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn wait_for_run(app: &mut Desktop, id: &Value, status: &str) -> Value {
+    app.wait_for("recap.state", |value| {
+        value["run"]["id"] == *id && value["run"]["status"] == status
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_reviews_all_history_and_combines_incremental_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let primary = record(
+        "old-agent",
+        "Codex",
+        "Draft a launch note for the new dashboard.",
+        true,
+    );
+    let mut records = vec![primary];
+    for idx in 0..28 {
+        records.push(record(
+            &format!("old-sdk-{idx:02}"),
+            "SDK",
+            "Summarize the completed report.",
+            false,
+        ));
+    }
+    store.ingest(DEFAULT_PROJECT, &records).unwrap();
+    let other = store.create_project("Other project").unwrap().id;
+    store
+        .ingest(
+            &other,
+            &[record(
+                "other-project-trace",
+                "SDK",
+                "Draft a launch note",
+                true,
+            )],
+        )
+        .unwrap();
+    let mut app = Desktop::launch(dir.path());
+    assert!(app.request("recap.state", json!({}))["providerId"].is_null());
+    assert!(model.batches().is_empty());
+
+    model.pause_at.store(1, SeqCst);
+    let enabled = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let first_id = &enabled["run"]["id"];
+    assert_eq!(enabled["run"]["kind"], "initial");
+    model.wait_until_paused();
+    assert_eq!(
+        app.request("desktop.get-state", json!({}))["onboarded"],
+        false
+    );
+    assert_eq!(
+        app.request("recap.state", json!({}))["run"]["status"],
+        "running"
+    );
+    assert_eq!(app.request("recap.run", json!({}))["id"], *first_id);
+    model.pause_at.store(0, SeqCst);
+    let first = wait_for_run(&mut app, first_id, "succeeded");
+    assert_eq!(first["run"]["checkedTraces"], 29);
+    let initial = model.batches();
+    assert!(initial.len() > 1);
+    assert_eq!(initial.iter().flatten().count(), 29);
+    assert!(initial.iter().flatten().any(|id| id == "old-agent"));
+    assert!(
+        initial
+            .iter()
+            .flatten()
+            .all(|id| id != "other-project-trace")
+    );
+    assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+    assert_eq!(
+        store.notifications(DEFAULT_PROJECT).unwrap()[0]["source"],
+        "recap"
+    );
+
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record(
+                "imported-late",
+                "SDK",
+                "Draft a launch note for the new editor.",
+                true,
+            )],
+        )
+        .unwrap();
+    let mut observation_only = records[1].clone();
+    observation_only
+        .observation
+        .as_mut()
+        .unwrap()
+        .status_message = Some("The source was checked a second time.".to_owned());
+    store.ingest(DEFAULT_PROJECT, &[observation_only]).unwrap();
+    let next = app.request("recap.run", json!({}));
+    let done = wait_for_run(&mut app, &next["id"], "succeeded");
+    assert_eq!(done["run"]["analyzedTraces"], 2);
+    assert_eq!(done["nextWeeklyAt"], first["nextWeeklyAt"]);
+    let calls = model.batches();
+    let mut changed: Vec<_> = calls[initial.len()..]
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    changed.sort_unstable();
+    assert_eq!(changed, ["imported-late", "old-sdk-00"]);
+    let cards = list(&mut app, DEFAULT_PROJECT, "pending");
+    assert_eq!(cards.len(), 2);
+    for card in cards {
+        assert_eq!(card["evidenceCount"], 2);
+        assert!(
+            card["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["traceId"] == "old-agent")
+        );
+    }
+    assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 2);
+    assert!(store.notifications(&other).unwrap().is_empty());
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_decisions_save_the_existing_assets_and_roll_back_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let another = store.create_project("Another project").unwrap().id;
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[
+                record(
+                    "agent-a",
+                    "Codex",
+                    "Draft a launch note for the new dashboard.",
+                    true,
+                ),
+                record(
+                    "agent-b",
+                    "Codex",
+                    "Draft a launch note for existing customers.",
+                    true,
+                ),
+                record("advice-1", "SDK", "Make it better.", false),
+                record("advice-2", "SDK", "Fix everything.", false),
+            ],
+        )
+        .unwrap();
+    let mut app = Desktop::launch(dir.path());
+    model.malformed.store(true, SeqCst);
+    let first = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let failed = wait_for_run(&mut app, &first["run"]["id"], "failed");
+    assert_eq!(failed["run"]["error"], "invalid-response");
+    assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+    assert!(store.notifications(DEFAULT_PROJECT).unwrap().is_empty());
+    let retry = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &retry["id"], "succeeded");
+    let cards = list(&mut app, DEFAULT_PROJECT, "pending");
+    assert_eq!(cards.len(), 4);
+    let find = |predicate: fn(&Value) -> bool| cards.iter().find(|card| predicate(card)).unwrap();
+    let prompt = find(|card| card["kind"] == "prompt");
+    let skill = find(|card| card["kind"] == "skill");
+    let advice = find(|card| card["before"] == "Make it better.");
+    let dismiss = find(|card| card["before"] == "Fix everything.");
+    assert!(advice["after"].as_str().unwrap().contains("customers"));
+    assert!(list(&mut app, &another, "pending").is_empty());
+    assert!(
+        app.exchange(
+            "recap.decide",
+            json!({"project":another,"cardId":prompt["id"],"decision":"accept"})
+        )["error"]
+            .is_string()
+    );
+
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER simulate_recap_failure BEFORE UPDATE OF status ON recap_cards
+        WHEN NEW.status='accepted' BEGIN SELECT RAISE(ABORT,'simulated database error'); END;",
+    )
+    .unwrap();
+    let accept = json!({"cardId":prompt["id"],"decision":"accept"});
+    assert!(app.exchange("recap.decide", accept.clone())["error"].is_string());
+    assert!(
+        store
+            .resources(DEFAULT_PROJECT, "prompts")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(list(&mut app, DEFAULT_PROJECT, "pending").len(), 4);
+    db.execute_batch("DROP TRIGGER simulate_recap_failure")
+        .unwrap();
+
+    let adopted_prompt = app.request("recap.decide", accept.clone());
+    assert_eq!(app.request("recap.decide", accept), adopted_prompt);
+    let prompts = store.resources(DEFAULT_PROJECT, "prompts").unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(adopted_prompt["asset"]["id"], prompts[0]["id"]);
+    assert!(
+        prompts[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("{{audience}}")
+    );
+    let adopted_skill = app.request(
+        "recap.decide",
+        json!({"cardId":skill["id"],"decision":"accept"}),
+    );
+    let skills = store.resources(DEFAULT_PROJECT, "skills").unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(adopted_skill["asset"]["id"], skills[0]["id"]);
+    assert_eq!(skills[0]["files"][0]["content"], skill["content"]);
+    app.request(
+        "recap.decide",
+        json!({"cardId":advice["id"],"decision":"accept"}),
+    );
+    app.request(
+        "recap.decide",
+        json!({"cardId":dismiss["id"],"decision":"dismiss"}),
+    );
+    let saved = list(&mut app, DEFAULT_PROJECT, "task-set");
+    assert_eq!(saved.len(), 2);
+    assert!(
+        saved
+            .iter()
+            .any(|card| card["kind"] == "advice" && card["description"] == advice["description"])
+    );
+    assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+    app.quit();
+
+    let mut app = Desktop::launch(dir.path());
+    let rerun = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &rerun["id"], "succeeded");
+    assert_eq!(list(&mut app, DEFAULT_PROJECT, "task-set"), saved);
+    assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+    assert_eq!(store.resources(DEFAULT_PROJECT, "skills").unwrap().len(), 1);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_resumes_a_checkpoint_and_coalesces_an_overdue_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    model.pause_at.store(2, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let empty = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let empty_run = wait_for_run(&mut app, &empty["run"]["id"], "succeeded");
+    assert_eq!(empty_run["run"]["checkedTraces"], 0);
+    assert!(model.batches().is_empty());
+
+    let records = (0..28)
+        .map(|idx| {
+            record(
+                &format!("resume-{idx:02}"),
+                "SDK",
+                "Summarize the October report.",
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+    store.ingest(DEFAULT_PROJECT, &records).unwrap();
+    let active = app.request("recap.run", json!({}));
+    model.wait_until_paused();
+    assert!(
+        app.request("recap.state", json!({}))["run"]["checkedTraces"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let completed_batch = model.batches()[0].clone();
+    app.quit();
+    model.pause_at.store(0, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let recovered = wait_for_run(&mut app, &active["id"], "succeeded");
+    assert_eq!(recovered["run"]["checkedTraces"], 28);
+    assert!(
+        model.batches()[2..]
+            .iter()
+            .flatten()
+            .all(|id| !completed_batch.contains(id))
+    );
+    assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 2);
+
+    let due = now_ns() - 3 * WEEK - 60 * 1_000_000_000;
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record(
+                "overdue-import",
+                "SDK",
+                "Summarize the December report.",
+                false,
+            )],
+        )
+        .unwrap();
+    model.entered.store(false, SeqCst);
+    model.pause_at.store(model.batches().len() + 1, SeqCst);
+    db.execute(
+        "UPDATE recap_settings SET next_weekly_ns=?1 WHERE project='local'",
+        [due],
+    )
+    .unwrap();
+    model.wait_until_paused();
+    let active = app.request("recap.state", json!({}))["run"].clone();
+    assert_eq!(active["kind"], "weekly");
+    assert_eq!(app.request("recap.run", json!({}))["id"], active["id"]);
+    model.pause_at.store(0, SeqCst);
+    let done = wait_for_run(&mut app, &active["id"], "succeeded");
+    assert_eq!(done["nextWeeklyAt"], iso(due + 4 * WEEK));
+    assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 3);
+    app.quit();
+}

@@ -74,6 +74,7 @@ impl Store {
         tx.execute_batch(include_str!("resources.sql"))?;
         tx.commit()?;
         conn.execute_batch(include_str!("topics.sql"))?;
+        conn.execute_batch(crate::recap::SCHEMA)?;
         conn.execute(
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],

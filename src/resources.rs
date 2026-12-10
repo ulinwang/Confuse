@@ -3,7 +3,7 @@ use crate::{
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -52,11 +52,7 @@ pub const KINDS: &[&str] = &[
 impl Store {
     pub fn resources(&self, project: &str, kind: &str) -> Result<Vec<Value>> {
         validate_kind(kind)?;
-        self.access(|conn|{
-            let mut stmt=conn.prepare("SELECT data FROM resources WHERE project=?1 AND kind=?2 ORDER BY created_ns DESC,id")?;
-            stmt.query_map(params![project,kind],|r|r.get::<_,String>(0))?
-                .map(|row|decode(&row?)).collect()
-        })
+        self.access(|conn| read_resources(conn, project, kind))
     }
 
     pub fn resource(&self, project: &str, kind: &str, id: &str) -> Result<Option<Value>> {
@@ -77,7 +73,7 @@ impl Store {
     pub fn put_resource(&self, project: &str, kind: &str, data: Value) -> Result<Value> {
         validate_kind(kind)?;
         if matches!(kind, "prompts" | "skills") {
-            return self.new_version(project, kind, data);
+            return self.transaction(|tx| Self::write_version(tx, project, kind, data));
         }
         self.transaction(|tx| Self::write_resource(tx, project, kind, data))
     }
@@ -294,9 +290,14 @@ impl Store {
         })
     }
 
-    fn new_version(&self, project: &str, kind: &str, mut value: Value) -> Result<Value> {
+    pub(crate) fn write_version(
+        tx: &Transaction<'_>,
+        project: &str,
+        kind: &str,
+        mut value: Value,
+    ) -> Result<Value> {
         if kind == "skills" {
-            crate::skills::normalize(self, project, &mut value)?;
+            crate::skills::normalize(project, &read_resources(tx, project, kind)?, &mut value)?;
         }
         let name = value
             .get("name")
@@ -314,37 +315,51 @@ impl Store {
         labels.sort();
         labels.dedup();
         let now = now_ns();
-        self.transaction(|tx|{
-            let mut stmt=tx.prepare("SELECT id,data FROM resources WHERE project=?1 AND kind=?2 AND name=?3")?;
-            let existing=stmt.query_map(params![project,kind,name],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut version=0;
-            for (id,data) in existing {
-                let mut item:Value=decode(&data)?;
-                version=version.max(item["version"].as_i64().unwrap_or(0));
-                let mut previous=string_list(&item["labels"]);
-                previous.retain(|label|!labels.contains(label)&&label!="latest");
-                item["labels"]=json!(previous);
-                tx.execute("UPDATE resources SET data=?4 WHERE project=?1 AND kind=?2 AND id=?3",
-                    params![project,kind,id,serde_json::to_string(&item)?])?;
+        let mut stmt =
+            tx.prepare("SELECT id,data FROM resources WHERE project=?1 AND kind=?2 AND name=?3")?;
+        let existing = stmt
+            .query_map(params![project, kind, name], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut version = 0;
+        for (id, data) in existing {
+            let mut item: Value = decode(&data)?;
+            version = version.max(item["version"].as_i64().unwrap_or(0));
+            let mut previous = string_list(&item["labels"]);
+            previous.retain(|label| !labels.contains(label) && label != "latest");
+            item["labels"] = json!(previous);
+            tx.execute(
+                "UPDATE resources SET data=?4 WHERE project=?1 AND kind=?2 AND id=?3",
+                params![project, kind, id, serde_json::to_string(&item)?],
+            )?;
+        }
+        if !labels.iter().any(|label| label == "latest") {
+            labels.push("latest".to_owned());
+        }
+        let id = Uuid::new_v4().to_string();
+        value["id"] = json!(id);
+        value["version"] = json!(version + 1);
+        value["labels"] = json!(labels);
+        value["tags"] = json!(string_list(&value["tags"]));
+        value["createdAt"] = json!(iso(now));
+        value["updatedAt"] = json!(iso(now));
+        value["projectId"] = json!(project);
+        if kind == "prompts" {
+            value["type"] = json!(if value["prompt"].is_array() {
+                "chat"
+            } else {
+                "text"
+            });
+            if value["config"].is_null() {
+                value["config"] = json!({});
             }
-            if !labels.iter().any(|s|s=="latest") {labels.push("latest".to_owned());}
-            let id=Uuid::new_v4().to_string();
-            value["id"]=json!(id);
-            value["version"]=json!(version+1);
-            value["labels"]=json!(labels);
-            value["tags"]=json!(string_list(&value["tags"]));
-            value["createdAt"]=json!(iso(now));
-            value["updatedAt"]=json!(iso(now));
-            value["projectId"]=json!(project);
-            if kind=="prompts" {
-                value["type"]=json!(if value["prompt"].is_array() {"chat"}else{"text"});
-                if value["config"].is_null(){value["config"]=json!({});}
-            }
-            tx.execute("INSERT INTO resources(project,kind,id,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![project,kind,id,name,now,serde_json::to_string(&value)?])?;
-            Ok(value)
-        })
+        }
+        tx.execute(
+            "INSERT INTO resources(project,kind,id,name,created_ns,data) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![project, kind, id, name, now, serde_json::to_string(&value)?],
+        )?;
+        Ok(value)
     }
 
     pub fn metrics(&self, project: &str, query: &Value) -> Result<Value> {
@@ -520,6 +535,15 @@ impl Store {
         }
         Ok(json!({"data":data}))
     }
+}
+
+fn read_resources(conn: &Connection, project: &str, kind: &str) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT data FROM resources WHERE project=?1 AND kind=?2 ORDER BY created_ns DESC,id",
+    )?;
+    stmt.query_map(params![project, kind], |row| row.get::<_, String>(0))?
+        .map(|row| decode(&row?))
+        .collect()
 }
 
 fn group(

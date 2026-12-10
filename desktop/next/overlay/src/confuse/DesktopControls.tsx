@@ -1,6 +1,7 @@
 import { Root as DialogState } from "@radix-ui/react-dialog";
 import { RefreshCw } from "@langfuse/icons";
 import { useQuery } from "@tanstack/react-query";
+import Link from "next/link";
 import { useRouter } from "next/router";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Button } from "@/src/components/ui/button";
@@ -169,12 +170,16 @@ export function DesktopControlsProvider({ children }: { children: ReactNode }) {
                 {notices.map(notice => (
                   <li key={notice.id} className="flex flex-col gap-1">
                     <div className="flex items-baseline justify-between gap-4">
-                      <strong className={notice.read ? "font-medium" : "font-bold"}>{notice.source ? notice.title : t(notice.title)}</strong>
+                      <strong className={notice.read ? "font-medium" : "font-bold"}>{!notice.source || notice.source === "recap" ? t(notice.title) : notice.title}</strong>
                       <time dateTime={notice.createdAt} className="shrink-0 text-xs text-muted-foreground">
                         {new Date(notice.createdAt).toLocaleString(locale)}
                       </time>
                     </div>
-                    <p className="break-words text-muted-foreground">{agentNoticeText(notice, t)}</p>
+                    <p className="break-words text-muted-foreground">{noticeText(notice, t)}</p>
+                    {notice.source === "recap" && (
+                      <Link className="self-start text-sm font-medium underline underline-offset-2"
+                        href={`/project/${encodeURIComponent(project)}/recap`} onClick={close}>{t("Open Recap")}</Link>
+                    )}
                     {notice.source && Object.hasOwn(agents, notice.source) && notice.level !== "success" && (
                       <Button variant="secondary" className="self-start" disabled={busy} onClick={() => void drive(async () => {
                         await invoke("agents.retry", { project, agent: notice.source });
@@ -205,7 +210,8 @@ export function DesktopControlsProvider({ children }: { children: ReactNode }) {
   );
 }
 
-function agentNoticeText(notice: Notice, t: ReturnType<typeof useDesktopLocale>["t"]) {
+function noticeText(notice: Notice, t: ReturnType<typeof useDesktopLocale>["t"]) {
+  if (notice.source === "recap") return t(notice.message);
   if (!notice.source || !Object.hasOwn(agents, notice.source)) return notice.message;
   const imported = /^Connected · (\d+) files · (\d+) records imported$/.exec(notice.message);
   if (imported) return t("Connected · {files} files · {records} records imported", { files: imported[1], records: imported[2] });

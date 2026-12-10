@@ -3,10 +3,11 @@ import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { benchmarkPages, stageSource } from "./source.mjs";
+import { benchmarkPages, recapPages, stageSource } from "./source.mjs";
 import { bundleTranscript } from "./transcript.mjs";
 import { benchmarkCatalog } from "./overlay/src/features/benchmarks/catalog.mjs";
 
+const desktopPages = [...benchmarkPages, ...recapPages];
 const root = path.dirname(fileURLToPath(import.meta.url));
 const workspace = path.join(root, ".workspace");
 const web = path.join(workspace, "web");
@@ -204,12 +205,12 @@ replace(appShellUserMenu, '        onCloseAutoFocus={onCloseAutoFocus}', `      
         }}`);
 
 const authenticatedLayout = path.join(src, "components/layouts/app-layout/variants/AuthenticatedLayout.tsx");
-const benchmarkPathnames = JSON.stringify(benchmarkPages.map(file => "/" + file.replace(/(?:\/index)?\.tsx$/, "")));
+const desktopPathnames = JSON.stringify(desktopPages.map(file => "/" + file.replace(/(?:\/index)?\.tsx$/, "")));
 const defaultHead = path.join(src, "components/layouts/default-head/DefaultHead.tsx");
-// Benchmark pages set their own document titles for catalog and detail navigation.
-replace(defaultHead, "<title>{title}</title>", "{!" + benchmarkPathnames + ".includes(pathname) && <title>{title}</title>}");
+// Desktop pages set their own localized document titles.
+replace(defaultHead, "<title>{title}</title>", "{!" + desktopPathnames + ".includes(pathname) && <title>{title}</title>}");
 replace(authenticatedLayout, "<title>{metadata.title}</title>",
-  "{!" + benchmarkPathnames + ".includes(router.pathname) && <title>{metadata.title}</title>}");
+  "{!" + desktopPathnames + ".includes(router.pathname) && <title>{metadata.title}</title>}");
 write(authenticatedLayout, 'import { useDesktopControls } from "@/src/confuse/DesktopControls";\nimport { useDesktopLocale } from "@/src/confuse/DesktopLocale";\nimport { languages } from "@/src/confuse/locale.mjs";\n' + read(authenticatedLayout));
 replace(authenticatedLayout, '  const userMenuItems: UserNavigationItem[] = [', `  const { locale, selectLanguage, t } = useDesktopLocale();
   const { unread, requestAccountPanel } = useDesktopControls();
@@ -479,7 +480,17 @@ replace(refreshButton, '? "Auto-refresh off"\n                    : `Every ${opt
 const navigationFilters = path.join(src, "components/layouts/app-layout/utils/navigationFilters.ts");
 replace(navigationFilters, "      ctx.uiCustomization &&\n", "      ctx.uiCustomization?.visibleModules &&\n");
 const navigationRoutes = path.join(src, "components/layouts/routes.tsx");
-replace(navigationRoutes, "  BellRing,\n  Database,", "  BellRing,\n  Compass,\n  Database,");
+replace(navigationRoutes, "  BellRing,\n  Database,", "  BellRing,\n  Compass,\n  Database,\n  Layers,");
+replace(navigationRoutes, '  {\n    title: "Topics",', `  {
+    title: "Recap",
+    href: "/project/[projectId]/recap",
+    isActive: matchesPathname(["/project/[projectId]/recap"]),
+    icon: Layers,
+    group: RouteGroup.Observability,
+    section: RouteSection.Main,
+  },
+  {
+    title: "Topics",`);
 replace(navigationRoutes, '  {\n    title: "Experiments",', `  {
     title: "Benchmark Discovery",
     href: "/project/[projectId]/benchmarks",
@@ -586,7 +597,7 @@ execFileSync(process.execPath, [path.join(icons, "scripts/generate.cjs")], { std
 
 const catalog = json(path.join(web, "confuse-upstream.json"));
 const sha = await import("node:crypto").then(({ createHash }) => filename => createHash("sha256").update(readFileSync(filename)).digest("hex"));
-catalog.desktopEntries = Object.fromEntries(benchmarkPages.map(file => [file, sha(path.join(src, "pages", file))]));
+catalog.desktopEntries = Object.fromEntries(desktopPages.map(file => [file, sha(path.join(src, "pages", file))]));
 catalog.benchmarkSources = Object.fromEntries(benchmarkCatalog.entries.map(({ id, sources }) => [id, sources.map(({ url }) => url)]));
 catalog.localAdaptations = Object.fromEntries(Object.entries(catalog.entries).flatMap(([file, original]) => {
   const staged = sha(path.join(web, "src/pages", file));
