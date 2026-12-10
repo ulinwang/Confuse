@@ -383,6 +383,34 @@ for (const [file, title] of [
   write(page, source.replaceAll(term, `${term}, translateTitle: true`));
 }
 
+const promptDetail = path.join(src, "features/prompts/components/PromptDetail.tsx");
+localeHook(promptDetail);
+replace(promptDetail, '  const projectId = useProjectIdFromURL();', '  const { t } = useDesktopLocale();\n  const projectId = useProjectIdFromURL();');
+replace(promptDetail, `  const promptHistory = api.prompts.allVersions.useQuery(promptHistoryInput, {
+    enabled: Boolean(projectId),
+  });
+  const prompt = currentPromptVersion`, `  const recapPromptId = router.query.recapPromptId;
+  const promptHistory = api.prompts.allVersions.useQuery(promptHistoryInput, {
+    enabled: Boolean(projectId),
+    ...(recapPromptId !== undefined && { refetchOnMount: "always" as const }),
+  });
+  const prompt = recapPromptId !== undefined
+    ? promptHistory.data?.promptVersions.find((version) => version.id === recapPromptId)
+    : currentPromptVersion`);
+replace(promptDetail, '  if (!promptHistory.data || !prompt) {', `  if (recapPromptId !== undefined && promptHistory.isSuccess && !promptHistory.isFetching && !prompt) {
+    return <Page headerProps={{ title: t("Prompts") }}>
+      <p role="status" className="p-3 text-sm text-muted-foreground">{t("Saved Prompt version was deleted.")}</p>
+    </Page>;
+  }
+  if (!promptHistory.data || !prompt || (recapPromptId !== undefined && promptHistory.isFetching)) {`);
+replace(promptDetail, '                  setCurrentPromptVersion(version);\n                  setCurrentPromptLabel(null);', `                  if (recapPromptId !== undefined && version !== prompt.version) {
+                    const { recapPromptId: _recapPromptId, label: _label, ...query } = router.query;
+                    void router.replace({ pathname: router.pathname, query: { ...query, version } }, undefined, { shallow: true });
+                  } else {
+                    setCurrentPromptVersion(version);
+                    setCurrentPromptLabel(null);
+                  }`);
+
 const accountSettings = path.join(src, "features/account/AccountSettingsPage.tsx");
 localeHook(accountSettings);
 removeBetween(accountSettings, 'import {\n  Dialog,\n', 'import { useSession }');

@@ -24,6 +24,7 @@ const CONNECTION: &str = "recap-model";
 #[derive(Default)]
 struct Model {
     requests: Mutex<Vec<Vec<Value>>>,
+    compositions: AtomicUsize,
     pause_at: AtomicUsize,
     entered: AtomicBool,
     malformed: AtomicBool,
@@ -88,10 +89,10 @@ async fn complete(
                 let prompt = trace["prompt"].as_str().unwrap_or_default();
                 let mut item = json!({"traceId": trace["traceId"]});
                 if prompt.contains("Draft a launch note") {
-                    item["scenario"] = json!({"key":"launch-notes","label":"Prepare launch notes","summary":"Draft release notes based on changes and an audience."});
+                    item["scenario"] = json!({"key":"launch-notes","label":"Prepare launch notes","summary":prompt});
                 }
                 if trace["observations"].to_string().contains("Verification failed") {
-                    item["behavior"] = json!({"key":"unchecked-claim","label":"Unchecked release claim","summary":"The Agent presented an unverified claim as confirmed."});
+                    item["behavior"] = json!({"key":"unchecked-claim","label":"Unchecked release claim","summary":trace["observations"][0]["status"]});
                 }
                 if prompt == "Make it better." || prompt == "Fix everything." {
                     item["advice"] = json!({"key": if prompt.starts_with("Make") {"success-criteria"} else {"scope"}, "reason":"Specify the output and what counts as success.","rewrite":"Rewrite the notes for customers in three bullets and list only verified changes."});
@@ -101,14 +102,22 @@ async fn complete(
             items.push(json!({"traceId":"other-project-trace","scenario":{"key":"launch-notes","label":"Foreign","summary":"Fabricated evidence."}}));
             json!({"items": items})
         }
-        "compose" => json!({"items": input["groups"].as_array().unwrap().iter().map(|group| {
-            let (title, content) = if group["kind"] == "prompt" {
-                ("Launch notes", "Draft notes for {{audience}} using {{changes}}.")
-            } else {
-                ("Verify release claims", "## Verify each claim\n\nCheck the release source before making a claim.")
-            };
-            json!({"groupId":group["groupId"],"title":title,"description":"Use source evidence for release notes.","content":content})
-        }).collect::<Vec<_>>() }),
+        "compose" => {
+            model.compositions.fetch_add(1, SeqCst);
+            json!({"items": input["groups"].as_array().unwrap().iter().map(|group| {
+                let (title, content) = if group["kind"] == "prompt" {
+                    ("Launch notes", "Draft notes for {{audience}} using {{changes}}.")
+                } else {
+                    ("Verify release claims", "## Verify each claim\n\nCheck the release source before making a claim.")
+                };
+                let content = if group["samples"].to_string().contains("source checklist") {
+                    format!("{content}\n\nUse the source checklist.")
+                } else {
+                    content.to_owned()
+                };
+                json!({"groupId":group["groupId"],"title":title,"description":"Use source evidence for release notes.","content":content})
+            }).collect::<Vec<_>>() })
+        }
         operation => panic!("unexpected model operation {operation}"),
     };
     (
@@ -174,6 +183,173 @@ fn wait_for_run(app: &mut Desktop, id: &Value, status: &str) -> Value {
     app.wait_for("recap.state", |value| {
         value["run"]["id"] == *id && value["run"]["status"] == status
     })
+}
+
+fn launch_note_traces() -> [Record; 2] {
+    [
+        record(
+            "agent-a",
+            "Codex",
+            "Draft a launch note for the dashboard.",
+            true,
+        ),
+        record(
+            "agent-b",
+            "Codex",
+            "Draft a launch note for existing customers.",
+            true,
+        ),
+    ]
+}
+
+fn accept_card(card: &Value) -> Value {
+    json!({"cardId":card["id"],"decision":"accept","revision":card["revision"]})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_regenerates_pending_drafts_when_their_evidence_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    store
+        .ingest(DEFAULT_PROJECT, &launch_note_traces())
+        .unwrap();
+    let mut app = Desktop::launch(dir.path());
+    let first = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    wait_for_run(&mut app, &first["run"]["id"], "succeeded");
+    let original = list(&mut app, DEFAULT_PROJECT, "pending");
+    assert_eq!(original.len(), 2);
+    assert_eq!(model.compositions.load(SeqCst), 1);
+
+    let mut edited = record(
+        "agent-a",
+        "Codex",
+        "Draft a launch note using the source checklist.",
+        true,
+    );
+    edited.observation.as_mut().unwrap().status_message =
+        Some("Verification failed to use the source checklist.".to_owned());
+    store.ingest(DEFAULT_PROJECT, &[edited]).unwrap();
+    let run = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &run["id"], "succeeded");
+    let refreshed = list(&mut app, DEFAULT_PROJECT, "pending");
+    assert_eq!(refreshed.len(), 2);
+    for old in &original {
+        let new = refreshed
+            .iter()
+            .find(|card| card["id"] == old["id"])
+            .unwrap();
+        assert_eq!(new["evidenceCount"], old["evidenceCount"]);
+        assert_ne!(new["evidence"], old["evidence"]);
+        assert!(
+            new["content"]
+                .as_str()
+                .unwrap()
+                .contains("Use the source checklist."),
+            "{new}"
+        );
+        assert_ne!(new["revision"], old["revision"]);
+        let refusal = app.exchange("recap.decide", accept_card(old));
+        assert!(
+            refusal["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("Recap card changed")),
+            "{refusal}"
+        );
+    }
+    assert_eq!(model.compositions.load(SeqCst), 2);
+
+    let run = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &run["id"], "succeeded");
+    assert_eq!(model.compositions.load(SeqCst), 2);
+    assert_eq!(list(&mut app, DEFAULT_PROJECT, "pending"), refreshed);
+
+    let legacy_id = refreshed[0]["id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    db.execute(
+        "UPDATE recap_cards SET data=json_remove(data,'$.draftEvidence') WHERE project=?1 AND id=?2",
+        [DEFAULT_PROJECT, legacy_id],
+    ).unwrap();
+    let legacy = list(&mut app, DEFAULT_PROJECT, "pending");
+    let legacy = legacy.iter().find(|card| card["id"] == legacy_id).unwrap();
+    let refusal = app.exchange("recap.decide", accept_card(legacy));
+    assert!(
+        refusal["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Run Recap again")),
+        "{refusal}"
+    );
+
+    let run = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &run["id"], "succeeded");
+    assert_eq!(model.compositions.load(SeqCst), 3);
+    for card in list(&mut app, DEFAULT_PROJECT, "pending") {
+        assert_eq!(
+            app.request("recap.decide", accept_card(&card))["status"],
+            "accepted"
+        );
+    }
+    let prompts = store.resources(DEFAULT_PROJECT, "prompts").unwrap();
+    let skills = store.resources(DEFAULT_PROJECT, "skills").unwrap();
+    assert!(
+        prompts[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Use the source checklist.")
+    );
+    assert!(
+        skills[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Use the source checklist.")
+    );
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_task_set_keeps_a_deleted_prompt_version_distinct_from_its_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = setup(dir.path()).await;
+    store
+        .ingest(DEFAULT_PROJECT, &launch_note_traces())
+        .unwrap();
+    let mut app = Desktop::launch(dir.path());
+    let first = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    wait_for_run(&mut app, &first["run"]["id"], "succeeded");
+    let pending = list(&mut app, DEFAULT_PROJECT, "pending");
+    let prompt = pending
+        .iter()
+        .find(|card| card["kind"] == "prompt")
+        .unwrap();
+    let accepted = app.request("recap.decide", accept_card(prompt));
+    let original = &accepted["asset"];
+    let id = original["id"].as_str().unwrap();
+    let before = list(&mut app, DEFAULT_PROJECT, "task-set");
+    assert_eq!(before[0]["asset"]["id"], id);
+
+    assert!(
+        store
+            .delete_resource(DEFAULT_PROJECT, "prompts", id)
+            .unwrap()
+    );
+    let replacement = store
+        .put_resource(
+            DEFAULT_PROJECT,
+            "prompts",
+            json!({
+                "name":original["name"],"prompt":"A different prompt with the same name."
+            }),
+        )
+        .unwrap();
+    assert_eq!(replacement["version"], original["version"]);
+    assert_ne!(replacement["id"], id);
+
+    let after = list(&mut app, DEFAULT_PROJECT, "task-set");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["asset"]["id"], id);
+    assert_eq!(after[0]["asset"]["available"], false);
+    assert_eq!(before[0]["asset"]["available"], true);
+    assert_eq!(after[0]["content"], prompt["content"]);
+    app.quit();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -351,7 +527,7 @@ async fn recap_decisions_save_the_existing_assets_and_roll_back_on_error() {
         WHEN NEW.status='accepted' BEGIN SELECT RAISE(ABORT,'simulated database error'); END;",
     )
     .unwrap();
-    let accept = json!({"cardId":prompt["id"],"decision":"accept"});
+    let accept = accept_card(prompt);
     assert!(app.exchange("recap.decide", accept.clone())["error"].is_string());
     assert!(
         store
@@ -374,18 +550,12 @@ async fn recap_decisions_save_the_existing_assets_and_roll_back_on_error() {
             .unwrap()
             .contains("{{audience}}")
     );
-    let adopted_skill = app.request(
-        "recap.decide",
-        json!({"cardId":skill["id"],"decision":"accept"}),
-    );
+    let adopted_skill = app.request("recap.decide", accept_card(skill));
     let skills = store.resources(DEFAULT_PROJECT, "skills").unwrap();
     assert_eq!(skills.len(), 1);
     assert_eq!(adopted_skill["asset"]["id"], skills[0]["id"]);
     assert_eq!(skills[0]["files"][0]["content"], skill["content"]);
-    app.request(
-        "recap.decide",
-        json!({"cardId":advice["id"],"decision":"accept"}),
-    );
+    app.request("recap.decide", accept_card(advice));
     app.request(
         "recap.decide",
         json!({"cardId":dismiss["id"],"decision":"dismiss"}),

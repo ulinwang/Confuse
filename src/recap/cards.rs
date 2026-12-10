@@ -41,6 +41,14 @@ impl Kind {
     fn minimum(self) -> usize {
         if self == Self::Advice { 1 } else { 2 }
     }
+
+    fn resource_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Prompt => Some("prompts"),
+            Self::Skill => Some("skills"),
+            Self::Advice => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -61,6 +69,15 @@ struct Group {
     advice: Option<Advice>,
 }
 
+impl Group {
+    fn draft_input(&self) -> Value {
+        json!({
+            "groupId":self.id,"kind":self.kind,"key":self.key,"label":self.label,
+            "evidenceCount":self.evidence_count,"samples":self.evidence,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Card {
@@ -75,29 +92,40 @@ struct Card {
     after: Option<String>,
     evidence_count: usize,
     evidence: Vec<EvidenceLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_evidence: Option<String>,
 }
 
 impl Card {
-    fn from_group(group: Group, draft: Option<Draft>) -> Result<Self> {
-        let (title, description, content, before, after) = match (draft, group.advice) {
-            (Some(draft), _) => {
-                let title = clip(&draft.title, 160);
-                let description = clip(&draft.description, 640);
-                let content = clip(&draft.content, 8_000);
-                if title.is_empty() || description.is_empty() || content.is_empty() {
-                    return Err(RunError("invalid-response").into());
+    fn from_group(group: Group, draft: Option<(Draft, String)>) -> Result<Self> {
+        let (title, description, content, before, after, draft_evidence) =
+            match (draft, group.advice) {
+                (Some((draft, evidence)), _) => {
+                    let title = clip(&draft.title, 160);
+                    let description = clip(&draft.description, 640);
+                    let content = clip(&draft.content, 8_000);
+                    if title.is_empty() || description.is_empty() || content.is_empty() {
+                        return Err(RunError("invalid-response").into());
+                    }
+                    (
+                        title,
+                        description,
+                        Some(content),
+                        None,
+                        None,
+                        Some(evidence),
+                    )
                 }
-                (title, description, Some(content), None, None)
-            }
-            (_, Some(advice)) => (
-                group.label.clone(),
-                advice.reason,
-                None,
-                Some(advice.before),
-                Some(advice.after),
-            ),
-            _ => bail!("Recap card is missing its draft"),
-        };
+                (_, Some(advice)) => (
+                    group.label.clone(),
+                    advice.reason,
+                    None,
+                    Some(advice.before),
+                    Some(advice.after),
+                    None,
+                ),
+                _ => bail!("Recap card is missing its draft"),
+            };
         Ok(Self {
             id: group.id,
             key: group.key,
@@ -110,6 +138,7 @@ impl Card {
             after,
             evidence_count: group.evidence_count,
             evidence: group.evidence,
+            draft_evidence,
         })
     }
 
@@ -130,10 +159,11 @@ impl Card {
         ))
     }
 
-    fn live_evidence(&mut self, conn: &Connection, project: &str) -> Result<()> {
+    fn live_evidence(&mut self, conn: &Connection, project: &str) -> Result<bool> {
         let mut check =
             conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM traces WHERE project=?1 AND id=?2)")?;
-        let mut live = Vec::with_capacity(self.evidence.len());
+        let count = self.evidence.len();
+        let mut live = Vec::with_capacity(count);
         for entry in self.evidence.drain(..) {
             if check.query_row(params![project, entry.trace_id], |row| {
                 row.get::<_, bool>(0)
@@ -144,13 +174,29 @@ impl Card {
             }
         }
         self.evidence = live;
-        Ok(())
+        Ok(self.evidence.len() == count)
     }
 
-    fn wire(&self, status: &str, asset: Option<&Value>) -> Result<Value> {
+    fn wire(
+        &self,
+        conn: &Connection,
+        project: &str,
+        status: &str,
+        mut asset: Option<Value>,
+        revision: &str,
+    ) -> Result<Value> {
+        if let Some((asset, kind)) = asset.as_mut().zip(self.kind.resource_kind()) {
+            let available: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resources WHERE project=?1 AND kind=?2 AND id=?3)",
+                params![project, kind, asset["id"].as_str()],
+                |row| row.get(0),
+            )?;
+            asset["available"] = json!(available);
+        }
         let mut wire = serde_json::to_value(self)?;
         if self.kind == Kind::Skill {
             let name = asset
+                .as_ref()
                 .and_then(|value| value["name"].as_str())
                 .unwrap_or_default();
             wire["content"] = json!(if name.is_empty() {
@@ -160,6 +206,7 @@ impl Card {
             });
         }
         wire["status"] = json!(status);
+        wire["revision"] = json!(revision);
         wire["asset"] = json!(asset);
         Ok(wire)
     }
@@ -201,20 +248,23 @@ pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Re
         if group.evidence_count < group.kind.minimum() {
             continue;
         }
-        match existing.remove(&group.id) {
-            Some(None) => {}
-            Some(Some(raw)) => {
-                let mut card: Card = decode(&raw)?;
-                if group.kind == Kind::Advice {
-                    card = Card::from_group(group, None)?;
-                } else {
-                    card.evidence_count = group.evidence_count;
-                    card.evidence = group.evidence;
-                }
-                cards.push(card);
-            }
-            None if group.kind == Kind::Advice => cards.push(Card::from_group(group, None)?),
-            None => pending.push(group),
+        let previous = match existing.remove(&group.id) {
+            Some(None) => continue,
+            pending => pending.flatten(),
+        };
+        if group.kind == Kind::Advice {
+            cards.push(Card::from_group(group, None)?);
+            continue;
+        }
+        let input = group.draft_input();
+        let evidence = stable_id(&[&input.to_string()], 16);
+        let card = previous.as_deref().map(decode::<Card>).transpose()?;
+        if let Some(card) = card
+            && card.draft_evidence.as_ref() == Some(&evidence)
+        {
+            cards.push(card);
+        } else {
+            pending.push((group, input, evidence));
         }
     }
     let mut pending = pending.into_iter();
@@ -223,15 +273,7 @@ pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Re
         if batch.is_empty() {
             break;
         }
-        let input = batch
-            .iter()
-            .map(|group| {
-                json!({
-                    "groupId":group.id,"kind":group.kind,"key":group.key,"label":group.label,
-                    "evidenceCount":group.evidence_count,"samples":group.evidence,
-                })
-            })
-            .collect::<Vec<_>>();
+        let input = batch.iter().map(|(_, input, _)| input).collect::<Vec<_>>();
         let output: Drafts = model_json(
             run,
             provider,
@@ -244,11 +286,11 @@ pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Re
             .into_iter()
             .map(|draft| (draft.group_id.clone(), draft))
             .collect::<HashMap<_, _>>();
-        for group in batch {
+        for (group, _, evidence) in batch {
             let draft = drafts
                 .remove(&group.id)
                 .ok_or(RunError("invalid-response"))?;
-            cards.push(Card::from_group(group, Some(draft))?);
+            cards.push(Card::from_group(group, Some((draft, evidence)))?);
         }
     }
     let obsolete = existing
@@ -370,8 +412,7 @@ pub(super) fn publish(tx: &Transaction<'_>, run: &Run, review: Review, now: i64)
     )?;
     let mut update = tx.prepare_cached("UPDATE recap_cards SET data=?3 WHERE project=?1 AND id=?2 AND status='pending' AND data<>?3")?;
     for mut card in review.cards {
-        card.live_evidence(tx, &run.project)?;
-        if card.evidence.len() < card.kind.minimum() {
+        if !card.live_evidence(tx, &run.project)? || card.evidence.len() < card.kind.minimum() {
             remove.execute(params![run.project, card.id])?;
             continue;
         }
@@ -418,7 +459,7 @@ pub(super) fn list(store: &Store, project: &str, payload: &Value) -> Result<Valu
             let mut card: Card = decode(&raw)?;
             card.live_evidence(conn, project)?;
             let asset = asset.as_deref().map(decode::<Value>).transpose()?;
-            card.wire(&status,asset.as_ref())
+            card.wire(conn, project, &status, asset, &stable_id(&[&raw], 16))
         }).collect::<Result<Vec<_>>>()?;
         Ok(json!({"items":items,"nextCursor":next}))
     })
@@ -447,14 +488,21 @@ pub(super) fn decide(store: &Store, project: &str, payload: &Value) -> Result<Va
             .optional()?
             .context("Recap card is unavailable")?;
         let mut card: Card = decode(&raw)?;
-        card.live_evidence(tx, project)?;
+        let evidence_is_complete = card.live_evidence(tx, project)?;
+        let revision = stable_id(&[&raw], 16);
         if status != "pending" {
             let asset = asset.as_deref().map(decode::<Value>).transpose()?;
-            return card.wire(&status, asset.as_ref());
+            return card.wire(tx, project, &status, asset, &revision);
         }
         let asset = if decision == "accepted" {
             ensure!(
-                card.evidence.len() >= card.kind.minimum(),
+                payload["revision"] == revision,
+                "Recap card changed. Review the updated draft before accepting."
+            );
+            ensure!(
+                evidence_is_complete
+                    && card.evidence.len() >= card.kind.minimum()
+                    && (card.kind == Kind::Advice || card.draft_evidence.is_some()),
                 "Recap evidence changed. Run Recap again before accepting this card."
             );
             save_asset(tx, project, &card)?
@@ -466,15 +514,13 @@ pub(super) fn decide(store: &Store, project: &str, payload: &Value) -> Result<Va
             "UPDATE recap_cards SET status=?3,asset=?4,decided_ns=?5 WHERE project=?1 AND id=?2",
             params![project, id, decision, encoded, now_ns()],
         )?;
-        card.wire(decision, asset.as_ref())
+        card.wire(tx, project, decision, asset, &revision)
     })
 }
 
 fn save_asset(tx: &Transaction<'_>, project: &str, card: &Card) -> Result<Option<Value>> {
-    let kind = match card.kind {
-        Kind::Prompt => "prompts",
-        Kind::Skill => "skills",
-        Kind::Advice => return Ok(None),
+    let Some(kind) = card.kind.resource_kind() else {
+        return Ok(None);
     };
     let mut name = card.name();
     let exists: bool = tx.query_row(

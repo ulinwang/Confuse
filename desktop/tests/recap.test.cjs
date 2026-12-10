@@ -30,6 +30,7 @@ test("Recap and its card actions have Simplified Chinese labels", () => {
   assert.equal(chinese.Advice, "建议");
   assert.equal(chinese["Show patterns"], "查看错误模式");
   assert.equal(chinese["Open Recap"], "打开回顾");
+  assert.equal(chinese["Saved Prompt version was deleted."], "原提示词版本已删除。");
 });
 
 const staged = path.join(__dirname, "../next/.workspace/web");

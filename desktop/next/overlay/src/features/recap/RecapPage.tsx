@@ -16,10 +16,10 @@ import { getPromptDetailHref } from "@/src/features/prompts/utils";
 type Kind = "prompt" | "skill" | "advice";
 type View = "pending" | "task-set";
 type Decision = "accept" | "dismiss";
-type Asset = { kind: "prompt" | "skill"; name: string; version: number };
+type Asset = { kind: "prompt" | "skill"; id: string; name: string; version: number; available: boolean };
 type Evidence = { traceId: string; source: string; summary: string };
 type RecapCard = {
-  id: string; kind: Kind; title: string; description: string; content: string | null;
+  id: string; revision: string; kind: Kind; title: string; description: string; content: string | null;
   status: "pending" | "accepted" | "dismissed"; before: string | null; after: string | null;
   pattern: string | null; evidenceCount: number; evidence: Evidence[]; asset: Asset | null;
 };
@@ -69,6 +69,7 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
   const listing = useInfiniteQuery({
     queryKey: ["recap-cards", project, view, state.data?.lastSuccessAt],
     enabled: Boolean(state.data?.providerId),
+    ...(view === "task-set" && { refetchOnMount: "always" as const }),
     initialPageParam: null as string | null,
     queryFn: ({ pageParam }) => invoke<CardPage>("recap.list", { project, view, cursor: pageParam }),
     getNextPageParam: (page) => page.nextCursor ?? undefined,
@@ -92,8 +93,15 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
     setError("");
     try { await perform(); }
     catch (failure) {
-      setError(failure instanceof Error && failure.message.includes("Recap evidence changed")
-        ? "Some source traces changed. Run Recap again to refresh the evidence." : errorLabel);
+      const message = failure instanceof Error ? failure.message : "";
+      if (message.includes("Recap card changed")) {
+        setError("This card changed. Review the updated draft before accepting.");
+        await listing.refetch();
+        setFocus((turn) => turn + 1);
+      } else {
+        setError(message.includes("Recap evidence changed")
+          ? "Some source traces changed. Run Recap again to refresh the evidence." : errorLabel);
+      }
     }
     finally { setBusy(false); }
   }
@@ -114,7 +122,7 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
 
   function decide(card: RecapCard, decision: Decision) {
     void action("Could not save this decision. Try again.", async () => {
-      const result = await invoke<RecapCard>("recap.decide", { project, cardId: card.id, decision });
+      const result = await invoke<RecapCard>("recap.decide", { project, cardId: card.id, revision: card.revision, decision });
       setSaved(result.status === "accepted" ? result : undefined);
       await Promise.all([queryClient.invalidateQueries({ queryKey: ["recap-cards", project] }), state.refetch()]);
       setIndex(activeIndex);
@@ -164,7 +172,7 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
                 <div className="relative isolate pb-3">
                   {(cards.length > 2 || listing.hasNextPage) && <Card aria-hidden="true" className="pointer-events-none absolute inset-x-4 bottom-0 top-4 z-0 bg-muted shadow-none" />}
                   {cards.length > 1 && <Card aria-hidden="true" className="pointer-events-none absolute inset-x-2 bottom-1.5 top-2 z-0 bg-muted shadow-none" />}
-                  <ReviewCard key={current.id} card={current} project={project} heading={heading} busy={busy}
+                  <ReviewCard key={`${current.id}:${current.revision}`} card={current} project={project} heading={heading} busy={busy}
                     previous={activeIndex > 0} next={activeIndex + 1 < cards.length || Boolean(listing.hasNextPage)} onMove={go} onDecide={decide} />
                 </div>
               ) : !empty && <h2 tabIndex={-1} ref={heading} className="text-sm text-muted-foreground">{t("No cards awaiting review.")}</h2>}
@@ -334,9 +342,14 @@ function EvidenceList({ project, card }: { project: string; card: RecapCard }) {
 
 function AssetLink({ asset, project }: { asset: Asset; project: string }) {
   const { t } = useDesktopLocale();
+  if (!asset.available) {
+    return <p className="text-sm text-muted-foreground">{t(asset.kind === "prompt" ? "Saved Prompt version was deleted." : "Saved Skill version was deleted.")}</p>;
+  }
   const projectPart = encodeURIComponent(project);
   const path = asset.kind === "prompt" ? getPromptDetailHref(projectPart, asset.name) : `/project/${projectPart}/skills/${encodeURIComponent(asset.name)}`;
-  return <Link className="text-sm font-medium underline underline-offset-2" href={`${path}?version=${asset.version}`}>
+  const query = new URLSearchParams({ version: String(asset.version) });
+  if (asset.kind === "prompt") query.set("recapPromptId", asset.id);
+  return <Link className="text-sm font-medium underline underline-offset-2" href={`${path}?${query}`}>
     {t(asset.kind === "prompt" ? "Open Prompt" : "Open Skill")}
   </Link>;
 }
