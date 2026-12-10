@@ -1,7 +1,8 @@
 use super::Desktop;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use confuse::{
-    model::{Observation, Record, Trace, iso, now_ns},
+    model::{Observation, Record, Trace, iso, now_ns, stable_id},
     store::{DEFAULT_PROJECT, Store},
 };
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ const CONNECTION: &str = "recap-model";
 
 #[derive(Default)]
 struct Model {
-    requests: Mutex<Vec<Vec<String>>>,
+    requests: Mutex<Vec<Vec<Value>>>,
     pause_at: AtomicUsize,
     entered: AtomicBool,
     malformed: AtomicBool,
@@ -30,7 +31,17 @@ struct Model {
 
 impl Model {
     fn batches(&self) -> Vec<Vec<String>> {
-        self.requests.lock().unwrap().clone()
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|row| row["traceId"].as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect()
     }
 
     fn wait_until_paused(&self) {
@@ -57,12 +68,7 @@ async fn complete(
             let traces = input["traces"].as_array().unwrap();
             let batch = {
                 let mut calls = model.requests.lock().unwrap();
-                calls.push(
-                    traces
-                        .iter()
-                        .map(|trace| trace["traceId"].as_str().unwrap().to_owned())
-                        .collect(),
-                );
+                calls.push(traces.clone());
                 calls.len()
             };
             if model.pause_at.load(SeqCst) == batch {
@@ -172,16 +178,17 @@ fn wait_for_run(app: &mut Desktop, id: &Value, status: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recap_reviews_all_history_and_combines_incremental_evidence() {
+    const EARLIER_TRACE: &str = "z-old-agent";
     let dir = tempfile::tempdir().unwrap();
     let (store, model) = setup(dir.path()).await;
     let primary = record(
-        "old-agent",
+        EARLIER_TRACE,
         "Codex",
         "Draft a launch note for the new dashboard.",
         true,
     );
     let mut records = vec![primary];
-    for idx in 0..28 {
+    for idx in 0..130 {
         records.push(record(
             &format!("old-sdk-{idx:02}"),
             "SDK",
@@ -222,11 +229,11 @@ async fn recap_reviews_all_history_and_combines_incremental_evidence() {
     assert_eq!(app.request("recap.run", json!({}))["id"], *first_id);
     model.pause_at.store(0, SeqCst);
     let first = wait_for_run(&mut app, first_id, "succeeded");
-    assert_eq!(first["run"]["checkedTraces"], 29);
+    assert_eq!(first["run"]["checkedTraces"], 131);
     let initial = model.batches();
     assert!(initial.len() > 1);
-    assert_eq!(initial.iter().flatten().count(), 29);
-    assert!(initial.iter().flatten().any(|id| id == "old-agent"));
+    assert_eq!(initial.iter().flatten().count(), 131);
+    assert!(initial.iter().flatten().any(|id| id == EARLIER_TRACE));
     assert!(
         initial
             .iter()
@@ -278,7 +285,7 @@ async fn recap_reviews_all_history_and_combines_incremental_evidence() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|entry| entry["traceId"] == "old-agent")
+                .any(|entry| entry["traceId"] == EARLIER_TRACE)
         );
     }
     assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 2);
@@ -474,5 +481,152 @@ async fn recap_resumes_a_checkpoint_and_coalesces_an_overdue_week() {
     let done = wait_for_run(&mut app, &active["id"], "succeeded");
     assert_eq!(done["nextWeeklyAt"], iso(due + 4 * WEEK));
     assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 3);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_manual_snapshot_before_a_weekly_boundary_preserves_the_weekly_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record("in-manual", "SDK", "Summarize the draft.", false)],
+        )
+        .unwrap();
+    model.pause_at.store(1, SeqCst);
+    let manual = app.request("recap.run", json!({}));
+    assert_eq!(manual["kind"], "manual");
+    model.wait_until_paused();
+    assert_eq!(model.batches(), [["in-manual"]]);
+
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record(
+                "before-weekly",
+                "SDK",
+                "Summarize the approval.",
+                false,
+            )],
+        )
+        .unwrap();
+    let due = now_ns();
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    let started: i64 = db
+        .query_row(
+            "SELECT started_ns FROM recap_runs WHERE id=?1",
+            [manual["id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(started < due);
+    db.execute(
+        "UPDATE recap_settings SET next_weekly_ns=?2 WHERE project=?1",
+        rusqlite::params![DEFAULT_PROJECT, due],
+    )
+    .unwrap();
+
+    // Release the manual batch and hold the weekly batch so the due date can be checked between them.
+    model.entered.store(false, SeqCst);
+    model.pause_at.store(2, SeqCst);
+    let between = app.wait_for("recap.state", |state| {
+        state["run"]["id"] != manual["id"] || state["run"]["status"] == "succeeded"
+    });
+    assert_eq!(between["nextWeeklyAt"], iso(due));
+    model.wait_until_paused();
+    let active = app.request("recap.state", json!({}));
+    assert_eq!(active["run"]["kind"], "weekly");
+    assert_eq!(model.batches(), [["in-manual"], ["before-weekly"]]);
+    model.pause_at.store(0, SeqCst);
+    let done = wait_for_run(&mut app, &active["run"]["id"], "succeeded");
+    assert_eq!(done["run"]["analyzedTraces"], 1);
+    assert_eq!(done["nextWeeklyAt"], iso(due + WEEK));
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_reviews_text_parts_from_ingested_otlp_messages() {
+    const TRACE_ID: &str = "0123456789abcdef0123456789abcdef";
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let key = store.create_key(DEFAULT_PROJECT, "sdk").unwrap();
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+    let desktop = app.request("desktop.get-state", json!({}));
+    let endpoint = desktop["sdkEndpoint"].as_str().unwrap();
+    let inputs = json!([
+        {"role":"system","parts":[{"type":"text","content":"System instructions."}]},
+        {"role":"user","parts":[{"type":"text","content":"Earlier question."}]},
+        {"role":"user","parts":[
+            {"type":"text","content":"Summarize the changelog."},
+            {"type":"text","content":"Include verified changes only."}
+        ]}
+    ]);
+    let outputs = json!([{"role":"assistant","parts":[
+        {"type":"tool_call","id":"lookup","name":"find_release","arguments":{"marker":"Internal fixture."}},
+        {"type":"text","content":"Two releases shipped."},
+        {"type":"text","content":"Both verified."}
+    ],"finish_reason":"stop"}]);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{endpoint}/api/public/otel/v1/traces"))
+        .header(
+            "authorization",
+            format!(
+                "Basic {}",
+                STANDARD.encode(format!("{}:{}", key.public_key, key.secret_key))
+            ),
+        )
+        .json(&json!({"resourceSpans":[{"scopeSpans":[{"spans":[{
+            "traceId":TRACE_ID,"spanId":"0123456789abcdef","name":"gen ai fixture",
+            "startTimeUnixNano":OLD.to_string(),"endTimeUnixNano":(OLD + 100).to_string(),
+            "attributes":[
+                {"key":"gen_ai.request.model","value":{"stringValue":"fixture"}},
+                {"key":"gen_ai.input.messages","value":{"stringValue":inputs.to_string()}},
+                {"key":"gen_ai.output.messages","value":{"stringValue":outputs.to_string()}}
+            ]
+        }]}]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let trace = store.trace(DEFAULT_PROJECT, TRACE_ID).unwrap().unwrap();
+    assert_eq!(trace.input, inputs);
+    assert_eq!(trace.output, outputs);
+
+    // This is the cache entry left by a Recap that found no text in the same Trace.
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO recap_summaries(project,trace,fingerprint,signals) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![
+            DEFAULT_PROJECT,
+            TRACE_ID,
+            stable_id(&["null"], 32),
+            r#"{"source":"","scenario":null,"behavior":null,"advice":null}"#
+        ],
+    )
+    .unwrap();
+
+    let run = app.request("recap.run", json!({}));
+    let done = wait_for_run(&mut app, &run["id"], "succeeded");
+    assert_eq!(done["run"]["checkedTraces"], 1);
+    assert_eq!(done["run"]["analyzedTraces"], 1);
+    assert_eq!(model.batches(), [[TRACE_ID]]);
+    let submissions = model.requests.lock().unwrap();
+    let evidence = &submissions[0][0];
+    assert_eq!(
+        evidence["prompt"],
+        "Summarize the changelog.\nInclude verified changes only."
+    );
+    assert_eq!(evidence["reply"], "Two releases shipped.\nBoth verified.");
+    assert_eq!(evidence["observations"][0]["output"], evidence["reply"]);
     app.quit();
 }

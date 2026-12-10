@@ -24,6 +24,7 @@ struct Run {
     provider: String,
     kind: String,
     claim: String,
+    started_ns: i64,
 }
 
 #[derive(Serialize)]
@@ -205,11 +206,15 @@ fn claim(store: &Store, now: i64) -> Result<Option<Run>> {
         }
         let token = Uuid::new_v4().to_string();
         let next = tx.query_row(
-            "SELECT project,id,provider,kind,started_ns IS NULL FROM recap_runs WHERE status='queued'
+            "SELECT project,id,provider,kind,started_ns FROM recap_runs WHERE status='queued'
              ORDER BY queued_ns,rowid LIMIT 1",
-            [], |row| Ok((Run {
-                project: row.get(0)?, id: row.get(1)?, provider: row.get(2)?, kind: row.get(3)?, claim: token,
-            }, row.get::<_,bool>(4)?)),
+            [], |row| {
+                let started_ns: Option<i64> = row.get(4)?;
+                Ok((Run {
+                    project: row.get(0)?, id: row.get(1)?, provider: row.get(2)?, kind: row.get(3)?, claim: token,
+                    started_ns: started_ns.unwrap_or(now),
+                }, started_ns.is_none()))
+            },
         ).optional()?;
         let Some((run, first_start)) = next else { return Ok(None) };
         if first_start {
@@ -219,7 +224,7 @@ fn claim(store: &Store, now: i64) -> Result<Option<Run>> {
                 params![run.project,run.id],
             )?;
             tx.execute("UPDATE recap_runs SET total=?3,started_ns=?4 WHERE project=?1 AND id=?2",
-                params![run.project,run.id,i64::try_from(total)?,now])?;
+                params![run.project,run.id,i64::try_from(total)?,run.started_ns])?;
         }
         tx.execute(
             "UPDATE recap_runs SET status='running',claim=?3 WHERE project=?1 AND id=?2",
@@ -295,8 +300,9 @@ async fn process(store: &Store, run: &Run) -> Result<()> {
         let created = cards::publish(tx, run, review, now)?;
         analysis::publish(tx, run)?;
         let config = settings(tx, &run.project)?.context("Recap settings are unavailable")?;
+        // A run covers the weekly boundary when its snapshot was taken at or after it.
         let next = match config.next_weekly {
-            Some(due) if due <= now => next_weekly(due, now),
+            Some(due) if due <= run.started_ns => next_weekly(due, run.started_ns),
             Some(due) => due,
             None => now + WEEK,
         };

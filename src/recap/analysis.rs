@@ -407,7 +407,12 @@ fn prompt_text(value: &Value) -> Option<String> {
                 .iter()
                 .rev()
                 .find(|message| message["role"] == "user")?;
-            visible_text(&message["content"], 1_800)
+            let content = visible_text(&message["content"], 1_800);
+            if content.is_empty() {
+                visible_text(message, 1_800)
+            } else {
+                content
+            }
         }
         _ => visible_text(value, 1_800),
     };
@@ -439,6 +444,7 @@ fn visible_text(value: &Value, budget: usize) -> String {
                 }
             }
             Value::Object(fields) => {
+                let start = text.len();
                 if let Some(child) = [
                     "text", "content", "messages", "prompt", "query", "message", "answer", "output",
                 ]
@@ -446,6 +452,22 @@ fn visible_text(value: &Value, budget: usize) -> String {
                 .find_map(|key| fields.get(*key).filter(|value| !value.is_null()))
                 {
                     append(child, text, budget, depth - 1);
+                }
+                if text.len() == start
+                    && let Some(parts) = fields.get("parts").and_then(Value::as_array)
+                {
+                    let contents = parts
+                        .iter()
+                        .filter(|part| part["type"] == "text")
+                        .filter_map(|part| {
+                            part.get("content").filter(|content| content.is_string())
+                        });
+                    for content in contents {
+                        append(content, text, budget, depth - 1);
+                        if text.len() >= budget {
+                            break;
+                        }
+                    }
                 }
             }
             _ => {}

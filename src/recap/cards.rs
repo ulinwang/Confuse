@@ -258,21 +258,36 @@ pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Re
     Ok(Review { cards, obsolete })
 }
 
+fn group_page_sql(after_cursor: bool) -> String {
+    let range = if after_cursor { " AND t.id>?3" } else { "" };
+    format!(
+        "SELECT t.id,coalesce(r.signals,s.signals) FROM traces t
+        LEFT JOIN recap_summaries s ON s.project=t.project AND s.trace=t.id
+        LEFT JOIN recap_run_traces r ON r.project=t.project AND r.run=?2 AND r.trace=t.id
+        WHERE t.project=?1{range} AND (r.signals IS NOT NULL OR s.signals IS NOT NULL)
+        ORDER BY t.id LIMIT 128"
+    )
+}
+
 async fn collect_groups(store: &Store, run: &Run) -> Result<BTreeMap<String, Group>> {
     let mut groups = BTreeMap::new();
     let mut cursor: Option<String> = None;
+    let first_page = group_page_sql(false);
+    let next_page = group_page_sql(true);
     loop {
         let page = store.access(|conn| {
-            let mut query = conn.prepare_cached(
-                "SELECT t.id,coalesce(r.signals,s.signals) FROM traces t
-                 LEFT JOIN recap_summaries s ON s.project=t.project AND s.trace=t.id
-                 LEFT JOIN recap_run_traces r ON r.project=t.project AND r.run=?2 AND r.trace=t.id
-                 WHERE t.project=?1 AND (?3 IS NULL OR t.id>?3) AND (r.signals IS NOT NULL OR s.signals IS NOT NULL)
-                 ORDER BY t.id LIMIT 128",
-            )?;
-            Ok(query.query_map(params![run.project,run.id,cursor], |row| {
-                Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))
-            })?.collect::<rusqlite::Result<Vec<_>>>()?)
+            let bindings = params![run.project, run.id, cursor];
+            let (sql, bindings) = if cursor.is_some() {
+                (&next_page, bindings)
+            } else {
+                (&first_page, &bindings[..2])
+            };
+            let mut query = conn.prepare_cached(sql)?;
+            Ok(query
+                .query_map(bindings, |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         if page.is_empty() {
             return Ok(groups);
@@ -479,4 +494,30 @@ fn save_asset(tx: &Transaction<'_>, project: &str, card: &Card) -> Result<Option
     Ok(Some(
         json!({"kind":card.kind,"id":row["id"],"name":row["name"],"version":row["version"]}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::DEFAULT_PROJECT;
+
+    #[test]
+    fn recap_history_continuation_seeks_to_the_cursor() -> Result<()> {
+        let store = Store::memory()?;
+        let plan = store.access(|conn| {
+            let mut query =
+                conn.prepare(&format!("EXPLAIN QUERY PLAN {}", group_page_sql(true)))?;
+            Ok(query
+                .query_map(params![DEFAULT_PROJECT, "run", "trace-128"], |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH t ") && step.contains("project=? AND id>?")),
+            "{plan:?}"
+        );
+        Ok(())
+    }
 }
