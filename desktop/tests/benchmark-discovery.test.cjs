@@ -126,7 +126,7 @@ test("staged benchmark routes and strings are covered by the production manifest
   const { benchmarkCatalog } = await import(`${feature}/catalog.mjs`);
   const { benchmarkPages } = await import("../next/source.mjs");
   const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
-  assert.deepEqual(Object.keys(manifest.desktopEntries), benchmarkPages);
+  assert.deepEqual(Object.keys(manifest.desktopEntries).filter((file) => file.includes("/benchmarks/")), benchmarkPages);
   for (const route of benchmarkPages) {
     assert.equal(Object.hasOwn(manifest.entries, route), false);
     const page = readFileSync(path.join(web, "src/pages", route));

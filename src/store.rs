@@ -10,12 +10,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub const DEFAULT_PROJECT: &str = "local";
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>);
+pub struct Store(Arc<Database>);
+
+struct Database {
+    connection: Mutex<Connection>,
+    recap_changed: Notify,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
@@ -74,11 +80,15 @@ impl Store {
         tx.execute_batch(include_str!("resources.sql"))?;
         tx.commit()?;
         conn.execute_batch(include_str!("topics.sql"))?;
+        crate::recap::initialize(&mut conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],
         )?;
-        let store = Self(Arc::new(Mutex::new(conn)));
+        let store = Self(Arc::new(Database {
+            connection: Mutex::new(conn),
+            recap_changed: Notify::new(),
+        }));
         crate::agents::codex::migrate_turn_spans(&store)?;
         crate::agents::migrate_kimi_tool_ids(&store)?;
         Ok(store)
@@ -87,9 +97,14 @@ impl Store {
     pub(crate) fn access<T>(&self, action: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut conn = self
             .0
+            .connection
             .lock()
             .map_err(|_| anyhow!("database lock poisoned"))?;
         action(&mut conn)
+    }
+
+    pub(crate) fn recap_changed(&self) -> &Notify {
+        &self.0.recap_changed
     }
 
     pub(crate) fn transaction<T>(

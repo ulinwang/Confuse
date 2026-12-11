@@ -239,6 +239,7 @@ fn provider_resource(
                 .or_else(|| original.as_ref()?.get("withDefaultModels")?.as_bool()).unwrap_or(true),
             "embeddingModel": original.as_ref().and_then(|row| row["embeddingModel"].as_str()),
             "hasKey":has_key,
+            "credentialVersion": original.as_ref().and_then(|row| row["credentialVersion"].as_str()),
     });
     if has_key
         && input["secretKey"].as_str().is_none_or(str::is_empty)

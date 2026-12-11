@@ -10,6 +10,7 @@ export const benchmarkPages = Object.freeze([
   "project/[projectId]/benchmarks/index.tsx",
   "project/[projectId]/benchmarks/[benchmarkId].tsx",
 ]);
+export const recapPages = Object.freeze(["project/[projectId]/recap.tsx"]);
 const remote = "https://github.com/langfuse/langfuse.git";
 const root = path.dirname(fileURLToPath(import.meta.url));
 
