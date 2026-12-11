@@ -4,12 +4,13 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "harbor"))
 from docker_env import docker_subprocess_env
-from sources import contained_path, has_compose_interpolation, snapshot
+from sources import contained_path, has_compose_interpolation, snapshot, validate_task
 
 
 class HarborSnapshotTest(unittest.TestCase):
@@ -55,6 +56,28 @@ class HarborSnapshotTest(unittest.TestCase):
             self.assertEqual(first, snapshot(destination))
             empty.rename(empty.with_name("renamed"))
             self.assertNotEqual(first, snapshot(source))
+
+    def test_an_omitted_agent_timeout_only_affects_domestic_eligibility(self):
+        task = SimpleNamespace(
+            agent=SimpleNamespace(timeout_sec=None),
+            verifier=SimpleNamespace(timeout_sec=600),
+            environment=SimpleNamespace(
+                os=SimpleNamespace(value="linux"), network_mode=SimpleNamespace(value="public"),
+                gpus=None, tpu=None, allowed_hosts=[], docker_image="fixture:1",
+                cpus=1, memory_mb=512, storage_mb=1024,
+            ),
+        )
+        modules = {
+            "harbor.models.task.task": SimpleNamespace(Task=SimpleNamespace(is_valid_dir=lambda _: True)),
+            "harbor.models.task.config": SimpleNamespace(TaskConfig=SimpleNamespace(model_validate=lambda _: task)),
+        }
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(sys.modules, modules):
+            folder = Path(temporary)
+            (folder / "task.toml").write_text("")
+            for timeout, compatible in [(None, False), (2400, True), (2401, False)]:
+                with self.subTest(timeout=timeout):
+                    task.agent.timeout_sec = timeout
+                    self.assertEqual(validate_task(folder, "fixture")["domestic"], compatible)
 
     def test_can_verify_a_preexisting_file_only_checksum(self):
         with tempfile.TemporaryDirectory() as temporary:

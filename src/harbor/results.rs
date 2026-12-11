@@ -185,6 +185,33 @@ fn trial_names(root: &Path) -> impl Iterator<Item = String> {
         .filter(|name| valid_trial(name))
 }
 
+fn trial_usage(agent: &Value, steps: &[Value]) -> Value {
+    let contexts: Vec<_> = if agent.is_null() {
+        steps
+            .iter()
+            .filter_map(|step| step.get("agent_result"))
+            .collect()
+    } else {
+        vec![agent]
+    };
+    let tokens = |field: &str| {
+        contexts
+            .iter()
+            .filter_map(|context| context[field].as_u64())
+            .reduce(u64::saturating_add)
+    };
+    let cost = contexts
+        .iter()
+        .filter_map(|context| context["cost_usd"].as_f64())
+        .reduce(|total, value| total + value);
+    json!({
+        "input":tokens("n_input_tokens"),
+        "output":tokens("n_output_tokens"),
+        "cache":tokens("n_cache_tokens"),
+        "cost":cost,
+    })
+}
+
 fn trial_result(root: &Path, trial: &str, keys: &Secrets, run_status: &str) -> Value {
     let path = root.join("job");
     let relative = Path::new(trial).join("result.json");
@@ -221,6 +248,7 @@ fn trial_result(root: &Path, trial: &str, keys: &Secrets, run_status: &str) -> V
     } else {
         "running"
     };
+    let usage = trial_usage(agent, steps);
     let clean = |value: &Value| sanitized(value.clone(), keys);
     let steps: Vec<_> = steps
         .iter()
@@ -248,12 +276,7 @@ fn trial_result(root: &Path, trial: &str, keys: &Secrets, run_status: &str) -> V
         "rewards":clean(&item["verifier_result"]["rewards"]),
         "steps":steps,
         "agentVersion":clean(&item["agent_info"]["version"]),
-        "usage":{
-            "input":clean(&agent["n_input_tokens"]),
-            "output":clean(&agent["n_output_tokens"]),
-            "cache":clean(&agent["n_cache_tokens"]),
-            "cost":clean(&agent["cost_usd"]),
-        },
+        "usage":usage,
         "error":exception["exception_message"].as_str().map(|message| {
             redact(message, keys).chars().take(2_000).collect::<String>()
         }),
@@ -270,6 +293,7 @@ const ARTIFACTS: &[(&str, &[&str])] = &[
             "agent/claude-code.txt",
             "agent/codex.txt",
             "agent/oracle.txt",
+            "agent/terminus_2.pane",
             "agent/stdout.txt",
             "agent/setup/stdout.txt",
         ],
@@ -638,6 +662,90 @@ pub(super) fn csv(items: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminus_pane_survives_sealing_as_a_redacted_agent_log() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let path = root.join("job/fixture/agent");
+        fs::create_dir_all(&path)?;
+        fs::write(
+            path.join("terminus_2.pane"),
+            "terminal output with fixture-key\n",
+        )?;
+        let keys = Secrets::from([("CONFUSE_MODEL_KEY".into(), "fixture-key".into())]);
+        let id = trial_id(root, "fixture");
+        let expected = json!({"available":true,"entries":[{
+            "file":"agent/terminus_2.pane","text":"terminal output with [REDACTED]\n"
+        }]});
+        assert_eq!(artifact(root, Some(&id), "agent", &keys)?, expected);
+        seal(root, Some(&keys), "completed")?;
+        assert!(!root.join("job").exists());
+        assert_eq!(
+            artifact(root, Some(&id), "agent", &Secrets::new())?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn step_usage_is_aggregated_in_detail_archive_and_csv() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let trials = [
+            (
+                "steps",
+                json!({
+                    "agent_result":null,
+                    "step_results":[
+                        {"agent_result":{"n_input_tokens":12,"n_cache_tokens":5,"cost_usd":0.25}},
+                        {"agent_result":null},
+                        {"agent_result":{"n_input_tokens":30,"n_output_tokens":0,"cost_usd":0.75}},
+                    ],
+                }),
+            ),
+            (
+                "top",
+                json!({
+                    "agent_result":{"n_input_tokens":0,"cost_usd":0.0},
+                    "step_results":[{"agent_result":{"n_input_tokens":5,"n_output_tokens":5,"cost_usd":2.0}}],
+                }),
+            ),
+            ("unknown", json!({"step_results":[{"agent_result":null}]})),
+        ];
+        for (name, result) in trials {
+            let trial = root.join("job").join(name);
+            fs::create_dir_all(&trial)?;
+            fs::write(trial.join("result.json"), serde_json::to_vec(&result)?)?;
+        }
+        let keys = Secrets::new();
+        let live = public_trials(root, &keys, "completed")?;
+        assert_eq!(
+            live[0]["usage"],
+            json!({"input":42,"output":0,"cache":5,"cost":1.0})
+        );
+        assert_eq!(
+            live[1]["usage"],
+            json!({"input":0,"output":null,"cache":null,"cost":0.0})
+        );
+        assert_eq!(
+            live[2]["usage"],
+            json!({"input":null,"output":null,"cache":null,"cost":null})
+        );
+
+        seal(root, Some(&keys), "completed")?;
+        let sealed = public_trials(root, &keys, "completed")?;
+        assert_eq!(sealed, live);
+        let export = csv(&sealed);
+        assert!(
+            export
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with(r#""42","0","5","1.0""#)
+        );
+        Ok(())
+    }
 
     #[test]
     fn artifact_reads_do_not_follow_links_and_exports_mask_credentials() -> Result<()> {

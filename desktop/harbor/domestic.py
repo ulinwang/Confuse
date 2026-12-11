@@ -82,6 +82,13 @@ class DomesticEnvironment(BaseEnvironment):
         # The server bounds each sandbox's lifetime even if the Mac loses power.
         self.sandbox = await worker(self.profile, op="start", receipt=str(self.receipt), lifetime=3600)
         try:
+            if self.root_directory is None:
+                # Use the template's working directory as seen by its default user.
+                cwd = await self.exec("pwd", timeout_sec=20)
+                directories = cwd.stdout.splitlines()
+                if cwd.return_code or len(directories) != 1 or not directories[0].startswith("/"):
+                    raise ValueError("The template must provide Linux, bash and tar and a compatible working directory")
+                self.root_directory = directories[0]
             probe = await self.exec(
                 "uname -s && command -v bash >/dev/null && command -v tar >/dev/null && "
                 "nproc && awk '/^MemTotal:/ {print $2}' /proc/meminfo "
@@ -116,12 +123,12 @@ class DomesticEnvironment(BaseEnvironment):
             self.sandbox = None
 
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
-        effective = self._resolve_user(user) or "root"
+        effective_user = self._resolve_user(user)
         cwd = cwd or self.root_directory
         result = await worker(
             self.profile, op="exec", sandbox=self.sandbox, command="bash -lc " + shlex.quote(command),
-            cwd=cwd, env=dict(self._startup_env()) | (env or {}), timeout=max(1, int(timeout_sec or 600)),
-            user=str(effective),
+            cwd=cwd, env=self._merge_env(env), timeout=max(1, int(timeout_sec or 600)),
+            user=str(effective_user) if effective_user is not None else None,
         )
         return ExecResult(**result)
 

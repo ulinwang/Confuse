@@ -61,9 +61,10 @@ def operate(profile, request):
     sandbox = Sandbox.connect(sandbox_id, **options)
     if op == "exec":
         try:
+            # Omitting the user lets envd use the sandbox template's default.
+            user = {"user": request["user"]} if request["user"] is not None else {}
             result = sandbox.commands.run(request["command"], envs=request["env"],
-                                          cwd=request["cwd"], user=request["user"],
-                                          timeout=request["timeout"])
+                                          cwd=request["cwd"], timeout=request["timeout"], **user)
         except CommandExitException as error:
             result = error
         return {"stdout": result.stdout, "stderr": result.stderr, "return_code": result.exit_code}

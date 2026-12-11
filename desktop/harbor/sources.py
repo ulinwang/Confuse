@@ -231,11 +231,13 @@ def validate_task(path, name):
     compose = any((path / "environment" / filename).exists() for filename in COMPOSE_FILES)
     separate = verifier.get("environment_mode") == "separate" or bool(verifier.get("environment"))
     network = env.network_mode.value
+    agent_timeout = task.agent.timeout_sec
     compatible = (
         not (compose or separate or steps or env.gpus or env.tpu)
         and env.os.value == "linux"
         and network == "public"
-        and task.agent.timeout_sec + task.verifier.timeout_sec <= 3000
+        and agent_timeout is not None
+        and agent_timeout + task.verifier.timeout_sec <= 3000
         and not env.allowed_hosts
         and all(p.get("network_mode", network) == network and not p.get("allowed_hosts") for p in phases)
     )
@@ -299,8 +301,10 @@ async def prepare(data, root, bundled_smoke):
 
 
 async def materialize(preview, source, selected):
+    from harbor.models.task.id import PackageTaskId
     from harbor.models.trial.config import TaskConfig
     from harbor.tasks.client import TaskClient
+    from task_archive import open_task_package
 
     manifest = json.loads((source / "source.json").read_text())
     by_name = {item["name"]: item for item in manifest["tasks"]}
@@ -315,12 +319,15 @@ async def materialize(preview, source, selected):
         item = by_name[name]
         target = tasks / name
         if "path" in item:
-            path = Path(item["path"])
+            checksum = snapshot(Path(item["path"]), target)
         else:
-            config = TaskConfig.model_validate(item["config"])
-            batch = await client.download_tasks([config.get_task_id()], output_dir=cache, export=False)
-            path = batch.paths[0]
-        checksum = snapshot(path, target)
+            task_id = TaskConfig.model_validate(item["config"]).get_task_id()
+            if isinstance(task_id, PackageTaskId):
+                async with open_task_package(task_id, preview, byte_limit=MAX_BYTES, entry_limit=MAX_FILES) as path:
+                    checksum = snapshot(path, target)
+            else:
+                batch = await client.download_tasks([task_id], output_dir=cache, export=False)
+                checksum = snapshot(batch.paths[0], target)
         record = validate_task(target, name)
         record["checksum"] = checksum
         binding = {key: value for key, value in record.items() if key not in {"name", "checksum"}}
