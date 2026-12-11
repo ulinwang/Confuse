@@ -58,5 +58,8 @@ END;
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY, value
 );
+CREATE TABLE IF NOT EXISTS model_credential_cleanup (
+    account TEXT PRIMARY KEY
+);
 
 COMMIT;

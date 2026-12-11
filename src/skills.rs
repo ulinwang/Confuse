@@ -13,9 +13,8 @@ use std::{
     path::{Component, Path},
 };
 
-pub fn normalize(store: &Store, project: &str, value: &mut Value) -> Result<()> {
-    let existing = store.resources(project, "skills")?;
-    let contents = blob_contents(&existing);
+pub fn normalize(project: &str, existing: &[Value], value: &mut Value) -> Result<()> {
+    let contents = blob_contents(existing);
     let mut inputs = value["files"].as_array().cloned().unwrap_or_default();
     if let Some(body) = value["content"].as_str() {
         inputs.retain(|file| file["path"] != "SKILL.md");

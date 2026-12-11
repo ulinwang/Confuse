@@ -6,6 +6,7 @@ mod langfuse;
 pub mod model;
 pub mod otlp;
 pub mod providers;
+mod recap;
 pub mod resources;
 mod skills;
 pub mod store;

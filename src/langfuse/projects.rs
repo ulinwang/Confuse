@@ -24,8 +24,8 @@ pub(super) async fn delete(store: &Store, project: &str) -> Result<Value> {
     }
     crate::harbor::ensure_project_deletable(store, project)?;
     batch_exports::remove_project_files(store, project)?;
-    store.remove_provider_keys_for(project, &["llm-connections"])?;
-    store.transaction(|tx| {
+    let retired_accounts = store.transaction(|tx| {
+        let retired_accounts = Store::retire_project_provider_keys(tx, project)?;
         gateway::clear_ingestion_project(tx, project)?;
         for key in ["topic-settings", "session-view-pins", "home-dashboard"] {
             tx.execute(
@@ -53,8 +53,10 @@ pub(super) async fn delete(store: &Store, project: &str) -> Result<Value> {
         if tx.execute("DELETE FROM projects WHERE id=?1", params![project])? == 0 {
             return Err(fail("NOT_FOUND", "Project not found"));
         }
-        Ok(())
+        Ok(retired_accounts)
     })?;
+    store.recap_changed().notify_waiters();
+    store.discard_retired_provider_keys(&retired_accounts);
     crate::harbor::start_project_cleanup(store.clone(), Some(project.to_owned()));
     Ok(json!(true))
 }

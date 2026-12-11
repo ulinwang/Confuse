@@ -10,16 +10,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub const DEFAULT_PROJECT: &str = "local";
 
 #[derive(Clone)]
-pub struct Store(Arc<StoreState>);
+pub struct Store(Arc<Database>);
 
-struct StoreState {
+struct Database {
     connection: Mutex<Connection>,
     harbor_mutations: tokio::sync::Mutex<()>,
+    recap_changed: Notify,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,13 +82,15 @@ impl Store {
         tx.commit()?;
         conn.execute_batch(include_str!("topics.sql"))?;
         conn.execute_batch(crate::harbor::SCHEMA)?;
+        crate::recap::initialize(&mut conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],
         )?;
-        let store = Self(Arc::new(StoreState {
+        let store = Self(Arc::new(Database {
             connection: Mutex::new(conn),
             harbor_mutations: tokio::sync::Mutex::new(()),
+            recap_changed: Notify::new(),
         }));
         crate::agents::codex::migrate_turn_spans(&store)?;
         crate::agents::migrate_kimi_tool_ids(&store)?;
@@ -114,6 +118,10 @@ impl Store {
                 |row| row.get(0),
             )?)
         })
+    }
+
+    pub(crate) fn recap_changed(&self) -> &Notify {
+        &self.0.recap_changed
     }
 
     pub(crate) fn transaction<T>(

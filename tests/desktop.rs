@@ -14,6 +14,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "desktop/recap.rs"]
+mod recap;
+
 struct Desktop {
     child: Child,
     input: ChildStdin,
@@ -47,6 +50,11 @@ impl Desktop {
         serde_json::from_str(&line).unwrap()
     }
     fn request(&mut self, action: &str, payload: Value) -> Value {
+        let result = self.exchange(action, payload);
+        assert!(result.get("error").is_none(), "{result}");
+        result["result"].clone()
+    }
+    fn exchange(&mut self, action: &str, payload: Value) -> Value {
         self.id += 1;
         writeln!(
             self.input,
@@ -57,8 +65,7 @@ impl Desktop {
         self.input.flush().unwrap();
         let result = self.receive();
         assert_eq!(result["id"], self.id);
-        assert!(result.get("error").is_none(), "{result}");
-        result["result"].clone()
+        result
     }
     fn wait_for(&mut self, action: &str, condition: impl Fn(&Value) -> bool) -> Value {
         let until = Instant::now() + Duration::from_secs(12);

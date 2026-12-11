@@ -60,6 +60,7 @@ async fn serve(
     let mut harbor_requests = tokio::task::JoinSet::new();
     let stream_store = store.clone();
     let topic_task = tokio::spawn(crate::topics::worker(store.clone()));
+    let recap_task = tokio::spawn(crate::recap::worker(store.clone()));
     let workspace_task = tokio::spawn(crate::workspace::worker(store.clone()));
     let evaluation_task = tokio::spawn(crate::langfuse::evaluation_rules::worker(store.clone()));
     let export_task = tokio::spawn(crate::langfuse::batch_exports::worker(store.clone()));
@@ -198,6 +199,7 @@ async fn serve(
     connection_task.abort();
     collector_task.abort();
     topic_task.abort();
+    recap_task.abort();
     workspace_task.abort();
     evaluation_task.abort();
     export_task.abort();
@@ -313,6 +315,9 @@ impl Desktop {
             "notifications.mark-read" => {
                 self.store.mark_notifications_read(project)?;
                 json!(true)
+            }
+            channel if channel.starts_with("recap.") => {
+                crate::recap::request(&self.store, project, channel, payload)?
             }
             "projects.create" => json!(self.store.create_project(required(payload, "name")?)?),
             "keys.create" => json!(self.store.create_key(
