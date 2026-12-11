@@ -1,6 +1,6 @@
 use super::{
     Run, RunError,
-    analysis::{Advice, Signal, Signals, clip, model_json},
+    analysis::{Advice, Signal, Signals, clip, model_items},
 };
 use crate::{
     desktop::required,
@@ -221,11 +221,6 @@ struct Draft {
     content: String,
 }
 
-#[derive(Deserialize)]
-struct Drafts {
-    items: Vec<Draft>,
-}
-
 pub(super) struct Review {
     cards: Vec<Card>,
     obsolete: Vec<String>,
@@ -242,6 +237,8 @@ pub(super) fn refresh_state(store: &Store, run: &Run) -> Result<(Option<Vec<u8>>
                 SELECT 1 FROM recap_run_traces r
                 LEFT JOIN recap_summaries s ON s.project=r.project AND s.trace=r.trace
                 WHERE r.project=?1 AND r.run=?2 AND r.signals IS NOT NULL AND r.signals IS NOT s.signals
+                  AND (coalesce(r.signals->>'$.scenario',r.signals->>'$.behavior',r.signals->>'$.advice',
+                                s.signals->>'$.scenario',s.signals->>'$.behavior',s.signals->>'$.advice') IS NOT NULL)
              ) OR EXISTS(
                 SELECT 1 FROM recap_cards WHERE project=?1 AND status='pending'
                 AND kind IN ('prompt','skill') AND data->>'$.draftEvidence' IS NULL
@@ -295,16 +292,21 @@ pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Re
             break;
         }
         let input = batch.iter().map(|(_, input, _)| input).collect::<Vec<_>>();
-        let output: Drafts = model_json(
+        let output = model_items::<Draft>(
             store,
             run,
             provider,
             COMPOSE,
-            &json!({"operation":"compose","groups":input}),
+            json!({"operation":"compose","groups":input}),
+            "groups",
+            |batch, draft| {
+                batch
+                    .iter()
+                    .any(|group| group["groupId"] == draft.group_id.as_str())
+            },
         )
         .await?;
         let mut drafts = output
-            .items
             .into_iter()
             .map(|draft| (draft.group_id.clone(), draft))
             .collect::<HashMap<_, _>>();
@@ -430,6 +432,7 @@ pub(super) fn publish(
 ) -> Result<(usize, bool)> {
     let mut created = 0;
     let mut changed = false;
+    let mut missing_source = false;
     let mut remove = tx.prepare_cached(
         "DELETE FROM recap_cards WHERE project=?1 AND id=?2 AND status='pending'",
     )?;
@@ -441,7 +444,9 @@ pub(super) fn publish(
     )?;
     let mut update = tx.prepare_cached("UPDATE recap_cards SET data=?3 WHERE project=?1 AND id=?2 AND status='pending' AND data<>?3")?;
     for mut card in review.cards {
-        if !card.live_evidence(tx, &run.project)? || card.evidence.len() < card.kind.minimum() {
+        let sources_live = card.live_evidence(tx, &run.project)?;
+        missing_source |= !sources_live;
+        if !sources_live || card.evidence.len() < card.kind.minimum() {
             changed |= remove.execute(params![run.project, card.id])? != 0;
             continue;
         }
@@ -452,6 +457,16 @@ pub(super) fn publish(
         if inserted == 0 {
             changed |= update.execute(params![run.project, card.id, data])? != 0;
         }
+    }
+    // A newly extracted trace may disappear between grouping and publication,
+    // including traces outside the samples kept on a card.
+    if missing_source || tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM recap_run_traces r LEFT JOIN traces t ON t.project=r.project AND t.id=r.trace
+            WHERE r.project=?1 AND r.run=?2 AND r.signals IS NOT NULL AND t.id IS NULL)",
+        params![run.project, run.id], |row| row.get::<_, bool>(0),
+    )? {
+        tx.execute("UPDATE recap_dirty_projects SET group_generation=randomblob(16) WHERE project=?1", [&run.project])?;
     }
     Ok((created, changed || created != 0))
 }
@@ -580,6 +595,46 @@ fn save_asset(tx: &Transaction<'_>, project: &str, card: &Card) -> Result<Option
 mod tests {
     use super::*;
     use crate::store::DEFAULT_PROJECT;
+
+    #[test]
+    fn empty_findings_and_missing_summaries_do_not_reaggregate_history() -> Result<()> {
+        let store = Store::memory()?;
+        let run = Run {
+            project: DEFAULT_PROJECT.to_owned(),
+            id: "run".to_owned(),
+            provider: "model".to_owned(),
+            kind: "manual".to_owned(),
+            claim: "claim".to_owned(),
+            started_ns: 0,
+        };
+        store.access(|conn| {
+            conn.execute_batch(
+                r#"INSERT INTO recap_settings(project,provider) VALUES('local','model');
+                   INSERT INTO recap_dirty_projects(project) VALUES('local');
+                   INSERT INTO recap_runs(project,id,provider,kind,status,queued_ns)
+                   VALUES('local','run','model','manual','running',0);
+                   INSERT INTO traces(project,id,name,source,start_ns,received_ns,data) VALUES
+                   ('local','new','New','SDK',0,0,'{}'),
+                   ('local','old','Old','SDK',0,0,'{}');
+                   INSERT INTO recap_run_traces(project,run,trace,fingerprint,signals) VALUES
+                   ('local','run','new','c','{"source":"SDK","scenario":null,"behavior":null,"advice":null}'),
+                   ('local','run','old','d','{"source":"SDK","scenario":null,"behavior":null,"advice":null}');
+                   INSERT INTO recap_summaries(project,trace,fingerprint,signals) VALUES
+                   ('local','old','b','{"source":"Agent","scenario":null,"behavior":null,"advice":null}');"#,
+            )?;
+            Ok(())
+        })?;
+        assert!(!refresh_state(&store, &run)?.1);
+        store.access(|conn| {
+            conn.execute(
+                "UPDATE recap_summaries SET signals=json_set(signals,'$.scenario',json('{}')) WHERE trace='old'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert!(refresh_state(&store, &run)?.1);
+        Ok(())
+    }
 
     #[test]
     fn recap_history_continuation_seeks_to_the_cursor() -> Result<()> {

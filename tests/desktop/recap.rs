@@ -32,6 +32,7 @@ struct Model {
     pause_at: AtomicUsize,
     entered: AtomicBool,
     invalid_signals: AtomicBool,
+    truncate_batches: AtomicBool,
     malformed: AtomicBool,
 }
 
@@ -71,6 +72,7 @@ async fn complete(
         .lock()
         .unwrap()
         .push(body["model"].as_str().unwrap().to_owned());
+    let anthropic = body["system"].is_string();
     let messages = body["messages"].as_array().unwrap();
     let input: Value =
         serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
@@ -88,6 +90,9 @@ async fn complete(
                 while model.pause_at.load(SeqCst) == batch && Instant::now() < until {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
+            }
+            if anthropic && model.truncate_batches.load(SeqCst) && traces.len() > 2 {
+                return truncated_response();
             }
             if model.malformed.swap(false, SeqCst) {
                 return (
@@ -114,6 +119,10 @@ async fn complete(
                     match trace["traceId"].as_str().unwrap() {
                         "invalid-scenario" => item["scenario"]["key"] = json!("发布说明"),
                         "invalid-type" => item["scenario"]["key"] = json!(42),
+                        "invalid-field" => {
+                            let scenario = item.as_object_mut().unwrap().remove("scenario").unwrap();
+                            item["scenarios"] = scenario;
+                        }
                         "invalid-behavior" => item["behavior"]["summary"] = json!(" "),
                         "invalid-advice" => item["advice"]["rewrite"] = json!(prompt),
                         _ => {}
@@ -126,6 +135,13 @@ async fn complete(
         }
         "compose" => {
             let batch = model.compositions.fetch_add(1, SeqCst) + 1;
+            if anthropic
+                && model.truncate_batches.load(SeqCst)
+                && (input["groups"].as_array().unwrap().len() > 1
+                    || body["max_tokens"].as_u64().unwrap_or_default() < 4_096)
+            {
+                return truncated_response();
+            }
             while model.pause_composition_at.load(SeqCst) == batch {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
@@ -148,10 +164,20 @@ async fn complete(
         }
         operation => panic!("unexpected model operation {operation}"),
     };
-    (
-        StatusCode::OK,
-        Json(json!({"choices":[{"message":{"content":result.to_string()}}]})),
-    )
+    let response = if anthropic {
+        json!({"content":[{"type":"text","text":result.to_string()}],"stop_reason":"end_turn"})
+    } else {
+        json!({"choices":[{"message":{"content":result.to_string()}}]})
+    };
+    (StatusCode::OK, Json(response))
+}
+
+fn truncated_response() -> (StatusCode, Json<Value>) {
+    let response = json!({
+        "content":[{"type":"text","text":"{ \"items\": ["}],
+        "stop_reason":"max_tokens",
+    });
+    (StatusCode::OK, Json(response))
 }
 
 async fn serve_model() -> (SocketAddr, Arc<Model>) {
@@ -160,6 +186,7 @@ async fn serve_model() -> (SocketAddr, Arc<Model>) {
     let model = Arc::new(Model::default());
     let router = Router::new()
         .route("/v1/chat/completions", post(complete))
+        .route("/v1/messages", post(complete))
         .with_state(model.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (address, model)
@@ -292,6 +319,12 @@ async fn recap_retries_invalid_signals_without_resubmitting_valid_traces() {
                     false,
                 ),
                 record("invalid-behavior", "SDK", "Verify release notes.", true),
+                record(
+                    "invalid-field",
+                    "SDK",
+                    "Draft a launch note for the app.",
+                    false,
+                ),
                 record("invalid-advice", "SDK", "Make it better.", false),
                 record("valid-empty", "SDK", "Summarize the report.", false),
                 record(
@@ -320,12 +353,13 @@ async fn recap_retries_invalid_signals_without_resubmitting_valid_traces() {
 
     let retry = app.request("recap.run", json!({}));
     let done = wait_for_run(&mut app, &retry["id"], "succeeded");
-    assert_eq!(done["run"]["checkedTraces"], 6);
+    assert_eq!(done["run"]["checkedTraces"], 7);
     assert_eq!(
         model.batches()[1],
         [
             "invalid-advice",
             "invalid-behavior",
+            "invalid-field",
             "invalid-scenario",
             "invalid-type"
         ]
@@ -1426,5 +1460,100 @@ async fn recap_rechecks_the_immediate_followup_and_keeps_changes_during_analysis
     let calls = model.requests.lock().unwrap();
     assert_eq!(calls[3][0]["traceId"], "earlier");
     assert_eq!(calls[3][0]["followup"], "Summarize the notes.");
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_recomposes_after_a_draft_source_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let records = [
+        record(
+            "removed",
+            "SDK",
+            "Draft a launch note for a removed feature.",
+            false,
+        ),
+        record(
+            "first",
+            "SDK",
+            "Draft a launch note for bulk editing.",
+            false,
+        ),
+        record(
+            "second",
+            "SDK",
+            "Draft a launch note for new filters.",
+            false,
+        ),
+    ];
+    store.ingest(DEFAULT_PROJECT, &records).unwrap();
+    model.pause_composition_at.store(1, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    app.wait_for("recap.state", |_| model.compositions.load(SeqCst) == 1);
+    let deleted = app.request("langfuse.request", json!({
+        "procedure":"traces.deleteMany","input":{"projectId":DEFAULT_PROJECT,"traceIds":["removed"]},
+    }));
+    assert!(deleted.get("error").is_none(), "{deleted}");
+    model.pause_composition_at.store(0, SeqCst);
+    let first = wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+    assert_eq!(first["run"]["cardsCreated"], 0);
+    assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+
+    let retry = app.request("recap.run", json!({}));
+    let repaired = wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(repaired["run"]["analyzedTraces"], 0);
+    assert_eq!(repaired["run"]["cardsCreated"], 1);
+    assert_eq!(model.batches().len(), 1);
+    assert_eq!(model.compositions.load(SeqCst), 2);
+    let cards = list(&mut app, DEFAULT_PROJECT, "pending");
+    assert_eq!(cards[0]["evidenceCount"], 2);
+    assert_eq!(cards[0]["evidence"][0]["traceId"], "first");
+    assert_eq!(cards[0]["evidence"][1]["traceId"], "second");
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_splits_anthropic_requests_when_the_model_reports_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let mut provider = store
+        .resource(DEFAULT_PROJECT, "llm-connections", CONNECTION)
+        .unwrap()
+        .unwrap();
+    provider["format"] = json!("anthropic");
+    store.configure_provider(DEFAULT_PROJECT, provider).unwrap();
+    store
+        .ingest(DEFAULT_PROJECT, &multi_draft_traces())
+        .unwrap();
+    model.truncate_batches.store(true, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let result = app.wait_for("recap.state", |state| {
+        matches!(
+            state["run"]["status"].as_str(),
+            Some("failed" | "succeeded")
+        )
+    });
+    assert_eq!(result["run"]["id"], initial["run"]["id"]);
+    assert_eq!(result["run"]["status"], "succeeded", "{result}");
+    assert_eq!(result["run"]["checkedTraces"], 12);
+    assert_eq!(result["run"]["cardsCreated"], 4);
+    assert_eq!(model.batches()[0].len(), 8);
+    let mut extracted = model
+        .batches()
+        .into_iter()
+        .filter(|batch| batch.len() <= 2)
+        .flatten()
+        .collect::<Vec<_>>();
+    extracted.sort();
+    let mut traces = multi_draft_traces()
+        .into_iter()
+        .map(|record| record.trace.id)
+        .collect::<Vec<_>>();
+    traces.sort();
+    assert_eq!(extracted, traces);
+    assert!(model.compositions.load(SeqCst) > 4);
     app.quit();
 }

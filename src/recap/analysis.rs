@@ -2,10 +2,10 @@ use super::{Run, RunError};
 use crate::{
     agents::message_role,
     model::{Observation, Trace, stable_id},
-    providers::Provider,
+    providers::{Provider, TruncatedCompletion},
     store::{Store, decode},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ A scenario describes a concrete user goal that could be reused as a prompt. A be
 Advice addresses an actionable weakness in the actual user prompt. Give a direct rewrite in the user's language without inventing missing facts. Use a short ASCII kebab-case key for each signal, keeping the same key for the same underlying pattern. Reuse equivalent knownPatterns keys even when the wording or language differs. Keep summaries concise and omit private identifiers or secrets from labels, summaries, and rewritten prompts.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Signal {
     pub key: String,
     pub label: String,
@@ -43,6 +44,7 @@ pub(super) struct Signals {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Extracted {
     scenario: Option<Signal>,
     behavior: Option<Signal>,
@@ -85,6 +87,7 @@ impl Extracted {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawAdvice {
     key: String,
     reason: String,
@@ -92,8 +95,8 @@ struct RawAdvice {
 }
 
 #[derive(Deserialize)]
-struct Extraction {
-    items: Vec<Value>,
+struct ModelItems<T> {
+    items: Vec<T>,
 }
 
 #[derive(Serialize)]
@@ -279,19 +282,26 @@ async fn extract(
         .take(40)
         .map(|(_, kind, key, label)| json!({"kind":kind,"key":key,"label":label}))
         .collect::<Vec<_>>();
-    let output: Extraction = model_json(
+    let output = model_items::<Value>(
         store,
         run,
         provider,
         EXTRACT,
-        &json!({"operation":"extract","traces":inputs,"knownPatterns":hints}),
+        json!({"operation":"extract","traces":inputs,"knownPatterns":hints}),
+        "traces",
+        |batch, item| {
+            batch
+                .iter()
+                .any(|trace| trace["traceId"] == item["traceId"])
+        },
     )
     .await?;
     let mut by_trace = HashMap::new();
-    for item in output.items {
-        if let Some(id) = item["traceId"].as_str()
-            && inputs.iter().any(|input| input.trace_id == id)
-        {
+    for mut item in output {
+        let trace_id = item
+            .as_object_mut()
+            .and_then(|fields| fields.remove("traceId"));
+        if let Some(id) = trace_id.as_ref().and_then(Value::as_str) {
             by_trace
                 .entry(id.to_owned())
                 .and_modify(|entry| *entry = None)
@@ -301,12 +311,56 @@ async fn extract(
     Ok(by_trace)
 }
 
-pub(super) async fn model_json<T: DeserializeOwned>(
+pub(super) async fn model_items<T: DeserializeOwned>(
+    store: &Store,
+    run: &Run,
+    provider: &Provider,
+    instruction: &str,
+    input: Value,
+    batch_field: &str,
+    belongs_to_batch: impl Fn(&[Value], &T) -> bool,
+) -> Result<Vec<T>> {
+    let mut batches = vec![(input, None)];
+    let mut items = Vec::new();
+    while let Some((mut input, limit)) = batches.pop() {
+        let response =
+            model_json::<ModelItems<T>>(store, run, provider, instruction, &input, limit).await;
+        let batch = input[batch_field]
+            .as_array_mut()
+            .context("Recap batch is missing")?;
+        match response {
+            Ok(output) => items.extend(
+                output
+                    .items
+                    .into_iter()
+                    .filter(|item| belongs_to_batch(batch, item)),
+            ),
+            Err(error) if error.is::<TruncatedCompletion>() => {
+                if batch.len() > 1 {
+                    let right = batch.split_off(batch.len() / 2);
+                    let mut remaining = input.clone();
+                    remaining[batch_field] = Value::Array(right);
+                    batches.push((remaining, None));
+                    batches.push((input, None));
+                } else if limit.is_none() {
+                    batches.push((input, Some(4_096)));
+                } else {
+                    return Err(RunError("invalid-response").into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(items)
+}
+
+async fn model_json<T: DeserializeOwned>(
     store: &Store,
     run: &Run,
     provider: &Provider,
     instruction: &str,
     input: &Value,
+    max_tokens: Option<u64>,
 ) -> Result<T> {
     let messages = [
         json!({"role":"system","content":instruction}),
@@ -316,10 +370,16 @@ pub(super) async fn model_json<T: DeserializeOwned>(
         run.ensure_current(conn)?;
         run.ensure_provider(conn, provider)
     })?;
-    let (text, _) = provider
-        .complete_messages(&run.project, None, &messages, &Value::Null)
+    let text = provider
+        .complete_json_text(&run.project, &messages, max_tokens)
         .await
-        .map_err(|_| RunError("request-failed"))?;
+        .map_err(|error| {
+            if error.is::<TruncatedCompletion>() {
+                error
+            } else {
+                RunError("request-failed").into()
+            }
+        })?;
     let text = text.trim();
     let json = text
         .strip_prefix("```")

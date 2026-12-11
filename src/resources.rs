@@ -544,7 +544,7 @@ pub(crate) fn read_resource(
     row.map(|value| decode(&value)).transpose()
 }
 
-fn read_resources(conn: &Connection, project: &str, kind: &str) -> Result<Vec<Value>> {
+pub(crate) fn read_resources(conn: &Connection, project: &str, kind: &str) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(
         "SELECT data FROM resources WHERE project=?1 AND kind=?2 ORDER BY created_ns DESC,id",
     )?;

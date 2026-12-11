@@ -203,7 +203,7 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
                 <div className="relative isolate pb-3">
                   {(cards.length > 2 || listing.hasNextPage) && <Card aria-hidden="true" className="pointer-events-none absolute inset-x-4 bottom-0 top-4 z-0 bg-muted shadow-none" />}
                   {cards.length > 1 && <Card aria-hidden="true" className="pointer-events-none absolute inset-x-2 bottom-1.5 top-2 z-0 bg-muted shadow-none" />}
-                  <ReviewCard key={`${current.id}:${current.revision}`} card={current} project={project} heading={heading} busy={busy || restoring}
+                  <ReviewCard key={current.id} card={current} project={project} heading={heading} busy={busy || restoring}
                     previous={activeIndex > 0} next={activeIndex + 1 < cards.length || Boolean(listing.hasNextPage && !isFetching)} onMove={go} onDecide={decide} />
                 </div>
               ) : !empty && <h2 tabIndex={-1} ref={heading} className="text-sm text-muted-foreground">{t("No cards awaiting review.")}</h2>}
