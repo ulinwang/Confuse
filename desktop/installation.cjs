@@ -26,8 +26,8 @@ function verifyBundle(bundle) {
 
 async function removeInstallation({ bundle, data, trash }) {
   verifyBundle(bundle);
-  for (const filename of ["confuse.sqlite", "confuse.sqlite-shm", "confuse.sqlite-wal", "Desktop"]) {
-    await rm(path.join(data, filename), { recursive: filename === "Desktop", force: true });
+  for (const filename of ["confuse.sqlite", "confuse.sqlite-shm", "confuse.sqlite-wal", "Desktop", "Harbor"]) {
+    await rm(path.join(data, filename), { recursive: ["Desktop", "Harbor"].includes(filename), force: true });
   }
   await rmdir(data).catch(error => {
     if (!["ENOTEMPTY","ENOENT"].includes(error.code)) throw error;

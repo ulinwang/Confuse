@@ -3,11 +3,10 @@ import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { benchmarkPages, recapPages, stageSource } from "./source.mjs";
+import { desktopPages, stageSource } from "./source.mjs";
 import { bundleTranscript } from "./transcript.mjs";
 import { benchmarkCatalog } from "./overlay/src/features/benchmarks/catalog.mjs";
 
-const desktopPages = [...benchmarkPages, ...recapPages];
 const root = path.dirname(fileURLToPath(import.meta.url));
 const workspace = path.join(root, ".workspace");
 const web = path.join(workspace, "web");
@@ -508,7 +507,7 @@ replace(refreshButton, '? "Auto-refresh off"\n                    : `Every ${opt
 const navigationFilters = path.join(src, "components/layouts/app-layout/utils/navigationFilters.ts");
 replace(navigationFilters, "      ctx.uiCustomization &&\n", "      ctx.uiCustomization?.visibleModules &&\n");
 const navigationRoutes = path.join(src, "components/layouts/routes.tsx");
-replace(navigationRoutes, "  BellRing,\n  Database,", "  BellRing,\n  Compass,\n  Database,\n  Layers,");
+replace(navigationRoutes, "  BellRing,\n  Database,", "  BellRing,\n  Compass,\n  Database,\n  FlaskConical,\n  Layers,");
 replace(navigationRoutes, '  {\n    title: "Topics",', `  {
     title: "Recap",
     href: "/project/[projectId]/recap",
@@ -524,6 +523,14 @@ replace(navigationRoutes, '  {\n    title: "Experiments",', `  {
     href: "/project/[projectId]/benchmarks",
     isActive: matchesPathname(["/project/[projectId]/benchmarks"]),
     icon: Compass,
+    group: RouteGroup.Evaluation,
+    section: RouteSection.Main,
+  },
+  {
+    title: "Harbor",
+    href: "/project/[projectId]/harbor",
+    isActive: matchesPathname(["/project/[projectId]/harbor"]),
+    icon: FlaskConical,
     group: RouteGroup.Evaluation,
     section: RouteSection.Main,
   },

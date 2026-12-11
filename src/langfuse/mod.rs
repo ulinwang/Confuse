@@ -176,14 +176,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
     let project = match PROCEDURES[name][1].as_str() {
         Some("project") => {
             let id = required(input, "projectId")?;
-            let exists = store.access(|conn| {
-                Ok(conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)",
-                    [id],
-                    |row| row.get::<_, bool>(0),
-                )?)
-            })?;
-            if !exists {
+            if !store.has_project(id)? {
                 return Err(fail("NOT_FOUND", "Project not found"));
             }
             id
@@ -287,7 +280,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         }
         "projects.create" => json!(store.create_project(project_name(input, "name")?)?),
         "projects.deletionProtection" => projects::deletion_protection(store, project)?,
-        "projects.delete" => projects::delete(store, project)?,
+        "projects.delete" => projects::delete(store, project).await?,
         "projects.visit" => {
             store.access(|conn| {
                 conn.execute(

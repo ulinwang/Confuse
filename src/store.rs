@@ -20,6 +20,7 @@ pub struct Store(Arc<Database>);
 
 struct Database {
     connection: Mutex<Connection>,
+    harbor_mutations: tokio::sync::Mutex<()>,
     recap_changed: Notify,
 }
 
@@ -80,6 +81,7 @@ impl Store {
         tx.execute_batch(include_str!("resources.sql"))?;
         tx.commit()?;
         conn.execute_batch(include_str!("topics.sql"))?;
+        conn.execute_batch(crate::harbor::SCHEMA)?;
         crate::recap::initialize(&mut conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
@@ -87,6 +89,7 @@ impl Store {
         )?;
         let store = Self(Arc::new(Database {
             connection: Mutex::new(conn),
+            harbor_mutations: tokio::sync::Mutex::new(()),
             recap_changed: Notify::new(),
         }));
         crate::agents::codex::migrate_turn_spans(&store)?;
@@ -101,6 +104,20 @@ impl Store {
             .lock()
             .map_err(|_| anyhow!("database lock poisoned"))?;
         action(&mut conn)
+    }
+
+    pub(crate) async fn lock_harbor(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.harbor_mutations.lock().await
+    }
+
+    pub(crate) fn has_project(&self, id: &str) -> Result<bool> {
+        self.access(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     pub(crate) fn recap_changed(&self) -> &Notify {

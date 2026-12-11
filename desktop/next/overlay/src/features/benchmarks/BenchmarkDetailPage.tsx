@@ -13,6 +13,11 @@ import { benchmarkCatalog } from "./catalog.mjs";
 import { BookmarkButton, useBenchmarkFavorites, useBenchmarkLabels } from "./components";
 import { benchmarkHref, readBenchmarkQuery } from "./state.mjs";
 
+const harborDatasetByBenchmark: Readonly<Record<string, string>> = {
+  "terminal-bench": "terminal-bench/terminal-bench@5",
+  "swe-bench-verified": "swe-bench/swe-bench-verified@2",
+};
+
 const availabilityLabels = {
   public: "Public evaluation data",
   partial: "Public subset or examples",
@@ -55,6 +60,7 @@ export function BenchmarkDetailPage() {
     );
   }
 
+  const harborDataset = harborDatasetByBenchmark[entry.id];
   const facts = [
     { label: t("Maintainer"), value: entry.maintainer },
     { label: t("Benchmark version"), value: entry.version },
@@ -78,7 +84,16 @@ export function BenchmarkDetailPage() {
     <Page scrollable headerProps={{
       title: entry.name,
       breadcrumb: [{ name: listTitle, href: listHref }, { name: entry.name }],
-      actionButtonsRight: <BookmarkButton id={entry.id} name={entry.name} saved={favorites.has(entry.id)} />,
+      actionButtonsRight: <div className="flex flex-wrap items-center gap-2">
+        {harborDataset && typeof projectId === "string" && (
+          <Button asChild>
+            <Link href={{ pathname: `/project/${encodeURIComponent(projectId)}/harbor/new`, query: { dataset: harborDataset } }}>
+              {t("Run in Harbor")}
+            </Link>
+          </Button>
+        )}
+        <BookmarkButton id={entry.id} name={entry.name} saved={favorites.has(entry.id)} />
+      </div>,
     }}>
       {head}
       <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-6 sm:py-7">
