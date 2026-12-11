@@ -5,9 +5,10 @@ use crate::{
         gateway_budgets, model_pricing,
     },
     model::{Observation, Record, Trace, now_ns, stable_id},
-    store::{DEFAULT_PROJECT, Store},
+    resources::read_resource,
+    store::{DEFAULT_PROJECT, Store, decode},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
     body::Body,
     http::{HeaderMap, Method, StatusCode, header},
@@ -15,6 +16,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
+use rusqlite::{Connection, TransactionBehavior, params};
 use security_framework::{base::Result as KeychainResult, passwords};
 use serde_json::{Map, Value, json};
 use std::{net::IpAddr, time::Duration};
@@ -23,6 +25,7 @@ use uuid::Uuid;
 const SERVICE: &str = "io.github.ulinwang.confuse";
 const PREVIOUS_SERVICE: &str = "io.github.ulinwang.confuse-zero";
 const KEYCHAIN_ITEM_NOT_FOUND: i32 = -25300;
+const KEY_BINDING_PREFIX: &str = "\0confuse:model-key:1\0";
 const RESPONSE_CAP: usize = 1_048_576;
 pub(crate) const GATEWAY_CONNECTIONS: &str = "gateway-connections";
 pub(crate) const ORGANIZATION_CONNECTIONS: &str = "organization-llm-connections";
@@ -37,6 +40,7 @@ pub struct Provider {
     pub embedding_model: String,
     has_key: bool,
     organization_owned: bool,
+    credential_version: Option<String>,
 }
 
 impl Provider {
@@ -58,7 +62,14 @@ impl Provider {
                 .to_owned(),
             has_key: data["hasKey"].as_bool().unwrap_or_default(),
             organization_owned: data["scope"] == "organization",
+            credential_version: data["credentialVersion"].as_str().map(str::to_owned),
         })
+    }
+
+    pub(crate) fn effective(conn: &Connection, project: &str, id: &str) -> Result<Option<Self>> {
+        Ok(effective_connections(conn, project, Some(id))?
+            .iter()
+            .find_map(|row| Self::from_value(row).ok()))
     }
 
     pub fn endpoint(&self, relative: &str) -> Result<Url> {
@@ -72,6 +83,7 @@ impl Provider {
                 &self.format,
                 self.base.as_str(),
                 &self.model,
+                self.credential_version.as_deref().unwrap_or_default(),
                 if self.organization_owned {
                     "organization"
                 } else {
@@ -87,6 +99,12 @@ impl Provider {
         )
     }
 
+    fn credential_binding(&self) -> Option<String> {
+        self.credential_version
+            .as_deref()
+            .map(|version| stable_id(&[version, &self.format, self.base.as_str()], 32))
+    }
+
     async fn with_key(
         &self,
         project: &str,
@@ -98,7 +116,7 @@ impl Provider {
             } else {
                 project
             };
-            Some(model_key(account(owner, &self.id)).await?)
+            Some(model_key(account(owner, &self.id), self.credential_binding()).await?)
         } else {
             None
         };
@@ -338,18 +356,7 @@ impl Store {
     }
 
     pub(crate) fn effective_providers(&self, project: &str) -> Result<Vec<Value>> {
-        let mut project_rows = self.resources(project, "llm-connections")?;
-        let organization_rows = self.resources(DEFAULT_PROJECT, ORGANIZATION_CONNECTIONS)?;
-        let inherited = organization_rows
-            .into_iter()
-            .filter(|candidate| {
-                !project_rows
-                    .iter()
-                    .any(|row| row["name"] == candidate["name"])
-            })
-            .collect::<Vec<_>>();
-        project_rows.extend(inherited);
-        Ok(project_rows)
+        self.access(|conn| effective_connections(conn, project, None))
     }
 
     pub fn configure_provider(&self, project: &str, data: Value) -> Result<Value> {
@@ -366,7 +373,6 @@ impl Store {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let previous = self.resource(project, kind, &id)?;
         let secret = data
             .as_object_mut()
             .context("Invalid connection")?
@@ -381,42 +387,57 @@ impl Store {
         } else {
             "project"
         });
-        data["hasKey"] =
-            json!(key.is_some() || previous.as_ref().is_some_and(|obj| obj["hasKey"] == true));
-        let provider = Provider::from_value(&data)?;
-        let old = previous.as_ref().map(Provider::from_value).transpose()?;
-        if key.is_none()
-            && old.as_ref().is_some_and(|old| {
-                old.has_key && (old.base != provider.base || old.format != provider.format)
-            })
-        {
-            bail!("Re-enter the credential before changing the model endpoint");
-        }
-        if let Some(key) = key {
+        let saved = self.access(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let previous = read_resource(&tx, project, kind, &id)?.filter(|row| row["id"] == id);
+            let old = previous.as_ref().map(Provider::from_value).transpose()?;
+            data["hasKey"] = json!(key.is_some() || old.as_ref().is_some_and(|old| old.has_key));
+            data["credentialVersion"] = match key {
+                Some(_) => json!(Uuid::new_v4().to_string()),
+                None => json!(
+                    old.as_ref()
+                        .and_then(|old| old.credential_version.as_deref())
+                ),
+            };
+            let provider = Provider::from_value(&data)?;
+            if key.is_none()
+                && old.as_ref().is_some_and(|old| {
+                    old.has_key && (old.base != provider.base || old.format != provider.format)
+                })
+            {
+                bail!("Re-enter the credential before changing the model endpoint");
+            }
+            let saved = Self::write_resource(&tx, project, kind, data)?;
+            let Some(key) = key else {
+                tx.commit()?;
+                return Ok(saved);
+            };
             let account = account(project, &id);
             let before = old
-                .as_ref()
-                .filter(|previous| previous.has_key)
-                .map(|_| {
-                    read_model_key(&account)
-                        .context("Existing model API key could not be read from Keychain")
-                })
-                .transpose()?;
+                .filter(|old| old.has_key)
+                .map(|_| read_model_key(&account))
+                .transpose()
+                .context("Existing model API key could not be read from Keychain")?;
             let service = before.as_ref().map_or(SERVICE, |(service, _)| *service);
-            passwords::set_generic_password(service, &account, key.as_bytes())
+            let binding = provider
+                .credential_binding()
+                .context("Credential binding is missing")?;
+            let stored = encode_model_key(&binding, key);
+            passwords::set_generic_password(service, &account, stored.as_bytes())
                 .context("Could not store model API key in Keychain")?;
-            let result = self.put_resource(project, kind, data);
-            if result.is_err() {
+            if let Err(error) = tx.commit() {
                 if let Some((_, before)) = before {
                     passwords::set_generic_password(service, &account, &before)
                         .context("Could not restore the previous model API key")?;
                 } else {
                     check_key_removed(passwords::delete_generic_password(service, &account))?;
                 }
+                return Err(error.into());
             }
-            return result;
-        }
-        self.put_resource(project, kind, data)
+            Ok(saved)
+        })?;
+        self.recap_changed().notify_waiters();
+        Ok(saved)
     }
 
     pub fn remove_provider(&self, project: &str, id: &str) -> Result<bool> {
@@ -433,7 +454,11 @@ impl Store {
             let id = field(data, "id")?;
             delete_key(project, id)?;
         }
-        self.delete_resource(project, kind, id)
+        let deleted = self.delete_resource(project, kind, id)?;
+        if deleted {
+            self.recap_changed().notify_waiters();
+        }
+        Ok(deleted)
     }
 
     pub fn remove_provider_keys(&self) -> Result<()> {
@@ -460,6 +485,24 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn effective_connections(conn: &Connection, project: &str, id: Option<&str>) -> Result<Vec<Value>> {
+    let mut query = conn.prepare_cached(
+        "SELECT r.data FROM resources r WHERE (?4 IS NULL OR r.id=?4)
+         AND ((r.project=?1 AND r.kind='llm-connections')
+           OR (r.project=?2 AND r.kind=?3 AND NOT EXISTS(
+               SELECT 1 FROM resources p
+               WHERE p.project=?1 AND p.kind='llm-connections' AND p.name=r.name)))
+         ORDER BY r.kind='llm-connections' DESC,r.created_ns DESC,r.id",
+    )?;
+    query
+        .query_map(
+            params![project, DEFAULT_PROJECT, ORGANIZATION_CONNECTIONS, id],
+            |row| row.get::<_, String>(0),
+        )?
+        .map(|row| decode(&row?))
+        .collect()
 }
 
 fn delete_key(project: &str, id: &str) -> Result<()> {
@@ -497,7 +540,22 @@ fn account(project: &str, id: &str) -> String {
     format!("{project}:{id}")
 }
 
-async fn model_key(account: String) -> Result<String> {
+fn encode_model_key(binding: &str, key: &str) -> String {
+    format!("{KEY_BINDING_PREFIX}{binding}\0{key}")
+}
+
+fn decode_model_key(raw: Vec<u8>, binding: Option<&str>) -> Result<String> {
+    let raw = String::from_utf8(raw).context("Invalid model API key")?;
+    if let Some(stored) = raw.strip_prefix(KEY_BINDING_PREFIX) {
+        let (version, key) = stored.split_once('\0').context("Invalid model API key")?;
+        ensure!(Some(version) == binding, "The model credential changed");
+        return Ok(key.to_owned());
+    }
+    ensure!(binding.is_none(), "The model credential changed");
+    Ok(raw)
+}
+
+async fn model_key(account: String, binding: Option<String>) -> Result<String> {
     static CREDENTIAL_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     tokio::time::timeout(Duration::from_secs(12), async {
         let permit = CREDENTIAL_READS.acquire().await?;
@@ -506,7 +564,7 @@ async fn model_key(account: String) -> Result<String> {
             read_model_key(&account).context("Model API key could not be read from Keychain")
         })
         .await??;
-        String::from_utf8(data).context("Invalid model API key")
+        decode_model_key(data, binding.as_deref())
     })
     .await
     .context("Allow Confuse to read the model credential in Keychain and retry")?
@@ -1038,6 +1096,43 @@ pub(crate) fn metrics(data: &Value) -> Value {
 mod keychain_tests {
     use super::*;
     use security_framework::base::Error;
+
+    #[test]
+    fn a_saved_credential_only_matches_its_endpoint_and_version() -> Result<()> {
+        let row = |base, version| {
+            Provider::from_value(&json!({
+                "id": "fixture", "name": "Fixture", "model": "model", "format": "openai",
+                "baseUrl": base, "hasKey": true, "credentialVersion": version,
+            }))
+        };
+        let original = row("https://original.example/v1", Some("first"))?;
+        let updated = row("https://updated.example/v1", Some("second"))?;
+        let wrong_endpoint = row("https://original.example/v1", Some("second"))?;
+        let wrong_version = row("https://updated.example/v1", Some("first"))?;
+        let binding = updated.credential_binding().unwrap();
+        let stored = encode_model_key(&binding, "synthetic credential");
+
+        for provider in [original, wrong_endpoint, wrong_version] {
+            assert!(
+                decode_model_key(
+                    stored.as_bytes().to_vec(),
+                    provider.credential_binding().as_deref()
+                )
+                .is_err()
+            );
+        }
+        assert!(decode_model_key(stored.as_bytes().to_vec(), None).is_err());
+        assert!(decode_model_key(b"legacy credential".to_vec(), Some(&binding)).is_err());
+        assert_eq!(
+            decode_model_key(b"legacy credential".to_vec(), None)?,
+            "legacy credential"
+        );
+        assert_eq!(
+            decode_model_key(stored.into_bytes(), Some(&binding))?,
+            "synthetic credential"
+        );
+        Ok(())
+    }
 
     #[test]
     fn stored_keys_use_the_service_that_owns_them() -> KeychainResult<()> {

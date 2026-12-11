@@ -231,6 +231,27 @@ pub(super) struct Review {
     obsolete: Vec<String>,
 }
 
+pub(super) fn refresh_state(store: &Store, run: &Run) -> Result<(Option<Vec<u8>>, bool)> {
+    store.access(|conn| {
+        let generation = conn.query_row(
+            "SELECT group_generation FROM recap_dirty_projects WHERE project=?1",
+            [&run.project], |row| row.get::<_, Option<Vec<u8>>>(0),
+        )?;
+        let changed = generation.is_some() || conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM recap_run_traces r
+                LEFT JOIN recap_summaries s ON s.project=r.project AND s.trace=r.trace
+                WHERE r.project=?1 AND r.run=?2 AND r.signals IS NOT NULL AND r.signals IS NOT s.signals
+             ) OR EXISTS(
+                SELECT 1 FROM recap_cards WHERE project=?1 AND status='pending'
+                AND kind IN ('prompt','skill') AND data->>'$.draftEvidence' IS NULL
+             )",
+            params![run.project, run.id], |row| row.get(0),
+        )?;
+        Ok((generation, changed))
+    })
+}
+
 pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Result<Review> {
     let mut existing = store.access(|conn| {
         let mut query = conn.prepare(
@@ -401,13 +422,19 @@ fn add_evidence(group: &mut Group, trace: &str, source: &str, summary: String) {
     }
 }
 
-pub(super) fn publish(tx: &Transaction<'_>, run: &Run, review: Review, now: i64) -> Result<usize> {
+pub(super) fn publish(
+    tx: &Transaction<'_>,
+    run: &Run,
+    review: Review,
+    now: i64,
+) -> Result<(usize, bool)> {
     let mut created = 0;
+    let mut changed = false;
     let mut remove = tx.prepare_cached(
         "DELETE FROM recap_cards WHERE project=?1 AND id=?2 AND status='pending'",
     )?;
     for id in review.obsolete {
-        remove.execute(params![run.project, id])?;
+        changed |= remove.execute(params![run.project, id])? != 0;
     }
     let mut insert = tx.prepare_cached(
         "INSERT OR IGNORE INTO recap_cards(project,id,kind,status,data,created_ns) VALUES(?1,?2,?3,'pending',?4,?5)",
@@ -415,7 +442,7 @@ pub(super) fn publish(tx: &Transaction<'_>, run: &Run, review: Review, now: i64)
     let mut update = tx.prepare_cached("UPDATE recap_cards SET data=?3 WHERE project=?1 AND id=?2 AND status='pending' AND data<>?3")?;
     for mut card in review.cards {
         if !card.live_evidence(tx, &run.project)? || card.evidence.len() < card.kind.minimum() {
-            remove.execute(params![run.project, card.id])?;
+            changed |= remove.execute(params![run.project, card.id])? != 0;
             continue;
         }
         let data = serde_json::to_string(&card)?;
@@ -423,10 +450,10 @@ pub(super) fn publish(tx: &Transaction<'_>, run: &Run, review: Review, now: i64)
             insert.execute(params![run.project, card.id, card.kind.as_str(), data, now])?;
         created += inserted;
         if inserted == 0 {
-            update.execute(params![run.project, card.id, data])?;
+            changed |= update.execute(params![run.project, card.id, data])? != 0;
         }
     }
-    Ok(created)
+    Ok((created, changed || created != 0))
 }
 
 pub(super) fn list(store: &Store, project: &str, payload: &Value) -> Result<Value> {
@@ -449,11 +476,16 @@ pub(super) fn list(store: &Store, project: &str, payload: &Value) -> Result<Valu
             Ok((time.parse::<i64>()?, id))
         })
         .transpose()?;
+    let card = payload["cardId"].as_str();
     store.access(|conn| {
+        let filter_id = if card.is_some() { " AND id=?5" } else { "" };
         let query = format!("SELECT id,status,data,asset,{time_column} FROM recap_cards WHERE project=?1 AND {filter}
-            AND (?2 IS NULL OR {time_column}<?2 OR ({time_column}=?2 AND id>?3)) ORDER BY {time_column} DESC,id LIMIT ?4");
+            AND (?2 IS NULL OR {time_column}<?2 OR ({time_column}=?2 AND id>?3)){filter_id}
+            ORDER BY {time_column} DESC,id LIMIT ?4");
         let mut stmt = conn.prepare(&query)?;
-        let rows = stmt.query_map(params![project,cursor.map(|entry| entry.0),cursor.map(|entry| entry.1),i64::try_from(PAGE+1)?], |row| {
+        let bindings = params![project,cursor.map(|entry| entry.0),cursor.map(|entry| entry.1),i64::try_from(PAGE+1)?,card];
+        let bindings = if card.is_some() { bindings } else { &bindings[..4] };
+        let rows = stmt.query_map(bindings, |row| {
             Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,i64>(4)?))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let next = (rows.len() > PAGE).then(|| format!("{}:{}", rows[PAGE - 1].4, rows[PAGE - 1].0));

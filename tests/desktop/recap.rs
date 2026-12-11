@@ -7,6 +7,7 @@ use confuse::{
 };
 use serde_json::{Value, json};
 use std::{
+    net::SocketAddr,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -112,6 +113,7 @@ async fn complete(
                 if model.invalid_signals.load(SeqCst) {
                     match trace["traceId"].as_str().unwrap() {
                         "invalid-scenario" => item["scenario"]["key"] = json!("发布说明"),
+                        "invalid-type" => item["scenario"]["key"] = json!(42),
                         "invalid-behavior" => item["behavior"]["summary"] = json!(" "),
                         "invalid-advice" => item["advice"]["rewrite"] = json!(prompt),
                         _ => {}
@@ -152,7 +154,7 @@ async fn complete(
     )
 }
 
-async fn setup(root: &Path) -> (Store, Arc<Model>) {
+async fn serve_model() -> (SocketAddr, Arc<Model>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let model = Arc::new(Model::default());
@@ -160,6 +162,11 @@ async fn setup(root: &Path) -> (Store, Arc<Model>) {
         .route("/v1/chat/completions", post(complete))
         .with_state(model.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (address, model)
+}
+
+async fn setup(root: &Path) -> (Store, Arc<Model>) {
+    let (address, model) = serve_model().await;
     let store = Store::open(root.join("confuse.sqlite")).unwrap();
     store.configure_provider(DEFAULT_PROJECT, json!({
         "id":CONNECTION,"name":"Recap fixture","format":"openai","model":"fixture","baseUrl":format!("http://{address}/v1/")
@@ -278,6 +285,12 @@ async fn recap_retries_invalid_signals_without_resubmitting_valid_traces() {
                     "Draft a launch note for customers.",
                     false,
                 ),
+                record(
+                    "invalid-type",
+                    "SDK",
+                    "Draft a launch note for the release.",
+                    false,
+                ),
                 record("invalid-behavior", "SDK", "Verify release notes.", true),
                 record("invalid-advice", "SDK", "Make it better.", false),
                 record("valid-empty", "SDK", "Summarize the report.", false),
@@ -307,10 +320,15 @@ async fn recap_retries_invalid_signals_without_resubmitting_valid_traces() {
 
     let retry = app.request("recap.run", json!({}));
     let done = wait_for_run(&mut app, &retry["id"], "succeeded");
-    assert_eq!(done["run"]["checkedTraces"], 5);
+    assert_eq!(done["run"]["checkedTraces"], 6);
     assert_eq!(
         model.batches()[1],
-        ["invalid-advice", "invalid-behavior", "invalid-scenario"]
+        [
+            "invalid-advice",
+            "invalid-behavior",
+            "invalid-scenario",
+            "invalid-type"
+        ]
     );
     assert!(
         list(&mut app, DEFAULT_PROJECT, "pending")
@@ -548,13 +566,6 @@ async fn recap_reports_the_current_connection_until_the_next_run_uses_new_settin
     let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
     assert_eq!(initial["run"]["providerId"], CONNECTION);
     model.wait_until_paused();
-    add_connection(
-        &store,
-        DEFAULT_PROJECT,
-        CONNECTION,
-        "Renamed fixture",
-        "edited-model",
-    );
     let saved = app.request("recap.configure", json!({"providerId":"local-fixture"}));
     assert_eq!(saved["providerId"], "local-fixture");
     assert_eq!(saved["run"]["providerId"], CONNECTION);
@@ -805,6 +816,12 @@ async fn recap_reviews_all_history_and_combines_incremental_evidence() {
         "recap"
     );
 
+    let unchanged = app.request("recap.run", json!({}));
+    let unchanged = wait_for_run(&mut app, &unchanged["id"], "succeeded");
+    assert_eq!(unchanged["run"]["totalTraces"], 0);
+    assert_eq!(unchanged["run"]["checkedTraces"], 0);
+    assert_eq!(model.batches(), initial);
+
     store
         .ingest(
             DEFAULT_PROJECT,
@@ -825,6 +842,7 @@ async fn recap_reviews_all_history_and_combines_incremental_evidence() {
     store.ingest(DEFAULT_PROJECT, &[observation_only]).unwrap();
     let next = app.request("recap.run", json!({}));
     let done = wait_for_run(&mut app, &next["id"], "succeeded");
+    assert_eq!(done["run"]["totalTraces"], 2);
     assert_eq!(done["run"]["analyzedTraces"], 2);
     assert_eq!(done["nextWeeklyAt"], first["nextWeeklyAt"]);
     let calls = model.batches();
@@ -847,7 +865,7 @@ async fn recap_reviews_all_history_and_combines_incremental_evidence() {
                 .any(|entry| entry["traceId"] == EARLIER_TRACE)
         );
     }
-    assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 2);
+    assert_eq!(store.notifications(DEFAULT_PROJECT).unwrap().len(), 3);
     assert!(store.notifications(&other).unwrap().is_empty());
     app.quit();
 }
@@ -1181,5 +1199,232 @@ async fn recap_reviews_text_parts_from_ingested_otlp_messages() {
     );
     assert_eq!(evidence["reply"], "Two releases shipped.\nBoth verified.");
     assert_eq!(evidence["observations"][0]["output"], evidence["reply"]);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_cancels_an_edited_connection_before_sending_another_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, original) = setup(dir.path()).await;
+    let (new_address, replacement) = serve_model().await;
+    store
+        .ingest(DEFAULT_PROJECT, &multi_draft_traces())
+        .unwrap();
+    original.pause_at.store(1, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    original.wait_until_paused();
+
+    app.request(
+        "workspace.save",
+        json!({"project":DEFAULT_PROJECT,"kind":"llm-connections","data":{
+            "id":CONNECTION,"name":"Recap fixture","format":"openai","model":"replacement",
+            "baseUrl":format!("http://{new_address}/v1/"),
+        }}),
+    );
+    let failed = wait_for_run(&mut app, &initial["run"]["id"], "failed");
+    assert_eq!(failed["run"]["error"], "connection-changed");
+    assert_eq!(original.batches().len(), 1);
+    assert!(replacement.batches().is_empty());
+    original.pause_at.store(0, SeqCst);
+
+    let retry = app.request("recap.run", json!({}));
+    let done = wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(done["run"]["model"], "replacement");
+    assert_eq!(replacement.batches().iter().flatten().count(), 12);
+    assert_eq!(original.batches().len(), 1);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_weekly_requires_reselection_when_a_project_shadows_its_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, organization_model) = setup(dir.path()).await;
+    let (project_address, project_model) = serve_model().await;
+    let base = store
+        .resource(DEFAULT_PROJECT, "llm-connections", CONNECTION)
+        .unwrap()
+        .unwrap()["baseUrl"]
+        .clone();
+    store
+        .put_resource(
+            DEFAULT_PROJECT,
+            "organization-llm-connections",
+            json!({
+                "id":"inherited","name":"Shared name","format":"openai","model":"organization",
+                "baseUrl":base,"scope":"organization","hasKey":false,
+            }),
+        )
+        .unwrap();
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":"inherited"}));
+    wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+    app.request(
+        "workspace.save",
+        json!({"project":DEFAULT_PROJECT,"kind":"llm-connections","data":{
+            "id":"override","name":"Shared name","format":"openai","model":"project",
+            "baseUrl":format!("http://{project_address}/v1/"),
+        }}),
+    );
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record(
+                "new-weekly-trace",
+                "SDK",
+                "Summarize the report.",
+                false,
+            )],
+        )
+        .unwrap();
+    let state = app.request("recap.state", json!({}));
+    assert!(
+        !state["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "inherited")
+    );
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    db.execute(
+        "UPDATE recap_settings SET next_weekly_ns=?1 WHERE project='local'",
+        [now_ns() - 1],
+    )
+    .unwrap();
+    let done = app.wait_for("recap.state", |state| {
+        state["run"]["kind"] == "weekly"
+            && matches!(
+                state["run"]["status"].as_str(),
+                Some("failed" | "succeeded")
+            )
+    });
+    assert_eq!(done["run"]["status"], "failed", "{done}");
+    assert_eq!(done["run"]["error"], "connection-unavailable");
+    assert!(organization_model.batches().is_empty());
+    assert!(project_model.batches().is_empty());
+
+    app.request("recap.configure", json!({"providerId":"override"}));
+    let retry = app.request("recap.run", json!({}));
+    wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(project_model.batches(), [["new-weekly-trace"]]);
+    assert!(organization_model.batches().is_empty());
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_backs_off_an_initial_failure_and_retries_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record("first", "SDK", "Summarize the report.", false)],
+        )
+        .unwrap();
+    model.malformed.store(true, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let failed = wait_for_run(&mut app, &initial["run"]["id"], "failed");
+    let retry_at = failed["nextRetryAt"]
+        .as_str()
+        .expect("retry should be scheduled");
+    assert!(retry_at > failed["run"]["finishedAt"].as_str().unwrap());
+    assert!(failed["nextWeeklyAt"].is_null());
+    app.quit();
+
+    let db = rusqlite::Connection::open(dir.path().join("confuse.sqlite")).unwrap();
+    let backoff = || {
+        db.query_row(
+            "SELECT s.next_weekly_ns-r.finished_ns FROM recap_settings s
+         JOIN recap_runs r ON r.project=s.project WHERE s.project='local'
+         ORDER BY r.queued_ns DESC LIMIT 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let first_delay = backoff();
+    assert!(first_delay > 0);
+    let make_due = || {
+        db.execute(
+            "UPDATE recap_settings SET next_weekly_ns=?1 WHERE project='local'",
+            [now_ns() - 1],
+        )
+        .unwrap()
+    };
+    model.malformed.store(true, SeqCst);
+    make_due();
+    let mut app = Desktop::launch(dir.path());
+    let second = app.wait_for("recap.state", |state| {
+        state["run"]["id"] != initial["run"]["id"] && state["run"]["status"] == "failed"
+    });
+    assert_eq!(second["run"]["kind"], "initial");
+    assert_eq!(backoff(), 2 * first_delay);
+
+    make_due();
+    let success = app.wait_for("recap.state", |state| state["run"]["status"] == "succeeded");
+    assert_ne!(success["run"]["id"], second["run"]["id"]);
+    assert!(success["nextRetryAt"].is_null());
+    assert_eq!(backoff(), WEEK);
+    assert_eq!(model.batches(), [["first"], ["first"], ["first"]]);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_rechecks_the_immediate_followup_and_keeps_changes_during_analysis_dirty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    let session_trace = |id, prompt, offset| {
+        let mut trace = record(id, "SDK", prompt, false);
+        trace.trace.start_ns = OLD + offset;
+        trace.trace.session_id = Some("session".into());
+        trace
+    };
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[
+                session_trace("earlier", "Review the notes.", 1),
+                session_trace("later", "Summarize the notes.", 3),
+            ],
+        )
+        .unwrap();
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+
+    let between = session_trace("between", "Add examples.", 2);
+    store.ingest(DEFAULT_PROJECT, &[between]).unwrap();
+    model.pause_at.store(2, SeqCst);
+    let first = app.request("recap.run", json!({}));
+    model.wait_until_paused();
+    let edited = session_trace("between", "Add two examples.", 2);
+    store.ingest(DEFAULT_PROJECT, &[edited]).unwrap();
+    model.pause_at.store(0, SeqCst);
+    let first = wait_for_run(&mut app, &first["id"], "succeeded");
+    assert_eq!(first["run"]["totalTraces"], 2);
+    let second = app.request("recap.run", json!({}));
+    let second = wait_for_run(&mut app, &second["id"], "succeeded");
+    assert_eq!(second["run"]["totalTraces"], 2);
+    assert_eq!(model.batches()[1], ["between", "earlier"]);
+    assert_eq!(model.batches()[2], ["between", "earlier"]);
+    {
+        let calls = model.requests.lock().unwrap();
+        assert_eq!(calls[1][1]["followup"], "Add examples.");
+        assert_eq!(calls[2][1]["followup"], "Add two examples.");
+    }
+
+    app.request(
+        "langfuse.request",
+        json!({"procedure":"traces.deleteMany","input":{
+            "projectId":DEFAULT_PROJECT,"traceIds":["between"],
+        }}),
+    );
+    let last = app.request("recap.run", json!({}));
+    let last = wait_for_run(&mut app, &last["id"], "succeeded");
+    assert_eq!(last["run"]["totalTraces"], 1);
+    let calls = model.requests.lock().unwrap();
+    assert_eq!(calls[3][0]["traceId"], "earlier");
+    assert_eq!(calls[3][0]["followup"], "Summarize the notes.");
     app.quit();
 }

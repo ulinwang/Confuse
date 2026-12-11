@@ -20,7 +20,7 @@ pub struct Store(Arc<Database>);
 
 struct Database {
     connection: Mutex<Connection>,
-    project_deleted: Notify,
+    recap_changed: Notify,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,14 +80,14 @@ impl Store {
         tx.execute_batch(include_str!("resources.sql"))?;
         tx.commit()?;
         conn.execute_batch(include_str!("topics.sql"))?;
-        conn.execute_batch(crate::recap::SCHEMA)?;
+        crate::recap::initialize(&mut conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO projects(id, name, created_ns) VALUES(?1, 'Local', ?2)",
             params![DEFAULT_PROJECT, now_ns()],
         )?;
         let store = Self(Arc::new(Database {
             connection: Mutex::new(conn),
-            project_deleted: Notify::new(),
+            recap_changed: Notify::new(),
         }));
         crate::agents::codex::migrate_turn_spans(&store)?;
         crate::agents::migrate_kimi_tool_ids(&store)?;
@@ -103,8 +103,8 @@ impl Store {
         action(&mut conn)
     }
 
-    pub(crate) fn project_deleted(&self) -> &Notify {
-        &self.0.project_deleted
+    pub(crate) fn recap_changed(&self) -> &Notify {
+        &self.0.recap_changed
     }
 
     pub(crate) fn transaction<T>(

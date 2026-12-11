@@ -56,18 +56,7 @@ impl Store {
     }
 
     pub fn resource(&self, project: &str, kind: &str, id: &str) -> Result<Option<Value>> {
-        validate_kind(kind)?;
-        self.access(|conn| {
-            let row: Option<String> = conn
-                .query_row(
-                    "SELECT data FROM resources WHERE project=?1 AND kind=?2 AND (id=?3 OR name=?3)
-                ORDER BY id=?3 DESC,created_ns DESC LIMIT 1",
-                    params![project, kind, id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            row.map(|value| decode(&value)).transpose()
-        })
+        self.access(|conn| read_resource(conn, project, kind, id))
     }
 
     pub fn put_resource(&self, project: &str, kind: &str, data: Value) -> Result<Value> {
@@ -535,6 +524,24 @@ impl Store {
         }
         Ok(json!({"data":data}))
     }
+}
+
+pub(crate) fn read_resource(
+    conn: &Connection,
+    project: &str,
+    kind: &str,
+    id: &str,
+) -> Result<Option<Value>> {
+    validate_kind(kind)?;
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT data FROM resources WHERE project=?1 AND kind=?2 AND (id=?3 OR name=?3)
+             ORDER BY id=?3 DESC,created_ns DESC LIMIT 1",
+            params![project, kind, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    row.map(|value| decode(&value)).transpose()
 }
 
 fn read_resources(conn: &Connection, project: &str, kind: &str) -> Result<Vec<Value>> {

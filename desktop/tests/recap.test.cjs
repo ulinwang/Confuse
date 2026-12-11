@@ -38,6 +38,12 @@ test("Recap distinguishes the active connection from a saved model change", () =
   assert.equal(chinese["Saved model changes take effect on the next recap."], "保存的模型设置将在下一次回顾时生效。");
 });
 
+test("background runs keep the Recap pages and the identity of the current card", () => {
+  const page = readFileSync(path.join(__dirname, "../next/overlay/src/features/recap/RecapPage.tsx"), "utf8");
+  assert.match(page, /queryKey: \["recap-cards", project, view\]/);
+  assert.match(page, /cards\.findIndex\(\(card\) => card\.id === /);
+});
+
 const staged = path.join(__dirname, "../next/.workspace/web");
 const manifestPath = path.join(staged, "confuse-upstream.json");
 test("the staged workspace serves Recap from its desktop overlay", { skip: !existsSync(manifestPath) }, async () => {

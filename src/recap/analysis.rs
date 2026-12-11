@@ -6,7 +6,7 @@ use crate::{
     store::{Store, decode},
 };
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -43,9 +43,7 @@ pub(super) struct Signals {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Extracted {
-    trace_id: String,
     scenario: Option<Signal>,
     behavior: Option<Signal>,
     advice: Option<RawAdvice>,
@@ -95,7 +93,7 @@ struct RawAdvice {
 
 #[derive(Deserialize)]
 struct Extraction {
-    items: Vec<Extracted>,
+    items: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -120,8 +118,34 @@ struct Input {
 
 type Patterns = BTreeMap<(String, String), String>;
 
+pub(super) fn snapshot(tx: &Transaction<'_>, run: &Run) -> Result<usize> {
+    if tx.execute(
+        "INSERT OR IGNORE INTO recap_dirty_projects(project,group_generation)
+                   VALUES(?1,randomblob(16))",
+        [&run.project],
+    )? != 0
+    {
+        tx.execute(
+            "INSERT INTO recap_dirty_traces(project,trace)
+             SELECT project,id FROM traces WHERE project=?1",
+            [&run.project],
+        )?;
+    }
+    Ok(tx.execute(
+        "INSERT INTO recap_run_traces(project,run,trace,generation,followup_trace)
+         SELECT d.project,?2,d.trace,d.generation,
+            (SELECT later.id FROM traces later
+             WHERE later.project=t.project AND later.session=t.session AND later.source=t.source
+               AND (later.start_ns,later.id)>(t.start_ns,t.id)
+             ORDER BY later.start_ns,later.id LIMIT 1)
+         FROM recap_dirty_traces d JOIN traces t ON t.project=d.project AND t.id=d.trace
+         WHERE d.project=?1",
+        params![run.project, run.id],
+    )?)
+}
+
 pub(super) async fn review(store: &Store, run: &Run, provider: &Provider) -> Result<()> {
-    let mut patterns = load_patterns(store, run)?;
+    let mut patterns = None;
     let connection = stable_id(&[EXTRACT, &provider.completion_fingerprint()], 32);
     loop {
         let batch = read_batch(store, run, &connection)?;
@@ -134,9 +158,15 @@ pub(super) async fn review(store: &Store, run: &Run, provider: &Provider) -> Res
             .filter_map(|item| item.evidence.as_ref())
             .collect::<Vec<_>>();
         let analyzed = i64::try_from(evidence.len())?;
-        let mut extracted = extract(store, run, provider, &patterns, &evidence).await?;
+        if !evidence.is_empty() && patterns.is_none() {
+            patterns = Some(load_patterns(store, run)?);
+        }
+        let mut extracted = match &patterns {
+            Some(patterns) => extract(store, run, provider, patterns, &evidence).await?,
+            None => HashMap::new(),
+        };
         let mut processed = Vec::with_capacity(batch.len());
-        let mut invalid = None;
+        let mut invalid = false;
         for item in batch {
             let (signals, checkpoint) = if !item.changed {
                 (None, None)
@@ -145,18 +175,20 @@ pub(super) async fn review(store: &Store, run: &Run, provider: &Provider) -> Res
             } else if let Some(evidence) = item.evidence.as_ref() {
                 let result = extracted
                     .remove(&item.trace)
-                    .ok_or(RunError("invalid-response"))?;
-                match result.normalize(evidence) {
+                    .flatten()
+                    .ok_or(RunError("invalid-response"))
+                    .and_then(|result| result.normalize(evidence));
+                match result {
                     Ok(signals) => (Some(signals), item.input_hash),
-                    Err(error) => {
-                        invalid = Some(error);
+                    Err(_) => {
+                        invalid = true;
                         continue;
                     }
                 }
             } else {
                 (Some(Signals::default()), None)
             };
-            if let Some(signals) = &signals {
+            if let (Some(patterns), Some(signals)) = (&mut patterns, &signals) {
                 for (kind, signal) in [("prompt", &signals.scenario), ("skill", &signals.behavior)]
                 {
                     if let Some(signal) = signal {
@@ -189,8 +221,8 @@ pub(super) async fn review(store: &Store, run: &Run, provider: &Provider) -> Res
                 params![run.project,run.id,checked,analyzed])?;
             Ok(())
         })?;
-        if let Some(error) = invalid {
-            return Err(error.into());
+        if invalid {
+            return Err(RunError("invalid-response").into());
         }
         tokio::task::yield_now().await;
     }
@@ -221,7 +253,7 @@ async fn extract(
     provider: &Provider,
     patterns: &Patterns,
     inputs: &[&Evidence],
-) -> Result<HashMap<String, Extracted>> {
+) -> Result<HashMap<String, Option<Extracted>>> {
     if inputs.is_empty() {
         return Ok(HashMap::new());
     }
@@ -256,15 +288,15 @@ async fn extract(
     )
     .await?;
     let mut by_trace = HashMap::new();
-    for signal in output.items {
-        if inputs.iter().any(|input| input.trace_id == signal.trace_id)
-            && by_trace.insert(signal.trace_id.clone(), signal).is_some()
+    for item in output.items {
+        if let Some(id) = item["traceId"].as_str()
+            && inputs.iter().any(|input| input.trace_id == id)
         {
-            return Err(RunError("invalid-response").into());
+            by_trace
+                .entry(id.to_owned())
+                .and_modify(|entry| *entry = None)
+                .or_insert_with(|| serde_json::from_value(item).ok());
         }
-    }
-    if by_trace.len() != inputs.len() {
-        return Err(RunError("invalid-response").into());
     }
     Ok(by_trace)
 }
@@ -280,7 +312,10 @@ pub(super) async fn model_json<T: DeserializeOwned>(
         json!({"role":"system","content":instruction}),
         json!({"role":"user","content":input.to_string()}),
     ];
-    store.access(|conn| run.ensure_current(conn))?;
+    store.access(|conn| {
+        run.ensure_current(conn)?;
+        run.ensure_provider(conn, provider)
+    })?;
     let (text, _) = provider
         .complete_messages(&run.project, None, &messages, &Value::Null)
         .await
@@ -328,8 +363,9 @@ fn read_batch(store: &Store, run: &Run, connection: &str) -> Result<Vec<Input>> 
     store.access(|conn| {
         run.ensure_current(conn)?;
         let mut query = conn.prepare_cached(
-            "SELECT r.trace,t.data,s.fingerprint,c.input_hash,c.signals FROM recap_run_traces r
+            "SELECT r.trace,t.data,s.fingerprint,c.input_hash,c.signals,f.data->'$.input' FROM recap_run_traces r
              LEFT JOIN traces t ON t.project=r.project AND t.id=r.trace
+             LEFT JOIN traces f ON f.project=r.project AND f.id=r.followup_trace
              LEFT JOIN recap_summaries s ON s.project=r.project AND s.trace=r.trace
              LEFT JOIN recap_extractions c ON c.project=r.project AND c.trace=r.trace
              WHERE r.project=?1 AND r.run=?2 AND r.fingerprint IS NULL ORDER BY r.trace LIMIT ?3",
@@ -342,13 +378,14 @@ fn read_batch(store: &Store, run: &Run, connection: &str) -> Result<Vec<Input>> 
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         entries
             .into_iter()
             .map(
-                |(trace, raw, old_fingerprint, cached_hash, cached_signals)| {
+                |(trace, raw, old_fingerprint, cached_hash, cached_signals, followup)| {
                     let Some(raw) = raw else {
                         return Ok(Input {
                             trace,
@@ -360,7 +397,7 @@ fn read_batch(store: &Store, run: &Run, connection: &str) -> Result<Vec<Input>> 
                         });
                     };
                     let trace_data: Trace = decode(&raw)?;
-                    let evidence = trace_evidence(conn, run, trace_data)?;
+                    let evidence = trace_evidence(conn, run, trace_data, followup.as_deref())?;
                     let encoded = serde_json::to_string(&evidence)?;
                     let fingerprint = stable_id(&[EXTRACTION_VERSION, &encoded], 32);
                     let changed = old_fingerprint.as_deref() != Some(fingerprint.as_str());
@@ -385,7 +422,12 @@ fn read_batch(store: &Store, run: &Run, connection: &str) -> Result<Vec<Input>> 
     })
 }
 
-fn trace_evidence(conn: &Connection, run: &Run, trace: Trace) -> Result<Option<Evidence>> {
+fn trace_evidence(
+    conn: &Connection,
+    run: &Run,
+    trace: Trace,
+    followup: Option<&str>,
+) -> Result<Option<Evidence>> {
     let mut query = conn.prepare_cached(
         "SELECT data FROM observations WHERE project=?1 AND trace=?2
          ORDER BY CASE WHEN data->>'$.level'='ERROR' OR data->>'$.status_message' IS NOT NULL THEN 0
@@ -410,23 +452,12 @@ fn trace_evidence(conn: &Connection, run: &Run, trace: Trace) -> Result<Option<E
         })
         .unwrap_or_default();
     let reply = visible_text(&trace.output, 1_000);
-    let followup = if let Some(session) = trace.session_id {
-        let raw: Option<String> = conn.query_row(
-                "SELECT t.data->'$.input' FROM traces t WHERE t.project=?1 AND t.session=?2 AND t.source=?3
-                 AND (t.start_ns,t.id)>(?4,?5)
-                 AND EXISTS(SELECT 1 FROM recap_run_traces r WHERE r.project=t.project AND r.run=?6 AND r.trace=t.id)
-                 ORDER BY t.start_ns,t.id LIMIT 1",
-                params![run.project,session,trace.source,trace.start_ns,trace.id,run.id], |row| row.get(0),
-            ).optional()?.flatten();
-        raw.as_deref()
-            .map(decode::<Value>)
-            .transpose()?
-            .as_ref()
-            .and_then(prompt_text)
-            .map_or_else(String::new, |value| clip(&value, 700))
-    } else {
-        String::new()
-    };
+    let followup = followup
+        .map(decode::<Value>)
+        .transpose()?
+        .as_ref()
+        .and_then(prompt_text)
+        .map_or_else(String::new, |value| clip(&value, 700));
     let observations = observations.iter().filter_map(|row| {
         let output = visible_text(&row.output, 360);
         let status = clip(row.status_message.as_deref().unwrap_or_default(), 360);
@@ -542,6 +573,12 @@ pub(super) fn publish(tx: &Transaction<'_>, run: &Run) -> Result<()> {
          WHERE r.project=?1 AND r.run=?2 AND r.signals IS NOT NULL
          ON CONFLICT(project,trace) DO UPDATE SET fingerprint=excluded.fingerprint,signals=excluded.signals",
         params![run.project,run.id],
+    )?;
+    tx.execute(
+        "DELETE FROM recap_dirty_traces
+         WHERE project=?1 AND (trace,generation) IN (
+             SELECT trace,generation FROM recap_run_traces WHERE project=?1 AND run=?2)",
+        params![run.project, run.id],
     )?;
     tx.execute(
         "DELETE FROM recap_run_traces WHERE project=?1 AND run=?2",

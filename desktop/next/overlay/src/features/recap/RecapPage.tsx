@@ -27,11 +27,11 @@ type Run = {
   status: "queued" | "running" | "succeeded" | "failed";
   providerId: string; connectionName: string | null; model: string | null;
   totalTraces: number; checkedTraces: number; analyzedTraces: number; cardsCreated: number;
-  error: "request-failed" | "connection-unavailable" | "invalid-response" | "storage" | null;
+  error: "request-failed" | "connection-unavailable" | "connection-changed" | "invalid-response" | "storage" | null;
 };
 type State = {
   providerId: string | null; providers: { id: string; name: string; model: string }[];
-  run: Run | null; lastSuccessAt: string | null; nextWeeklyAt: string | null; pendingCount: number;
+  run: Run | null; cardsRevision: string | null; nextWeeklyAt: string | null; nextRetryAt: string | null; pendingCount: number;
 };
 type CardPage = { items: RecapCard[]; nextCursor: string | null };
 
@@ -39,6 +39,7 @@ const cardLabels = { prompt: "Frequent Prompt", skill: "Skill", advice: "Advice"
 const runLabels = { queued: "Recap queued", running: "Reviewing traces", succeeded: "Recap complete", failed: "Recap failed" } as const;
 const runErrors = {
   "connection-unavailable": "Choose an available model connection and try again.",
+  "connection-changed": "The model connection changed during Recap. Retry with the updated connection.",
   "request-failed": "The model request failed. Try again.",
   "invalid-response": "The model returned an invalid recap. Try again.",
   storage: "Confuse could not save the recap. Try again.",
@@ -66,24 +67,51 @@ export function RecapPage() {
 function Workspace({ project, view, onViewChange }: { project: string; view: View; onViewChange: (view: View) => void }) {
   const { t } = useDesktopLocale();
   const queryClient = useQueryClient();
-  const state = useQuery({ queryKey: ["recap-state", project], queryFn: () => invoke<State>("recap.state", { project }), refetchInterval: 2_000 });
+  const state = useQuery({
+    queryKey: ["recap-state", project], queryFn: () => invoke<State>("recap.state", { project }),
+    refetchInterval: 2_000, refetchIntervalInBackground: true,
+  });
   const listing = useInfiniteQuery({
-    queryKey: ["recap-cards", project, view, state.data?.lastSuccessAt],
+    queryKey: ["recap-cards", project, view],
     enabled: Boolean(state.data?.providerId),
     ...(view === "task-set" && { refetchOnMount: "always" as const }),
     initialPageParam: null as string | null,
     queryFn: ({ pageParam }) => invoke<CardPage>("recap.list", { project, view, cursor: pageParam }),
     getNextPageParam: (page) => page.nextCursor ?? undefined,
   });
-  const [index, setIndex] = useState(0);
+  const [position, setPosition] = useState<{ index: number; card?: RecapCard }>({ index: 0 });
   const [focus, setFocus] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState<RecapCard>();
   const heading = useRef<HTMLHeadingElement>(null);
   const cards = listing.data?.pages.flatMap((page) => page.items) ?? [];
-  const activeIndex = Math.min(index, Math.max(0, cards.length - 1));
-  const current = cards[activeIndex];
+  const positionIndex = cards.findIndex((card) => card.id === position.card?.id);
+  const activeIndex = positionIndex >= 0 ? positionIndex : Math.min(position.index, Math.max(0, cards.length - 1));
+  const displaced = view === "pending" && Boolean(position.card && listing.hasNextPage) && positionIndex === -1;
+  const anchor = useQuery({
+    queryKey: ["recap-card", project, position.card?.id, state.data?.cardsRevision],
+    enabled: displaced,
+    queryFn: async () => (await invoke<CardPage>("recap.list", { project, view: "pending", cardId: position.card?.id })).items[0] ?? null,
+  });
+  const restoring = displaced && !listing.isFetchNextPageError && (anchor.isPending || Boolean(anchor.data));
+  const current = restoring ? anchor.data ?? position.card : cards[activeIndex];
+  const cardsRevision = state.data?.cardsRevision;
+  const { fetchNextPage, isFetching } = listing;
+
+  useEffect(() => {
+    if (cardsRevision) void queryClient.invalidateQueries({ queryKey: ["recap-cards", project, "pending"] });
+  }, [cardsRevision, project, queryClient]);
+
+  useEffect(() => {
+    if (restoring && anchor.data && !isFetching) void fetchNextPage({ cancelRefetch: false });
+  }, [restoring, anchor.data, isFetching, fetchNextPage]);
+
+  useEffect(() => {
+    if (view !== "pending" || restoring || !current) return;
+    setPosition((previous) => previous.card === current && previous.index === activeIndex
+      ? previous : { card: current, index: activeIndex });
+  }, [activeIndex, current, restoring, view]);
 
   useEffect(() => {
     if (focus > 0) heading.current?.focus();
@@ -126,23 +154,28 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
       const result = await invoke<RecapCard>("recap.decide", { project, cardId: card.id, revision: card.revision, decision });
       setSaved(result.status === "accepted" ? result : undefined);
       await Promise.all([queryClient.invalidateQueries({ queryKey: ["recap-cards", project] }), state.refetch()]);
-      setIndex(activeIndex);
+      setPosition({ index: activeIndex });
       setFocus((turn) => turn + 1);
     });
   }
 
   function go(delta: number) {
     void action("Could not load more recap cards.", async () => {
-      if (activeIndex + delta >= cards.length) {
-        const page = await listing.fetchNextPage();
+      const index = activeIndex + delta;
+      let next: RecapCard | undefined = cards[index];
+      if (!next && listing.hasNextPage && !isFetching) {
+        const page = await fetchNextPage({ cancelRefetch: false });
         if (page.isError) throw page.error;
+        next = page.data?.pages.flatMap((part) => part.items)[index];
       }
-      setIndex(activeIndex + delta);
-      setFocus((turn) => turn + 1);
+      if (next) {
+        setPosition({ card: next, index });
+        setFocus((turn) => turn + 1);
+      }
     });
   }
 
-  const queryError = state.isError || listing.isError;
+  const queryError = state.isError || listing.isError || (displaced && anchor.isError);
   const empty = !state.data?.providerId || listing.isPending;
   return (
     <div className="mx-auto w-full max-w-4xl space-y-5 px-4 pb-10 pt-4 sm:px-6">
@@ -151,10 +184,7 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
       {queryError && <p role="alert" className="text-sm text-destructive">{t("Could not load Recap.")}</p>}
       {error && <p role="alert" className="text-sm text-destructive">{t(error)}</p>}
       {state.data?.providerId && (
-        <Tabs value={view} onValueChange={(value) => {
-          setIndex(0);
-          onViewChange(value === "task-set" ? "task-set" : "pending");
-        }}>
+        <Tabs value={view} onValueChange={(value) => onViewChange(value === "task-set" ? "task-set" : "pending")}>
           <Tabs.List aria-label={t("Recap")} variant="underline" divider="line" layout="packed">
             <Tabs.Trigger value="pending" label={t("Awaiting review")} />
             <Tabs.Trigger value="task-set" label={t("Task Set")} />
@@ -173,8 +203,8 @@ function Workspace({ project, view, onViewChange }: { project: string; view: Vie
                 <div className="relative isolate pb-3">
                   {(cards.length > 2 || listing.hasNextPage) && <Card aria-hidden="true" className="pointer-events-none absolute inset-x-4 bottom-0 top-4 z-0 bg-muted shadow-none" />}
                   {cards.length > 1 && <Card aria-hidden="true" className="pointer-events-none absolute inset-x-2 bottom-1.5 top-2 z-0 bg-muted shadow-none" />}
-                  <ReviewCard key={`${current.id}:${current.revision}`} card={current} project={project} heading={heading} busy={busy}
-                    previous={activeIndex > 0} next={activeIndex + 1 < cards.length || Boolean(listing.hasNextPage)} onMove={go} onDecide={decide} />
+                  <ReviewCard key={`${current.id}:${current.revision}`} card={current} project={project} heading={heading} busy={busy || restoring}
+                    previous={activeIndex > 0} next={activeIndex + 1 < cards.length || Boolean(listing.hasNextPage && !isFetching)} onMove={go} onDecide={decide} />
                 </div>
               ) : !empty && <h2 tabIndex={-1} ref={heading} className="text-sm text-muted-foreground">{t("No cards awaiting review.")}</h2>}
             </div>
@@ -218,6 +248,7 @@ function RunControls({ project, state, busy, onConfigure, onRun }: {
   const activeConnection = run?.connectionName && run.model
     ? { name: run.connectionName, model: run.model }
     : state.providers.find((provider) => provider.id === run?.providerId);
+  const nextRunAt = state.nextRetryAt ?? state.nextWeeklyAt;
   const settingsHref = `/project/${encodeURIComponent(project)}/settings/llm-connections`;
   const modelPicker = (
     <div className="space-y-3">
@@ -262,8 +293,8 @@ function RunControls({ project, state, busy, onConfigure, onRun }: {
           <Button disabled={busy || running || !selected} onClick={onRun}>{t(run?.status === "failed" ? "Retry" : "Run Recap")}</Button>
         </div>
         {running && <p className="text-sm text-muted-foreground">{t("Saved model changes take effect on the next recap.")}</p>}
-        {state.nextWeeklyAt && <p className="text-sm text-muted-foreground">
-          {t("Next weekly recap {date}", { date: new Date(state.nextWeeklyAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) })}
+        {nextRunAt && <p className="text-sm text-muted-foreground">
+          {t(state.nextRetryAt ? "Next Recap retry {date}" : "Next weekly recap {date}", { date: new Date(nextRunAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) })}
         </p>}
         <details className="space-y-2" open={selected ? undefined : true}>
           <summary className="w-fit cursor-pointer text-sm font-medium">{t("Recap model")}{selected && ` · ${selected.name}`}</summary>

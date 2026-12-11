@@ -8,15 +8,15 @@ use crate::{
     store::Store,
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-pub(crate) const SCHEMA: &str = include_str!("store.sql");
 const WEEK: i64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+const INITIAL_RETRY: i64 = 60 * 1_000_000_000;
 
 struct Run {
     project: String,
@@ -60,6 +60,27 @@ impl std::fmt::Display for RunError {
 }
 
 impl std::error::Error for RunError {}
+
+pub(crate) fn initialize(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(include_str!("store.sql"))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO settings(key,value) VALUES('recap:dirty-traces',1)",
+        [],
+    )? != 0
+    {
+        // Older in-flight runs staged the whole project. Reclaim them with a dirty-trace snapshot.
+        tx.execute_batch(
+            "ALTER TABLE recap_run_traces ADD COLUMN generation BLOB;
+             ALTER TABLE recap_run_traces ADD COLUMN followup_trace TEXT;
+             DELETE FROM recap_run_traces;
+             UPDATE recap_runs SET status='queued',claim=NULL,started_ns=NULL,total=0,checked=0,analyzed=0
+             WHERE status IN ('queued','running');",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 pub(crate) fn request(store: &Store, project: &str, channel: &str, data: &Value) -> Result<Value> {
     match channel {
@@ -141,11 +162,16 @@ fn state(store: &Store, project: &str) -> Result<Value> {
             [project],
             |row| row.get(0),
         )?;
+        let cards_revision: Option<String> = conn.query_row(
+            "SELECT cards_revision FROM recap_dirty_projects WHERE project=?1",
+            [project], |row| row.get(0),
+        ).optional()?.flatten();
         Ok(json!({
             "providerId": config.as_ref().map(|value| &value.provider), "providers": providers,
             "lastSuccessAt": config.as_ref().and_then(|value| value.last_success).map(iso),
-            "nextWeeklyAt": config.and_then(|value| value.next_weekly).map(iso),
-            "run": run, "pendingCount": pending,
+            "nextWeeklyAt": config.as_ref().filter(|value| value.last_success.is_some()).and_then(|value| value.next_weekly).map(iso),
+            "nextRetryAt": config.as_ref().filter(|value| value.last_success.is_none()).and_then(|value| value.next_weekly).map(iso),
+            "run": run, "pendingCount": pending, "cardsRevision": cards_revision,
         }))
     })
 }
@@ -227,11 +253,7 @@ fn claim(store: &Store, now: i64) -> Result<Option<Run>> {
         ).optional()?;
         let Some((run, first_start)) = next else { return Ok(None) };
         if first_start {
-            let total = tx.execute(
-                "INSERT INTO recap_run_traces(project,run,trace)
-                 SELECT project,?2,id FROM traces WHERE project=?1",
-                params![run.project,run.id],
-            )?;
+            let total = analysis::snapshot(tx, &run)?;
             tx.execute("UPDATE recap_runs SET total=?3,started_ns=?4 WHERE project=?1 AND id=?2",
                 params![run.project,run.id,i64::try_from(total)?,run.started_ns])?;
         }
@@ -256,13 +278,32 @@ impl Run {
         Ok(())
     }
 
-    async fn wait_for_cancellation(&self, store: &Store) -> Result<()> {
+    fn provider(&self, conn: &Connection) -> Result<Provider> {
+        Ok(Provider::effective(conn, &self.project, &self.provider)?
+            .ok_or(RunError("connection-unavailable"))?)
+    }
+
+    fn ensure_provider(&self, conn: &Connection, provider: &Provider) -> Result<()> {
+        if self.provider(conn)?.completion_fingerprint() != provider.completion_fingerprint() {
+            return Err(RunError("connection-changed").into());
+        }
+        Ok(())
+    }
+
+    async fn wait_for_cancellation(&self, store: &Store, provider: &Provider) -> Result<()> {
         loop {
-            let deleted = store.project_deleted().notified();
-            if !store.access(|conn| self.is_current(conn))? {
+            let changed = store.recap_changed().notified();
+            let active = store.access(|conn| {
+                let active = self.is_current(conn)?;
+                if active {
+                    self.ensure_provider(conn, provider)?;
+                }
+                Ok(active)
+            })?;
+            if !active {
                 return Ok(());
             }
-            deleted.await;
+            changed.await;
         }
     }
 }
@@ -274,6 +315,15 @@ fn recover_interrupted(store: &Store) -> Result<()> {
             "UPDATE recap_run_traces SET fingerprint=NULL,signals=NULL
              WHERE (project,run) IN (SELECT project,id FROM recap_runs WHERE status='running');
              UPDATE recap_runs SET status='queued',claim=NULL,checked=0,analyzed=0 WHERE status='running';",
+        )?;
+        // Older failed first runs may have no saved retry deadline.
+        tx.execute(
+            "UPDATE recap_settings AS s SET next_weekly_ns=(
+                SELECT CASE WHEN r.status='failed' AND r.error IN ('request-failed','invalid-response','storage')
+                            THEN r.finished_ns+?1 END
+                FROM recap_runs r WHERE r.project=s.project ORDER BY r.queued_ns DESC,r.rowid DESC LIMIT 1)
+             WHERE s.last_success_ns IS NULL AND s.next_weekly_ns IS NULL",
+            [INITIAL_RETRY],
         )?;
         Ok(())
     })
@@ -302,12 +352,7 @@ pub(crate) async fn worker(store: Store) {
             };
             let store = store.clone();
             jobs.spawn(async move {
-                let result = tokio::select! {
-                    biased;
-                    result = run.wait_for_cancellation(&store) => result,
-                    result = process(&store, &run) => result,
-                };
-                if let Err(error) = result {
+                if let Err(error) = process(&store, &run).await {
                     let code = error
                         .downcast_ref::<RunError>()
                         .map_or("storage", |value| value.0);
@@ -332,12 +377,15 @@ fn next_weekly(due: i64, now: i64) -> i64 {
 }
 
 async fn process(store: &Store, run: &Run) -> Result<()> {
-    let provider = store
-        .provider(&run.project, &run.provider)
-        .map_err(|_| RunError("connection-unavailable"))?;
-    if provider.id != run.provider {
-        return Err(RunError("connection-unavailable").into());
+    let provider = store.access(|conn| run.provider(conn))?;
+    tokio::select! {
+        biased;
+        result = run.wait_for_cancellation(store, &provider) => result,
+        result = process_with_provider(store, run, &provider) => result,
     }
+}
+
+async fn process_with_provider(store: &Store, run: &Run, provider: &Provider) -> Result<()> {
     store.transaction(|tx| {
         run.ensure_current(tx)?;
         tx.execute(
@@ -347,19 +395,35 @@ async fn process(store: &Store, run: &Run) -> Result<()> {
         )?;
         Ok(())
     })?;
-    analysis::review(store, run, &provider).await?;
-    let review = cards::prepare(store, run, &provider).await?;
+    analysis::review(store, run, provider).await?;
+    let (group_generation, refresh_cards) = cards::refresh_state(store, run)?;
+    let review = if refresh_cards {
+        Some(cards::prepare(store, run, provider).await?)
+    } else {
+        None
+    };
     let now = now_ns();
     store.transaction(|tx| {
         if !run.is_current(tx)? { return Ok(()) }
-        let created = cards::publish(tx, run, review, now)?;
+        run.ensure_provider(tx, provider)?;
+        let created = if let Some(review) = review {
+            let (created, changed) = cards::publish(tx, run, review, now)?;
+            if changed {
+                tx.execute("UPDATE recap_dirty_projects SET cards_revision=?2 WHERE project=?1", params![run.project,run.id])?;
+            }
+            created
+        } else { 0 };
+        if let Some(generation) = group_generation {
+            tx.execute("UPDATE recap_dirty_projects SET group_generation=NULL WHERE project=?1 AND group_generation=?2",
+                params![run.project,generation])?;
+        }
         analysis::publish(tx, run)?;
         let config = settings(tx, &run.project)?.context("Recap settings are unavailable")?;
         // A run covers the weekly boundary when its snapshot was taken at or after it.
-        let next = match config.next_weekly {
-            Some(due) if due <= run.started_ns => next_weekly(due, run.started_ns),
-            Some(due) => due,
-            None => now + WEEK,
+        let next = match (config.last_success, config.next_weekly) {
+            (None, _) | (_, None) => now + WEEK,
+            (_, Some(due)) if due <= run.started_ns => next_weekly(due, run.started_ns),
+            (_, Some(due)) => due,
         };
         tx.execute("UPDATE recap_settings SET last_success_ns=?2,next_weekly_ns=?3 WHERE project=?1",
             params![run.project,now,next])?;
@@ -374,7 +438,21 @@ fn finish_failed(store: &Store, run: &Run, code: &str, now: i64) -> Result<()> {
     store.transaction(|tx| {
         if !run.is_current(tx)? { return Ok(()) }
         tx.execute("DELETE FROM recap_run_traces WHERE project=?1 AND run=?2", params![run.project,run.id])?;
-        if run.kind == "weekly" && let Some(due) = settings(tx, &run.project)?.and_then(|value| value.next_weekly) {
+        let config = settings(tx, &run.project)?.context("Recap settings are unavailable")?;
+        if config.last_success.is_none() {
+            let retry = if matches!(code, "request-failed" | "invalid-response" | "storage") {
+                let failures: u32 = tx.query_row(
+                    "SELECT count(*) FROM (SELECT 1 FROM recap_runs
+                      WHERE project=?1 AND kind='initial' AND status='failed' LIMIT 6)",
+                    [&run.project],
+                    |row| row.get(0),
+                )?;
+                Some(now + INITIAL_RETRY * (1_i64 << failures).min(60))
+            } else {
+                None
+            };
+            tx.execute("UPDATE recap_settings SET next_weekly_ns=?2 WHERE project=?1", params![run.project,retry])?;
+        } else if run.kind == "weekly" && let Some(due) = config.next_weekly {
             tx.execute("UPDATE recap_settings SET next_weekly_ns=?2 WHERE project=?1",
                 params![run.project,next_weekly(due,now)])?;
         }

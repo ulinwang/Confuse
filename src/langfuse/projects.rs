@@ -49,7 +49,7 @@ pub(super) fn delete(store: &Store, project: &str) -> Result<Value> {
         }
         Ok(())
     })?;
-    store.project_deleted().notify_waiters();
+    store.recap_changed().notify_waiters();
     Ok(json!(true))
 }
 
