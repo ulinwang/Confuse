@@ -169,6 +169,8 @@ export function adaptEvaluatorPlugins(root, { replace, read, write }) {
   edit("fns/evaluatorTesting/toTestResultPanelState.ts", 'if (params.type === "CODE")', 'if (params.type === "CODE" || params.type === "PLUGIN")');
   edit("fns/evaluators/evaluatorScoresUrl.ts", "    evaluatorType === EvalTemplateTypeEnum.CODE",
     '    evaluatorType === "PLUGIN" ? "confuse-plugin-eval" : evaluatorType === EvalTemplateTypeEnum.CODE');
+  edit("fns/rules/ruleExecutionsUrl.ts", "        LangfuseInternalTraceEnvironment.LLMJudge,",
+    '        LangfuseInternalTraceEnvironment.LLMJudge,\n        "confuse-plugin-eval",');
 
   // Observation/experiment plugins have direct sample access and no prompt mapping.
   edit("fns/variableMapping/prepareModernRuleVariableMapping.ts", "  if (evaluatorType === EvalTemplateTypeEnum.CODE) {",

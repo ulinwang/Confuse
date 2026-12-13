@@ -86,6 +86,7 @@ pub(crate) fn event_wire(item: &Observation, trace: &Trace, project: &str, with_
     event["source"] = json!(trace.source);
     event["evaluatorId"] = trace.metadata["evaluatorId"].clone();
     event["evaluationRuleId"] = trace.metadata["evaluationRuleId"].clone();
+    event["ruleId"] = trace.metadata["evaluationRuleId"].clone();
     event
 }
 
@@ -138,6 +139,10 @@ pub(crate) fn trace_rows(store: &Store, project: &str, input: &Value) -> Result<
         .map(|trace| {
             let mut row = trace.public();
             row["projectId"] = json!(project);
+            if trace.metadata["evaluationRuleId"].is_string() {
+                row["ruleId"] = trace.metadata["evaluationRuleId"].clone();
+                row["isRootObservation"] = json!(true);
+            }
             if let Some(names) = topics.remove(&trace.id) {
                 row["topics"] = names;
             }

@@ -207,6 +207,61 @@ mod tests {
     use axum::{Json, Router, routing::post};
     use uuid::Uuid;
 
+    fn rule_query(id: &Value) -> Value {
+        json!({"projectId":DEFAULT_PROJECT, "filter":[
+            {"column":"ruleId","type":"stringOptions","operator":"any of","value":[id]},
+            {"column":"environment","type":"stringOptions","operator":"any of",
+                "value":["langfuse-code-eval","langfuse-llm-as-a-judge","confuse-plugin-eval"]},
+            {"column":"isRootObservation","type":"boolean","operator":"=","value":true}
+        ]})
+    }
+
+    #[tokio::test]
+    async fn failed_code_executions_are_queryable_only_for_their_own_rule() -> Result<()> {
+        use crate::evaluation::{catalog, rules};
+        use crate::observability::projections::{event_rows, trace_rows};
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        let source = "function evaluate(){throw Error('fixture failure')}";
+        let evaluator = catalog::save(
+            &store,
+            project,
+            &json!({
+                "name":"Throws","definition":{"type":"CODE","sourceCodeLanguage":"TYPESCRIPT",
+                    "sourceCode":source,"sourceJavaScript":source}
+            }),
+            false,
+        )?;
+        let rule = rules::change(
+            &store,
+            project,
+            "create",
+            &json!({
+                "name":"Live", "enabled":true, "sampling":1, "filter":[],
+                "evaluatorAssignments":[{"evaluatorId":evaluator}]
+            }),
+        )?;
+        evaluate_sample(
+            &store,
+            project,
+            Job::Live(&rule),
+            &json!({"traceId":"trace","id":"span"}),
+        )
+        .await?;
+        let query = rule_query(&rule["id"]);
+        let events = event_rows(&store, project, &query)?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["level"], "ERROR");
+        assert_eq!(events[0]["evaluatorId"], evaluator);
+        assert_eq!(events[0]["evaluationRuleId"], rule["id"]);
+        assert_eq!(
+            trace_rows(&store, project, &query)?[0]["id"],
+            events[0]["traceId"]
+        );
+        assert!(event_rows(&store, project, &rule_query(&json!("other")))?.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn preview_then_backfill_excludes_internal_traces_and_writes_only_once() -> Result<()> {
         use crate::evaluation::{catalog, rules, runs};
@@ -394,18 +449,29 @@ mod tests {
 
         // Simulate revocation while waiting for provider credentials after claim.
         let saved = catalog::get(&store, project, &evaluator)?;
-        let error = registry::evaluate(
+        let failure = registry::evaluate(
             &store,
             project,
             Some(&evaluator),
             &saved["definition"],
             &Value::Null,
             &Value::Null,
-            &|db| Job::Live(&rule).ensure_current(db, project),
+            Some(Job::Live(&rule)),
         )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("disabled"));
+        .await?;
+        assert_eq!(failure["success"], false);
+        assert!(failure["error"].as_str().unwrap().contains("disabled"));
+        let events = crate::observability::projections::event_rows(
+            &store,
+            project,
+            &rule_query(&rule["id"]),
+        )?;
+        assert!(
+            events
+                .iter()
+                .any(|event| event["traceId"] == failure["executionTraceId"]
+                    && event["level"] == "ERROR")
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
 
@@ -523,6 +589,13 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(scores[0]["value"], 0.75);
         assert_eq!(scores[0]["observationId"], "fixture-span");
+        let executions = rpc("events.all", rule_query(&rule["id"])).await;
+        let results = executions["data"]["observations"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0]["traceId"],
+            scores[0]["metadata"]["executionTraceId"]
+        );
         assert_eq!(store.scores(&other.id, None, None, 10, 0).unwrap().1, 0);
         let summary = rpc(
             "evalsV2.executionSummaries",

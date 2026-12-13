@@ -1,9 +1,6 @@
-use super::{
-    INTERNAL_SOURCE,
-    catalog::{DEFAULT_MODEL, SETTINGS},
-};
+use super::catalog::{DEFAULT_MODEL, SETTINGS};
 use crate::{
-    model::{cost_total, now_ns, stable_id},
+    model::{cost_total, stable_id},
     providers::{Completion, Provider, record_completion},
     resources::string_list,
     shared::required,
@@ -311,7 +308,7 @@ fn score_value(output: &Value, raw: &Value) -> Result<Value> {
 pub(super) async fn run(
     store: &Store,
     project: &str,
-    evaluator_id: Option<&str>,
+    trace: Completion,
     definition: &Value,
     data: &Value,
     mapping: &Value,
@@ -348,7 +345,6 @@ pub(super) async fn run(
     messages.push(json!({"role":"user","content":format!(
         "Return a single JSON object with score and scoreExplanation (a string). Follow this score definition: {output}"
     )}));
-    let start = now_ns();
     let (text, usage) = provider
         .complete_messages_checked(project, Some(&model), &messages, &parameters, || {
             store.access(|db| before_send(db))
@@ -367,16 +363,12 @@ pub(super) async fn run(
         project,
         Completion {
             name: "Evaluate".into(),
-            source: INTERNAL_SOURCE,
-            environment: Some("langfuse-llm-as-a-judge"),
-            metadata: json!({"evaluatorId":evaluator_id}),
             model: Some(model.clone()),
             input: json!(messages),
             output: json!(text),
             usage,
-            start,
             error: result.as_ref().err().map(ToString::to_string),
-            ..Default::default()
+            ..trace
         },
     )?;
     let cost = store

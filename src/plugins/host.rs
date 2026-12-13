@@ -2,7 +2,7 @@
 //! credentials, outbound requests, validation, traces and result persistence.
 use super::{Resolved, resolve_saved};
 use crate::{
-    model::{cost_total, iso, now_ns, stable_id},
+    model::{cost_total, iso, stable_id},
     providers::{Completion, record_completion},
     scores::validation::{MAX_RESULT, validate_scores},
     shared::script::with_evaluation_runtime,
@@ -170,14 +170,14 @@ async fn execute(
 pub(crate) async fn run(
     store: &Store,
     project: &str,
-    evaluator: Option<&str>,
+    trace: Completion,
     definition: &Value,
     sample: &Value,
     before_send: &(dyn Fn(&rusqlite::Connection) -> Result<()> + Send + Sync),
 ) -> Result<Value> {
     let plugin = store.access(|db| resolve_saved(db, project, definition))?;
     let input = context(sample, &plugin.config);
-    let start = now_ns();
+    let start = trace.start;
     let mut usage = Value::Null;
     let output = {
         let work = timeout(
@@ -208,8 +208,6 @@ pub(crate) async fn run(
         store,
         project,
         Completion {
-            source: "Evaluator",
-            environment: Some("confuse-plugin-eval"),
             observation_kind: Some("EVALUATOR"),
             name: plugin.item.name.clone(),
             model: plugin.provider.as_ref().map(|p| p.model.clone()),
@@ -221,9 +219,7 @@ pub(crate) async fn run(
             },
             output: output.as_ref().ok().cloned().unwrap_or_default(),
             error: output.as_ref().err().map(ToString::to_string),
-            metadata: json!({"evaluatorId":evaluator,"plugin":plugin.binding}),
-            start,
-            ..Default::default()
+            ..trace
         },
     )?;
     let cost = if plugin.provider.is_none() {

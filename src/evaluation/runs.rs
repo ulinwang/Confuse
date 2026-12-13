@@ -37,7 +37,7 @@ pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<
         &definition,
         &data,
         &definition["variableMapping"],
-        &|_| Ok(()),
+        None,
     )
     .await
     .unwrap_or_else(|error| json!({"success":false,"error":error.to_string(),"variables":[]}));
@@ -267,7 +267,7 @@ pub(super) async fn evaluate_target(
         definition,
         sample,
         mapping,
-        &|db| job.ensure_current(db, project),
+        Some(job),
     )
     .await
     .unwrap_or_else(|error| json!({"success":false,"error":error.to_string()}));
@@ -532,7 +532,7 @@ mod tests {
             &json!({"type":"UNKNOWN"}),
             &Value::Null,
             &Value::Null,
-            &|_| Ok(()),
+            None,
         )
         .await
         .unwrap_err();

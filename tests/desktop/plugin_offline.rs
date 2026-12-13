@@ -158,9 +158,9 @@ fn packed_offline_evaluator_pins_versions_and_runs_on_backfill_and_new_observati
     let next_file = root.path().join("next.confuse-plugin");
     let mut next: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     next["manifest"]["version"] = json!("2.0.0");
-    next["scripts"]["match"] = json!("function evaluate(){return {scores:[]}}");
+    next["scripts"]["match"] = json!("function evaluate(){throw Error('fixture failure')}");
     fs::write(&next_file, serde_json::to_vec(&next).unwrap()).unwrap();
-    install(&mut app, &next_file);
+    let alternate = install(&mut app, &next_file);
     assert_eq!(preview(&mut app, &updated)["scores"][0]["value"], 1);
     app.request("plugins.disable", original.clone());
     let blocked = rpc(&mut app, "evalsV2.get", json!({"evaluatorId":id}));
@@ -186,12 +186,17 @@ fn packed_offline_evaluator_pins_versions_and_runs_on_backfill_and_new_observati
         restored["latestVersion"]["id"],
         updated["latestVersion"]["id"]
     );
+    let failing = rpc(
+        &mut app,
+        "evalsV2.create",
+        json!({"name":"Failure","definition":definition(&alternate,"match")}),
+    );
     let rule = rpc(
         &mut app,
         "evalsV2.rules.create",
         json!({
             "name":"New observations","targetObject":"event","enabled":true,"filter":[],"sampling":1,
-            "evaluatorAssignments":[{"evaluatorId":id}]
+            "evaluatorAssignments":[{"evaluatorId":failing["id"]},{"evaluatorId":id}]
         }),
     );
     sample(&store, PROJECT, "live", "OK");
@@ -222,6 +227,40 @@ fn packed_offline_evaluator_pins_versions_and_runs_on_backfill_and_new_observati
         let recorded = store.trace(PROJECT, execution).unwrap().unwrap();
         assert_eq!(recorded.source, "Evaluator");
         assert_eq!(recorded.environment, "confuse-plugin-eval");
+        if trace == "history" {
+            assert_eq!(recorded.metadata["evaluationBackfillId"], *job);
+            assert!(recorded.metadata.get("evaluationRuleId").is_none());
+        } else {
+            assert_eq!(recorded.metadata["evaluationRuleId"], *job);
+        }
+    }
+    let query = |id: &Value| {
+        json!({"filter":[
+            {"column":"ruleId","type":"stringOptions","operator":"any of","value":[id]},
+            {"column":"environment","type":"stringOptions","operator":"any of",
+                "value":["langfuse-code-eval","langfuse-llm-as-a-judge","confuse-plugin-eval"]},
+            {"column":"isRootObservation","type":"boolean","operator":"=","value":true}
+        ]})
+    };
+    let events = rpc(&mut app, "events.all", query(&rule["id"]));
+    let rows = events["observations"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["ruleId"] == rule["id"]));
+    assert!(
+        rows.iter()
+            .any(|row| row["evaluatorId"] == *id && row["level"] == "DEFAULT")
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["evaluatorId"] == failing["id"] && row["level"] == "ERROR")
+    );
+    let traces = rpc(&mut app, "traces.all", query(&rule["id"]));
+    assert_eq!(traces["traces"].as_array().unwrap().len(), 2);
+    for excluded in [&batch["id"], &json!("test")] {
+        assert_eq!(
+            rpc(&mut app, "events.countAll", query(excluded))["totalCount"],
+            0
+        );
     }
     assert_eq!(store.scores(PROJECT, None, None, 10, 0).unwrap().1, 2);
     assert_eq!(store.scores(&other.id, None, None, 10, 0).unwrap().1, 0);

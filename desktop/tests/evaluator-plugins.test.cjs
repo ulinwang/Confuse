@@ -67,6 +67,22 @@ test("plugin configuration respects typed defaults and explicit version changes"
   assert.equal(isAuthorized({ ...evaluator, mode: "model", authorization: { valid: true } }), true);
 });
 
+test("View traces preserves the rule and root filters and includes plugin runs alongside built-ins",
+  { skip: !existsSync(path.join(staged, "fns/rules/ruleExecutionsUrl.ts")) }, async () => {
+    const source = read(staged, "fns/rules/ruleExecutionsUrl.ts");
+    const encoding = read(staged, "../../../../../packages/shared/src/features/filters/filterQueryEncoding.ts");
+    const helpers = encoding.slice(encoding.indexOf("const encodeDelimitedArray"), encoding.indexOf("export function decodeFiltersGeneric"));
+    const shared = asModule(helpers + '\nexport const LangfuseInternalTraceEnvironment = { CodeEval: "langfuse-code-eval", LLMJudge: "langfuse-llm-as-a-judge" };');
+    const { ruleExecutionsUrl } = await import(asModule(source.replace("@langfuse/shared", shared)));
+    const url = new URL(ruleExecutionsUrl("my project", "rule-1"), "https://localhost");
+    assert.equal(url.pathname, "/project/my%20project/traces");
+    assert.deepEqual(decodeURIComponent(url.searchParams.get("filter")).split(","), [
+      "ruleId;stringOptions;;any of;rule-1",
+      "environment;stringOptions;;any of;langfuse-code-eval|langfuse-llm-as-a-judge|confuse-plugin-eval",
+      "isRootObservation;boolean;;=;true",
+    ]);
+  });
+
 test("model approval binds the selected connection snapshot and refuses silent replacements", async () => {
   const { pendingGrant } = await import(definitionModule);
   const selected = { id: "local", name: "Review", model: "example", fingerprint: "1".repeat(64) };

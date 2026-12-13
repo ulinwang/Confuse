@@ -1,5 +1,5 @@
 use crate::{
-    model::{iso, now_ns},
+    model::iso,
     providers::{Completion, record_completion},
     scores::validation::{MAX_RESULT, validate_scores},
     shared::required,
@@ -69,7 +69,7 @@ fn execute(source: &str, input: &Value) -> Result<Value> {
 pub(super) async fn run(
     store: &Store,
     project: &str,
-    evaluator: Option<&str>,
+    trace: Completion,
     definition: &Value,
     sample: &Value,
 ) -> Result<Value> {
@@ -79,22 +79,18 @@ pub(super) async fn run(
         "toolCalls":sample["toolCalls"].as_array().cloned().unwrap_or_default()}, "experiment":experiment});
     let code = required(definition, "sourceJavaScript")?.to_owned();
     let payload = input.clone();
-    let start = now_ns();
+    let start = trace.start;
     let output = tokio::task::spawn_blocking(move || execute(&code, &payload)).await?;
     let execution = record_completion(
         store,
         project,
         Completion {
-            source: super::INTERNAL_SOURCE,
             name: "Evaluate code".to_owned(),
-            environment: Some("langfuse-code-eval"),
             observation_kind: Some("EVALUATOR"),
             input,
             output: output.as_ref().ok().cloned().unwrap_or_default(),
             error: output.as_ref().err().map(ToString::to_string),
-            metadata: json!({"evaluatorId":evaluator}),
-            start,
-            ..Default::default()
+            ..trace
         },
     )?;
     Ok(match output {

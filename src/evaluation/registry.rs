@@ -1,16 +1,22 @@
 //! A single provider contract for definition writes, tests and background runs.
 //! Extension package discovery and permissions belong to the plugin host.
-use super::{code, judge};
-use crate::{plugins, shared::required, store::Store};
+use super::{INTERNAL_SOURCE, code, judge, rules::Job};
+use crate::{
+    model::now_ns,
+    plugins,
+    providers::{Completion, record_completion},
+    shared::required,
+    store::Store,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 
 struct Request<'a> {
     store: &'a Store,
     project: &'a str,
-    evaluator: Option<&'a str>,
+    trace: Completion,
     definition: &'a Value,
     sample: &'a Value,
     mapping: &'a Value,
@@ -21,6 +27,7 @@ type Execution<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 
 struct Provider {
     kind: &'static str,
+    environment: &'static str,
     normalize: fn(&Store, &str, &Value) -> Result<Value>,
     uses_model: fn(&Value) -> bool,
     check: fn(&Connection, &str, &Value) -> Result<()>,
@@ -30,6 +37,7 @@ struct Provider {
 const PROVIDERS: &[Provider] = &[
     Provider {
         kind: "LLM_AS_JUDGE",
+        environment: "langfuse-llm-as-a-judge",
         normalize: |_, _, definition| judge::normalize(definition),
         uses_model: |_| true,
         check: |_, _, _| Ok(()),
@@ -37,7 +45,7 @@ const PROVIDERS: &[Provider] = &[
             Box::pin(judge::run(
                 r.store,
                 r.project,
-                r.evaluator,
+                r.trace,
                 r.definition,
                 r.sample,
                 r.mapping,
@@ -47,6 +55,7 @@ const PROVIDERS: &[Provider] = &[
     },
     Provider {
         kind: "CODE",
+        environment: "langfuse-code-eval",
         normalize: |_, _, definition| code::normalize(definition),
         uses_model: |_| false,
         check: |_, _, _| Ok(()),
@@ -54,7 +63,7 @@ const PROVIDERS: &[Provider] = &[
             Box::pin(code::run(
                 r.store,
                 r.project,
-                r.evaluator,
+                r.trace,
                 r.definition,
                 r.sample,
             ))
@@ -62,6 +71,7 @@ const PROVIDERS: &[Provider] = &[
     },
     Provider {
         kind: "PLUGIN",
+        environment: "confuse-plugin-eval",
         normalize: plugins::normalize,
         uses_model: |definition| definition["usesModel"] == true,
         check: plugins::check,
@@ -69,7 +79,7 @@ const PROVIDERS: &[Provider] = &[
             Box::pin(plugins::run(
                 r.store,
                 r.project,
-                r.evaluator,
+                r.trace,
                 r.definition,
                 r.sample,
                 r.before_send,
@@ -128,16 +138,53 @@ pub(super) async fn evaluate(
     definition: &Value,
     sample: &Value,
     mapping: &Value,
-    before_send: &(dyn Fn(&Connection) -> Result<()> + Send + Sync),
+    job: Option<Job<'_>>,
 ) -> Result<Value> {
-    (resolve(definition)?.run)(Request {
+    let provider = resolve(definition)?;
+    let mut metadata = json!({"evaluatorId":evaluator});
+    if provider.kind == "PLUGIN" {
+        metadata["plugin"] = definition["plugin"].clone();
+    }
+    // Only a live rule owns executions shown by the rule's View traces action.
+    match job {
+        Some(Job::Live(rule)) => metadata["evaluationRuleId"] = rule["id"].clone(),
+        Some(Job::Backfill(batch)) => metadata["evaluationBackfillId"] = batch["id"].clone(),
+        None => {}
+    }
+    let start = now_ns();
+    let trace = || Completion {
+        source: INTERNAL_SOURCE,
+        environment: Some(provider.environment),
+        metadata: metadata.clone(),
+        start,
+        ..Default::default()
+    };
+    let result = (provider.run)(Request {
         store,
         project,
-        evaluator,
+        trace: trace(),
         definition,
         sample,
         mapping,
-        before_send,
+        before_send: &|db| job.map_or(Ok(()), |job| job.ensure_current(db, project)),
     })
-    .await
+    .await;
+    // Resolution, mapping and transport errors may precede the provider's own
+    // completion. Keep failed jobs discoverable even when no score was produced.
+    match result {
+        Err(error) if job.is_some() => {
+            let id = record_completion(
+                store,
+                project,
+                Completion {
+                    name: "Evaluate".into(),
+                    observation_kind: Some("EVALUATOR"),
+                    error: Some(error.to_string()),
+                    ..trace()
+                },
+            )?;
+            Ok(json!({"success":false,"error":error.to_string(),"executionTraceId":id}))
+        }
+        other => other,
+    }
 }
