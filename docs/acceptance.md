@@ -41,6 +41,12 @@ Use separate synthetic cohorts for all four built-in facets, a fixed clock, and 
 - The lower-left account menu contains language preferences, notifications and Agent setup. The notification dialog retains failed-import retry. Test the account menu with both sidebar variants expanded and collapsed. Use an existing database copy to exercise project IDs, data and SDK keys across upgrade. Use a fresh database to exercise both completing and skipping Agent setup.
 - Capture paired upstream and installed-app screenshots using the same synthetic data, at 1280 × 840 and 960 × 640 in both themes. Check navigation groups, toolbars, filters, table density, detail panes and overlay stacking. Record desktop-only differences with the screenshot pair.
 
+## Backend and evaluator plugin fixtures
+
+Run `node scripts/check-procedures.mjs` and the Rust desktop dispatch test for the [procedure inventory](procedure-owners.tsv). Compare production route references with the baseline separately. A valid scope and a recognized procedure alone do not establish the behavior of a complete request.
+
+Follow the [plugin guide](evaluator-plugins.md) using two disposable projects. Build both example packages, install them through the native picker, and check that no script runs before a test or automatic evaluation. Use a loopback model fixture with a request counter for permission changes and interruption. Exercise editing and restoring a version, running a rule, processing a backfill, and uninstalling a pinned package. Verify the original observation and execution trace independently. Reopen the database to verify enablements, authorizations and completed work.
+
 ## Release procedure
 
 Use Conventional Commits for commit subjects and pull request titles with the format `type(scope): summary`.
