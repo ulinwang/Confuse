@@ -1,0 +1,599 @@
+pub(crate) mod items;
+mod repository;
+use crate::{
+    datasets::{dataset, history as dataset_history},
+    evaluation::legacy::evaluate_trace,
+    model::{cost_total, iso, now_ns, stable_id},
+    providers::{Completion, record_completion},
+    resources::string_list,
+    scores::aggregate_scores,
+    shared::{
+        fail,
+        query::{includes, paginate},
+        required,
+    },
+    store::Store,
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn request(store: &Store, project: &str, name: &str, input: &Value) -> Result<Value> {
+    let result = match name {
+        "datasets.countAllDatasetItems" => {
+            json!({"totalCount":run_items(store,project,input)?.len()})
+        }
+        "datasets.deleteDatasetRuns" => {
+            let ids = string_list(&input["datasetRunIds"]);
+            if ids.is_empty() || ids.len() > 500 {
+                bail!("Choose between 1 and 500 runs");
+            }
+            let mut rows = Vec::new();
+            for id in ids.iter().collect::<BTreeSet<_>>() {
+                let row = store
+                    .resource(project, "experiments", id)?
+                    .filter(|row| {
+                        row["id"] == id.as_str()
+                            && input["datasetId"]
+                                .as_str()
+                                .is_none_or(|id| row["datasetId"] == id)
+                    })
+                    .ok_or_else(|| fail("NOT_FOUND", "Experiment run not found"))?;
+                rows.push(row);
+            }
+            store.transaction(|tx| {
+                for row in &rows {
+                    Store::delete_experiment(tx, project, required(row, "id")?)?;
+                }
+                Ok(())
+            })?;
+            json!(rows)
+        }
+        "datasets.runsByDatasetId" | "datasets.baseRunDataByDatasetId" => {
+            let id = required(input, "datasetId")?;
+            let runs = runs(store, project, Some(id), input)?;
+            if name == "datasets.baseRunDataByDatasetId" {
+                json!(runs)
+            } else {
+                let count = runs.len();
+                json!({ "runs": paginate(runs, input)?, "totalRuns": count })
+            }
+        }
+        "datasets.runById" | "experiments.byId" => {
+            let id = input["runId"]
+                .as_str()
+                .or(input["experimentId"].as_str())
+                .context("Run ID is required")?;
+            store
+                .resource(project, "experiments", id)?
+                .filter(|row| {
+                    input["datasetId"]
+                        .as_str()
+                        .is_none_or(|id| row["datasetId"] == id)
+                })
+                .map(|job| {
+                    if name == "experiments.byId" {
+                        experiment(job)
+                    } else {
+                        job
+                    }
+                })
+                .unwrap_or(Value::Null)
+        }
+        "experiments.createExperiment" => {
+            if !input["structuredOutputSchema"].is_null() {
+                bail!("Structured output is unavailable for local dataset runs");
+            }
+            let dataset_id = required(input, "datasetId")?;
+            let dataset = dataset(store, project, dataset_id)?;
+            let prompt_id = required(input, "promptId")?;
+            store
+                .resource(project, "prompts", prompt_id)?
+                .ok_or_else(|| fail("NOT_FOUND", "Prompt version not found"))?;
+            let model = &input["modelConfig"];
+            let provider = required(model, "provider")?;
+            let connection = store.provider(project, provider)?;
+            let run_name = required(input, "runName")?;
+            let job = queue_experiment(
+                store,
+                project,
+                json!({
+                    "name":run_name,"datasetId":dataset_id,"promptId":prompt_id,"provider":connection.id,
+                    "model":required(model,"model")?,"description":input["description"],"datasetVersion":input["datasetVersion"],
+                    "metadata":{"prompt_id":prompt_id,"provider":provider,"model":model["model"],
+                        "experiment_name":required(input,"name")?,"experiment_run_name":run_name,
+                        "dataset_name":dataset["name"], "model_params":model["modelParams"]},
+                }),
+            )?;
+            json!({ "success":true,"datasetId":dataset_id,"runId":job["id"],"runName":run_name })
+        }
+        "experiments.validateConfig" => validation(store, project, input)?,
+        "experiments.all" | "experiments.countAll" => {
+            let runs = runs(store, project, input["datasetId"].as_str(), input)?;
+            if name == "experiments.countAll" {
+                json!({ "count":runs.len() })
+            } else {
+                json!({ "data":paginate(runs,input)? })
+            }
+        }
+        "experiments.mostRecent" => {
+            let to = now_ns();
+            let from = iso(to - 365 * 86_400_000_000_000_i64);
+            let mut page = input.clone();
+            let mut filters = input["filter"].as_array().cloned().unwrap_or_default();
+            filters.retain(|filter| filter["column"] != "startTime");
+            filters
+                .push(json!({"column":"startTime","type":"datetime","operator":">=","value":from}));
+            page["filter"] = json!(filters);
+            page["orderBy"] = json!({"column":"startTime","order":"DESC"});
+            json!({"data":paginate(runs(store,project,None,&page)?,&page)?,"dateRange":{"from":from,"to":iso(to)}})
+        }
+        "experiments.byProjectId" => {
+            json!({"experimentNames":runs(store,project,None,input)?.into_iter().map(|run| json!({
+                "experimentId": run["id"], "experimentName": run["experimentName"], "startTime": run["startTime"],
+                "datasetId": run["datasetId"], "datasetName": run["datasetName"],
+            })).collect::<Vec<_>>()})
+        }
+        "experiments.metrics" | "datasets.runsByDatasetIdMetrics" => {
+            let legacy = name == "datasets.runsByDatasetIdMetrics";
+            let ids = string_list(&input[if legacy { "runIds" } else { "experimentIds" }]);
+            let rows = run_metrics(store, project, input, &ids, legacy)?;
+            if legacy {
+                json!({"runs":rows})
+            } else {
+                json!(rows)
+            }
+        }
+        "experiments.filterOptions"
+        | "datasets.runFilterOptions"
+        | "datasets.runItemFilterOptions" => {
+            run_filter_options(store, project, input, name == "experiments.filterOptions")?
+        }
+        "experiments.itemsFilterOptions" => {
+            let mut options = run_filter_options(store, project, input, true)?;
+            let ids = string_list(&input["experimentIds"]);
+            let traces: BTreeSet<_> = store
+                .resources(project, "experiment-items")?
+                .into_iter()
+                .filter(|item| {
+                    item["experimentId"]
+                        .as_str()
+                        .is_some_and(|id| ids.iter().any(|run| run == id))
+                })
+                .filter_map(|item| item["traceId"].as_str().map(str::to_owned))
+                .collect();
+            let mut columns = [BTreeSet::new(), BTreeSet::new()];
+            for row in store.scores(project, None, None, i64::MAX as usize, 0)?.0 {
+                if row["traceId"]
+                    .as_str()
+                    .is_some_and(|id| traces.contains(id))
+                    && let (Some(name), Some(kind), Some(source)) = (
+                        row["name"].as_str(),
+                        row["dataType"].as_str(),
+                        row["source"].as_str(),
+                    )
+                {
+                    columns[usize::from(row["observationId"].is_null())].insert((
+                        name.to_owned(),
+                        kind.to_owned(),
+                        source.to_owned(),
+                    ));
+                }
+            }
+            for (key, columns) in ["obs_score_columns", "trace_score_columns"]
+                .into_iter()
+                .zip(columns)
+            {
+                options[key]=json!(columns.into_iter().map(|(name,kind,source)|json!({"name":name,"dataType":kind,"source":source})).collect::<Vec<_>>());
+            }
+            options
+        }
+        "datasets.runItemsByRunId" | "datasets.runItemsByItemId" => {
+            let rows = run_items(store, project, input)?;
+            let total = rows.len();
+            let items = paginate(rows, input)?;
+            json!({ "runItems":items,"totalRunItems":total })
+        }
+        _ => {
+            return Err(fail(
+                "NOT_IMPLEMENTED",
+                format!("Workspace procedure is unavailable: {name}"),
+            ));
+        }
+    };
+    Ok(result)
+}
+
+fn experiment(mut job: Value) -> Value {
+    job["experimentId"] = job["id"].clone();
+    job["experimentName"] = job["metadata"]
+        .get("experiment_name")
+        .unwrap_or(&job["name"])
+        .clone();
+    job["experimentRunName"] = job["name"].clone();
+    job["datasetName"] = job["metadata"]["dataset_name"].clone();
+    job["startTime"] = job["createdAt"].clone();
+    job["endTime"] = job["finishedAt"].clone();
+    job["itemCount"] = json!(
+        job["completed"].as_u64().unwrap_or_default() + job["failed"].as_u64().unwrap_or_default()
+    );
+    job["errorCount"] = json!(job["failed"].as_u64().unwrap_or_default());
+    if !job["prompts"].is_array() {
+        job["prompts"] = json!([]);
+    }
+    job
+}
+
+fn run_items(store: &Store, project: &str, input: &Value) -> Result<Vec<Value>> {
+    let candidates = store.resources(project, "experiments")?;
+    let items = string_list(&input["datasetItemIds"]);
+    let runs = string_list(&input["datasetRunIds"]);
+    let mut rows = Vec::new();
+    for mut row in store.resources(project, "experiment-items")? {
+        let Some(job) = candidates
+            .iter()
+            .find(|job| job["id"] == row["experimentId"])
+        else {
+            continue;
+        };
+        row["datasetRunId"] = row["experimentId"].clone();
+        row["datasetId"] = job["datasetId"].clone();
+        if input["datasetId"]
+            .as_str()
+            .is_some_and(|id| row["datasetId"] != id)
+            || input["datasetRunId"]
+                .as_str()
+                .or_else(|| input["runId"].as_str())
+                .is_some_and(|id| row["experimentId"] != id)
+            || input["datasetItemId"]
+                .as_str()
+                .is_some_and(|id| row["datasetItemId"] != id)
+            || (!items.is_empty() && !items.iter().any(|id| row["datasetItemId"] == *id))
+            || (!runs.is_empty() && !runs.iter().any(|id| row["experimentId"] == *id))
+            || !includes(&row, &input["filter"])
+        {
+            continue;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn run_metrics(
+    store: &Store,
+    project: &str,
+    input: &Value,
+    ids: &[String],
+    legacy: bool,
+) -> Result<Vec<Value>> {
+    if ids.is_empty() || ids.len() > 500 {
+        return Ok(Vec::new());
+    }
+    let jobs = store.resources(project, "experiments")?;
+    let items = store.resources(project, "experiment-items")?;
+    let scores = store.scores(project, None, None, i64::MAX as usize, 0)?.0;
+    let mut rows = Vec::new();
+    for id in ids {
+        let Some(job) = jobs.iter().find(|row| {
+            row["id"] == id.as_str()
+                && input["datasetId"]
+                    .as_str()
+                    .is_none_or(|dataset| row["datasetId"] == dataset)
+        }) else {
+            continue;
+        };
+        let mut cost = 0.0;
+        let mut latency = 0.0;
+        let mut measurements = 0;
+        let mut traces = BTreeSet::new();
+        let mut count = 0;
+        for item in items
+            .iter()
+            .filter(|item| item["experimentId"] == id.as_str())
+        {
+            count += 1;
+            if let Some(trace_id) = item["traceId"].as_str() {
+                traces.insert(trace_id);
+                for obs in store
+                    .observations(project, Some(trace_id), None, 10_000, 0)?
+                    .0
+                {
+                    cost += cost_total(&obs.cost).unwrap_or_default();
+                    latency += crate::model::seconds(obs.start_ns, obs.end_ns);
+                    measurements += 1;
+                }
+            }
+        }
+        let unique_scores = scores
+            .iter()
+            .filter(|s| s["traceId"].as_str().is_some_and(|id| traces.contains(id)));
+        let run_scores = aggregate_scores(
+            scores
+                .iter()
+                .filter(|s| s["datasetRunId"] == id.as_str())
+                .cloned()
+                .collect(),
+        );
+        let average = (measurements > 0).then(|| latency / f64::from(measurements));
+        rows.push(if legacy {
+            json!({"id":id,"name":job["name"],"countRunItems":count,"totalCost":cost,"avgLatency":average,
+                "avgTotalCost":(count>0).then(||cost/f64::from(count)),
+                "scores":aggregate_scores(unique_scores.cloned().collect()),"runScores":run_scores})
+        } else {
+            let (observations, trace): (Vec<_>,Vec<_>) = unique_scores.cloned().partition(|s|s["observationId"].is_string());
+            json!({"id":id,"totalCost":cost,"latencyAvg":average,"traceItemScores":aggregate_scores(trace),
+                "observationItemScores":aggregate_scores(observations),"experimentScores":run_scores})
+        });
+    }
+    Ok(rows)
+}
+
+fn run_filter_options(
+    store: &Store,
+    project: &str,
+    input: &Value,
+    experiment: bool,
+) -> Result<Value> {
+    let mut numeric = BTreeSet::new();
+    let mut boolean = BTreeSet::new();
+    let mut categorical = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut levels = BTreeMap::<String, BTreeMap<String, BTreeSet<&str>>>::new();
+    for row in store.scores(project, None, None, i64::MAX as usize, 0)?.0 {
+        if experiment && row["traceId"].is_null() {
+            continue;
+        }
+        if !includes(&row, &input["startTimeFilter"])
+            || (input["timestampFilter"].is_object()
+                && !includes(&row, &json!([input["timestampFilter"]])))
+        {
+            continue;
+        }
+        let Some(name) = row["name"].as_str() else {
+            continue;
+        };
+        let kind = row["dataType"].as_str().unwrap_or_default();
+        if experiment {
+            levels
+                .entry(kind.to_owned())
+                .or_default()
+                .entry(name.to_owned())
+                .or_default()
+                .insert(if row["observationId"].is_null() {
+                    "trace"
+                } else {
+                    "observation"
+                });
+        }
+        match kind {
+            "NUMERIC" => {
+                numeric.insert(name.to_owned());
+            }
+            "BOOLEAN" => {
+                boolean.insert(name.to_owned());
+            }
+            "CATEGORICAL" => {
+                if let Some(value) = row["stringValue"].as_str() {
+                    categorical
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(value.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    let categories = categorical
+        .into_iter()
+        .map(|(label, values)| json!({"label":label,"values":values}))
+        .collect::<Vec<_>>();
+    Ok(if experiment {
+        let datasets = runs(store, project, None, &Value::Null)?
+            .into_iter()
+            .filter(|run| includes(run, &input["startTimeFilter"]))
+            .filter_map(|run| run["datasetId"].as_str().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
+        json!({"scores_avg":numeric,"score_categories":categories,"score_booleans":boolean,
+            "score_name_levels_numeric":levels.remove("NUMERIC").unwrap_or_default(),
+            "score_name_levels_categorical":levels.remove("CATEGORICAL").unwrap_or_default(),
+            "score_name_levels_boolean":levels.remove("BOOLEAN").unwrap_or_default(),"experimentDatasetIds":datasets})
+    } else {
+        json!({"agg_scores_avg":numeric,"agg_score_categories":categories,"agg_score_booleans":boolean})
+    })
+}
+
+fn runs(
+    store: &Store,
+    project: &str,
+    dataset_id: Option<&str>,
+    input: &Value,
+) -> Result<Vec<Value>> {
+    Ok(store
+        .resources(project, "experiments")?
+        .into_iter()
+        .map(experiment)
+        .filter(|row| {
+            dataset_id.is_none_or(|id| row["datasetId"] == id) && includes(row, &input["filter"])
+        })
+        .collect())
+}
+
+fn validation(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    let id = required(input, "datasetId")?;
+    dataset(store, project, id)?;
+    let prompt = store
+        .resource(project, "prompts", required(input, "promptId")?)?
+        .ok_or_else(|| fail("NOT_FOUND", "Prompt version not found"))?;
+    let version = dataset_history::requested(input, "datasetVersion")?;
+    let rows = dataset_history::items_at(store, project, id, version)?
+        .into_iter()
+        .filter(|row| row["status"] != "ARCHIVED")
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return Ok(json!({"isValid":false,"message":"The dataset has no active items"}));
+    }
+    let encoded = prompt["prompt"].to_string();
+    let mut variables = BTreeMap::new();
+    for (offset, _) in encoded.match_indices("{{") {
+        let start = offset + 2;
+        if let Some((name, _)) = encoded[start..].split_once("}}") {
+            let name = name.trim();
+            let count = rows
+                .iter()
+                .filter(|row| row["input"].get(name).is_some())
+                .count();
+            if count != rows.len() {
+                return Ok(
+                    json!({"isValid":false,"message":format!("Some items have no {name} value")}),
+                );
+            }
+            variables.insert(name.to_owned(), count);
+        }
+    }
+    Ok(json!({"isValid":true,"totalItems":rows.len(),"variablesMap":variables}))
+}
+
+pub(crate) fn queue_experiment(store: &Store, project: &str, mut data: Value) -> Result<Value> {
+    let _ = required(&data, "name")?;
+    let dataset = store
+        .resource(project, "datasets", required(&data, "datasetId")?)?
+        .context("Choose a dataset")?;
+    let dataset = required(&dataset, "id")?;
+    let _ = store.provider(project, required(&data, "provider")?)?;
+    let latest = dataset_history::latest(store, project, dataset)?;
+    let requested = dataset_history::requested(&data, "datasetVersion")?;
+    let version = latest.map(|latest| requested.map_or(latest, |at| at.min(latest)));
+    data["datasetId"] = json!(dataset);
+    data["datasetVersion"] = json!(version.map(dataset_history::timestamp));
+    data["status"] = json!("Queued");
+    store.put_resource(project, "experiments", data)
+}
+
+pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) -> Result<()> {
+    let id = required(job, "id")?;
+    let dataset = required(job, "datasetId")?;
+    let provider = store.provider(project, required(job, "provider")?)?;
+    let prompt = job["promptId"]
+        .as_str()
+        .map(|id| {
+            store
+                .resource(project, "prompts", id)?
+                .context("Experiment prompt version is unavailable")
+        })
+        .transpose()?;
+    let model = job["model"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&provider.model);
+    store.put_resource(project, "experiments", json!({"id":id,"status":"Running"}))?;
+    let mut complete = 0;
+    let mut failures = 0;
+    let version = dataset_history::requested(job, "datasetVersion")?;
+    for item in dataset_history::items_at(store, project, dataset, version)?
+        .into_iter()
+        .filter(|item| item["status"] != "ARCHIVED")
+    {
+        let item_id = required(&item, "id")?;
+        let run_id = stable_id(&[id, item_id], 16);
+        if let Some(saved) = store.resource(project, "experiment-items", &run_id)? {
+            // Both outcomes are final for this run. Older completed items did
+            // not carry a status and must not cause a second model request.
+            if saved["status"] == "Failed" {
+                failures += 1;
+            } else {
+                complete += 1;
+            }
+            continue;
+        }
+        let mut input = prompt
+            .as_ref()
+            .map(|prompt| &prompt["prompt"])
+            .unwrap_or(&item["input"]);
+        if input.is_null() {
+            input = &item["input"];
+        }
+        let mut input = input
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| input.to_string());
+        if prompt.is_some() {
+            for (name, value) in item["input"].as_object().into_iter().flatten() {
+                let value = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                input = input.replace(&format!("{{{{{name}}}}}"), &value);
+            }
+        }
+        let start = now_ns();
+        match provider.complete(project, Some(model), &input).await {
+            Ok((output, usage)) => {
+                let trace = record_completion(
+                    store,
+                    project,
+                    Completion {
+                        source: "Experiment",
+                        name: job["name"].as_str().unwrap_or("Experiment").to_owned(),
+                        model: Some(model.to_owned()),
+                        input: item["input"].clone(),
+                        output: json!(output),
+                        usage,
+                        start,
+                        prompt_name: prompt
+                            .as_ref()
+                            .and_then(|prompt| prompt["name"].as_str().map(str::to_owned)),
+                        prompt_version: prompt
+                            .as_ref()
+                            .and_then(|prompt| prompt["version"].as_i64()),
+                        ..Default::default()
+                    },
+                )?;
+                let evaluation = if let Some(evaluator) =
+                    job["evaluator"].as_str().filter(|s| !s.is_empty())
+                {
+                    evaluate_trace(store,project,&json!({"evaluator":evaluator,"traceId":trace,"expectedOutput":item["expectedOutput"]})).await.ok()
+                } else {
+                    None
+                };
+                store.put_resource(
+                    project,
+                    "experiment-items",
+                    json!({"id":run_id,"experimentId":id,"datasetItemId":item_id,
+                    "traceId":trace,"output":output,"input":item["input"],"expectedOutput":item["expectedOutput"],"datasetItemMetadata":item["metadata"],"datasetItemVersion":item["validFrom"],
+                    "score":evaluation,"status":"Complete"}),
+                )?;
+                complete += 1;
+            }
+            Err(error) => {
+                store.put_resource(
+                    project,
+                    "experiment-items",
+                    json!({"id":run_id,"experimentId":id,"datasetItemId":item_id,
+                    "error":error.to_string(),"status":"Failed"}),
+                )?;
+                failures += 1;
+            }
+        }
+    }
+    let status = if failures == 0 {
+        "Complete"
+    } else if complete == 0 {
+        "Failed"
+    } else {
+        "Partial"
+    };
+    store.put_resource(
+        project,
+        "experiments",
+        json!({"id":id,"status":status,"finishedAt":iso(now_ns()),
+        "completed":complete,"failed":failures}),
+    )?;
+    store.notify(
+        project,
+        "Experiment",
+        &format!("{complete} completed · {failures} failed"),
+        if failures == 0 { "success" } else { "warning" },
+        Some(id),
+        true,
+    )?;
+    Ok(())
+}

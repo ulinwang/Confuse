@@ -2,9 +2,9 @@ mod analysis;
 mod cards;
 
 use crate::{
-    desktop::required,
     model::{iso, now_ns},
     providers::Provider,
+    shared::required,
     store::Store,
 };
 use anyhow::{Context, Result, bail, ensure};

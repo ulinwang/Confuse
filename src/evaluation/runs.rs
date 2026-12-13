@@ -1,0 +1,542 @@
+use super::{
+    INTERNAL_SOURCE,
+    catalog::{self, get},
+    registry,
+    rules::Job,
+    worker,
+};
+use crate::{
+    model::{iso, now_ns, parse_time, stable_id},
+    observability::projections,
+    resources::{read_resource, string_list},
+    shared::{fail, required},
+    store::Store,
+};
+use anyhow::{Context, Result, bail};
+use rusqlite::Transaction;
+use serde_json::{Value, json};
+use std::time::Instant;
+use uuid::Uuid;
+
+const RUNS: &str = "evaluation-runs";
+
+pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    let start = Instant::now();
+    let definition = registry::normalize(store, project, &input["definition"])?;
+    let trace = required(input, "traceId")?;
+    let id = required(input, "observationId")?;
+    let observation = projections::observation(store, project, trace, id)?
+        .ok_or_else(|| fail("NOT_FOUND", "Observation not found"))?;
+    let trace = store.trace(project, trace)?.context("Trace not found")?;
+    let experiment = store.experiment_context(project, &trace.id)?;
+    let data = worker::evaluation_sample(&observation, &trace, project, &experiment);
+    let mut result = registry::evaluate(
+        store,
+        project,
+        input["evaluatorId"].as_str(),
+        &definition,
+        &data,
+        &definition["variableMapping"],
+        &|_| Ok(()),
+    )
+    .await
+    .unwrap_or_else(|error| json!({"success":false,"error":error.to_string(),"variables":[]}));
+    result["durationMs"] = json!(start.elapsed().as_millis() as u64);
+    result["targetTraceId"] = json!(trace.id);
+    let evaluator = input["evaluatorId"].as_str();
+    let saved = evaluator.and_then(|id| get(store, project, id).ok());
+    if let Some(owner) = &saved
+        && owner["definition"] == definition
+    {
+        result["evaluatorVersionId"] = owner["latestVersion"]["id"].clone();
+    }
+    store.transaction(|tx| {
+        if result["success"] == true
+            && let Err(error) = registry::check_result(tx, project, &definition, &result)
+        {
+            result = json!({
+                "success":false, "error":error.to_string(), "durationMs":result["durationMs"],
+                "variables":[], "executionTraceId":result["executionTraceId"],
+                "estimatedCostUsd":result["estimatedCostUsd"],
+                "evaluatorVersionId":result["evaluatorVersionId"], "targetTraceId":trace.id
+            });
+        }
+        if let (Some(evaluator), Some(execution)) = (evaluator, result["executionTraceId"].as_str())
+            && (Uuid::parse_str(evaluator).is_ok() || saved.is_some())
+        {
+            let run = Run {
+                evaluator,
+                rule: "test",
+                target: execution,
+                definition: &definition,
+            };
+            Store::write_resource(tx, project, RUNS, run.record(&result))?;
+        }
+        Ok(())
+    })?;
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("_pluginEpoch");
+        fields.remove("targetTraceId");
+        fields.remove("evaluatorVersionId");
+    }
+    Ok(result)
+}
+
+struct Run<'a> {
+    evaluator: &'a str,
+    rule: &'a str,
+    target: &'a str,
+    definition: &'a Value,
+}
+
+impl Run<'_> {
+    fn id(&self) -> String {
+        stable_id(&[self.rule, self.evaluator, self.target], 16)
+    }
+
+    fn record(&self, result: &Value) -> Value {
+        let mut row = json!({"id":self.id(),"evaluatorId":self.evaluator,
+            "ruleId":self.rule,"targetId":self.target,"success":result["success"],"error":result["error"],
+            "executionTraceId":result["executionTraceId"],"estimatedCostUsd":result["estimatedCostUsd"],
+            "targetTraceId":result["targetTraceId"],"evaluatorVersionId":result["evaluatorVersionId"]});
+        if self.definition["type"] == "PLUGIN" {
+            row["plugin"] = self.definition["plugin"].clone();
+            row["model"] = self.definition["model"].clone();
+        }
+        row
+    }
+
+    // A crash after sending a paid request leaves a reservation. Replaying this
+    // cursor must not send it again. A fresh backfill is an explicit retry.
+    fn claim(
+        &self,
+        tx: &Transaction<'_>,
+        project: &str,
+        trace: &str,
+        version: &Value,
+    ) -> Result<bool> {
+        if read_resource(tx, project, RUNS, &self.id())?.is_some() {
+            return Ok(false);
+        }
+        if registry::uses_model(self.definition) {
+            let mut pending =
+                self.record(&json!({"targetTraceId":trace,"evaluatorVersionId":version}));
+            pending["status"] = json!("RUNNING");
+            Store::write_resource(tx, project, RUNS, pending)?;
+        }
+        Ok(true)
+    }
+
+    fn persist(
+        &self,
+        tx: &Transaction<'_>,
+        project: &str,
+        evaluator: &Value,
+        sample: &Value,
+        result: &Value,
+        job: Job<'_>,
+    ) -> Result<()> {
+        let mut row = self.record(result);
+        if row["success"] == true
+            && let Err(error) = job
+                .ensure_current(tx, project)
+                .and_then(|_| registry::check_result(tx, project, self.definition, result))
+        {
+            row["success"] = json!(false);
+            row["error"] = json!(error.to_string());
+        }
+        if row["success"] == true {
+            for (index, mut score) in evaluation_scores(evaluator, result).into_iter().enumerate() {
+                let mut metadata = score["metadata"].as_object().cloned().unwrap_or_default();
+                metadata.insert("evaluatorId".into(), json!(self.evaluator));
+                metadata.insert("evaluationRuleId".into(), json!(self.rule));
+                metadata.insert(
+                    "executionTraceId".into(),
+                    result["executionTraceId"].clone(),
+                );
+                metadata.insert(
+                    "evaluatorVersionId".into(),
+                    result["evaluatorVersionId"].clone(),
+                );
+                // Retain both pre-plugin stable ID formats for existing projects.
+                let label = match self.definition["type"].as_str() {
+                    Some("PLUGIN") => {
+                        metadata.insert("plugin".into(), self.definition["plugin"].clone());
+                        index.to_string()
+                    }
+                    Some("CODE") => format!("{}:{}", score["name"], score["value"]),
+                    _ => score["value"].to_string(),
+                };
+                score["id"] = json!(stable_id(
+                    &[self.rule, self.evaluator, self.target, &label],
+                    16
+                ));
+                score["traceId"] = sample["traceId"].clone();
+                score["observationId"] = sample["id"].clone();
+                score["source"] = json!("EVAL");
+                score["evaluatorId"] = json!(self.evaluator);
+                score["metadata"] = json!(metadata);
+                if let Some(config) = score["configId"].as_str()
+                    && read_resource(tx, project, "score-configs", config)?
+                        .is_none_or(|row| row["id"] != config)
+                {
+                    score["configId"] = Value::Null;
+                }
+                Store::put_score_on(tx, project, score)?;
+            }
+        }
+        row["status"] = json!(if row["success"] == true {
+            "COMPLETED"
+        } else {
+            "FAILED"
+        });
+        Store::write_resource(tx, project, RUNS, row)?;
+        Ok(())
+    }
+}
+
+// Called once on worker start before acquiring any new claims.
+pub(super) fn recover_interrupted(store: &Store) -> Result<()> {
+    store.access(|conn| {
+        conn.execute("UPDATE resources SET data=json_set(data,'$.status','INTERRUPTED',
+            '$.success',json('false'),'$.error','Model evaluation interrupted. Start a new backfill to retry.')
+            WHERE kind='evaluation-runs' AND json_extract(data,'$.status')='RUNNING'",[])?;
+        Ok(())
+    })
+}
+
+pub(super) async fn evaluate_target(
+    store: &Store,
+    project: &str,
+    job: Job<'_>,
+    assignment: &Value,
+    sample: &Value,
+    target: &str,
+) -> Result<()> {
+    let rule = required(job.row(), "id")?;
+    let id = required(assignment, "evaluatorId")?;
+    let trace = required(sample, "traceId")?;
+    let claimed = store.transaction(|tx| {
+        job.ensure_current(tx, project)?;
+        let Some(evaluator) = catalog::for_assignment(tx, project, assignment)? else {
+            let run = Run {
+                evaluator: id,
+                rule,
+                target,
+                definition: &Value::Null,
+            };
+            let version = &assignment["evaluatorVersionId"];
+            if run.claim(tx, project, trace, version)? {
+                let mut row = run.record(&json!({"success":false,
+                    "error":"Evaluator version no longer available",
+                    "targetTraceId":trace, "evaluatorVersionId":version}));
+                row["status"] = json!("FAILED");
+                Store::write_resource(tx, project, RUNS, row)?;
+            }
+            return Ok(None);
+        };
+        let run = Run {
+            evaluator: id,
+            rule,
+            target,
+            definition: &evaluator["definition"],
+        };
+        let version = &evaluator["latestVersion"]["id"];
+        Ok(run.claim(tx, project, trace, version)?.then_some(evaluator))
+    })?;
+    let Some(evaluator) = claimed else {
+        return Ok(());
+    };
+    let definition = &evaluator["definition"];
+    let run = Run {
+        evaluator: id,
+        rule,
+        target,
+        definition,
+    };
+    let version = &evaluator["latestVersion"]["id"];
+    let mapping = if assignment["variableMapping"].is_null() {
+        &definition["variableMapping"]
+    } else {
+        &assignment["variableMapping"]
+    };
+    let mut result = registry::evaluate(
+        store,
+        project,
+        Some(id),
+        definition,
+        sample,
+        mapping,
+        &|db| job.ensure_current(db, project),
+    )
+    .await
+    .unwrap_or_else(|error| json!({"success":false,"error":error.to_string()}));
+    result["targetTraceId"] = json!(trace);
+    result["evaluatorVersionId"] = version.clone();
+    let commit = |result: &Value| {
+        store.transaction(|tx| run.persist(tx, project, &evaluator, sample, result, job))
+    };
+    if let Err(error) = commit(&result) {
+        // An invalid score or a transient write error must never leave only a
+        // subset of scores. Record the failure separately after rollback.
+        result["success"] = json!(false);
+        result["error"] = json!(error.to_string());
+        commit(&result)?;
+    }
+    Ok(())
+}
+
+fn evaluation_scores(evaluator: &Value, result: &Value) -> Vec<Value> {
+    if let Some(scores) = result["scores"].as_array() {
+        return scores.clone();
+    }
+    let score = &result["result"]["score"];
+    let values = score
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(score));
+    values.iter().map(|value| {
+        json!({"name":evaluator["name"],"dataType":evaluator["definition"]["outputDefinition"]["dataType"],
+            "value":value,"comment":result["result"]["reasoning"]})
+    }).collect()
+}
+
+pub(crate) fn costs(store: &Store, project: &str, input: &Value, field: &str) -> Result<Value> {
+    let ids = string_list(input);
+    if ids.len() > 100 {
+        bail!("Choose up to 100 resources");
+    }
+    let cutoff = now_ns() - 7 * 86_400_000_000_000;
+    let runs = store.resources(project, RUNS)?;
+    Ok(json!(
+        ids.into_iter()
+            .filter_map(|id| {
+                let total = runs
+                    .iter()
+                    .filter(|run| {
+                        run[field] == id
+                            && parse_time(&run["createdAt"]).is_some_and(|at| at >= cutoff)
+                    })
+                    .filter_map(|run| run["estimatedCostUsd"].as_f64())
+                    .reduce(|a, b| a + b);
+                total.map(|cost| (id, json!(cost)))
+            })
+            .collect::<serde_json::Map<_, _>>()
+    ))
+}
+
+pub(crate) fn activation_estimates(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    let ids = string_list(&input["evaluatorIds"]);
+    if ids.is_empty() || ids.len() > 100 {
+        bail!("Choose up to 100 evaluators");
+    }
+    let sampling = input["sampling"]
+        .as_f64()
+        .filter(|rate| (0.0..=1.0).contains(rate))
+        .context("Invalid evaluation sampling rate")?;
+    let range = &input["timeRange"];
+    let from = parse_time(&range["from"]).unwrap_or_else(|| now_ns() - 7 * 86_400_000_000_000);
+    let to = parse_time(&range["to"]).unwrap_or_else(now_ns);
+    if from > to {
+        bail!("Invalid evaluation date range");
+    }
+    let mut filters = input["filter"].as_array().cloned().unwrap_or_default();
+    filters.extend([
+        json!({"column":"startTime","type":"datetime","operator":">=","value":iso(from)}),
+        json!({"column":"startTime","type":"datetime","operator":"<=","value":iso(to)}),
+        json!({"column":"source","type":"stringOptions","operator":"none of","value":[INTERNAL_SOURCE]}),
+    ]);
+    let matching = projections::event_rows(store, project, &json!({"filter":filters}))?.len();
+    let runs = store.resources(project, RUNS)?;
+    let mut results = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        let evaluator = get(store, project, id)?;
+        let definition = &evaluator["definition"];
+        let plugin = definition["type"] == "PLUGIN";
+        let test_cost = if !registry::uses_model(definition) {
+            Some(0.0)
+        } else {
+            // Never quote an earlier offline contribution's zero cost after an upgrade.
+            runs.iter()
+                .filter(|run| run["evaluatorId"] == *id)
+                .filter(|run| {
+                    !plugin
+                        || (run["plugin"] == definition["plugin"]
+                            && run["model"] == definition["model"])
+                })
+                .find_map(|run| run["estimatedCostUsd"].as_f64())
+                .or_else(|| {
+                    (index == 0 && !plugin)
+                        .then(|| input["knownTestRunCostUsd"].as_f64())
+                        .flatten()
+                })
+        };
+        results.push(json!({"evaluatorId":id,"matchingObservations":matching,"sampling":sampling,
+            "testRunCostUsd":test_cost,"estimatedCostUsd":test_cost.map(|cost|cost * matching as f64 * sampling)}));
+    }
+    Ok(json!(results))
+}
+
+pub(crate) fn summaries(store: &Store, project: &str, input: &Value) -> Result<Value> {
+    let ids = string_list(input);
+    if ids.is_empty() || ids.len() > 100 {
+        bail!("Choose up to 100 evaluators");
+    }
+    let runs = store.resources(project, RUNS)?;
+    Ok(json!(
+        ids.into_iter()
+            .map(|id| {
+                let rows = runs.iter().filter(|run| run["evaluatorId"] == id);
+                let (total, failed) = rows.fold((0, 0), |(total, failed), run| {
+                    (total + 1, failed + usize::from(run["success"] == false))
+                });
+                (id, json!({"total":total,"failed":failed}))
+            })
+            .collect::<serde_json::Map<_, _>>()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::DEFAULT_PROJECT;
+
+    #[test]
+    fn interrupted_paid_request_is_never_resent_for_the_same_target() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        let other = store.create_project("Other")?;
+        let definition = json!({"type":"PLUGIN","usesModel":true,"plugin":{"id":"example.judge"}});
+        let run = Run {
+            evaluator: "id",
+            rule: "job",
+            target: "trace-span",
+            definition: &definition,
+        };
+        let claim = |project: &str| {
+            store.transaction(|tx| run.claim(tx, project, "trace", &json!("version-1")))
+        };
+        assert!(claim(project)?);
+        assert!(!claim(project)?);
+        recover_interrupted(&store)?;
+        let record = store.resource(project, RUNS, &run.id())?.unwrap();
+        assert_eq!(record["success"], false);
+        assert_eq!(record["status"], "INTERRUPTED");
+        assert_eq!(record["evaluatorVersionId"], "version-1");
+        assert_eq!(record["plugin"]["id"], "example.judge");
+        assert!(!claim(project)?);
+        assert!(claim(&other.id)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn code_scores_and_run_commit_together_and_survive_replay() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        let source = r#"function evaluate(ctx) {return {scores:[
+            {name:"Exact",value:ctx.observation.output===ctx.experiment.itemExpectedOutput,dataType:"BOOLEAN"},
+            {name:"Label",value:"pass",metadata:{evaluatorId:"untrusted"},configId:"unknown"}
+        ]}}"#;
+        let id = catalog::save(
+            &store,
+            project,
+            &json!({"name":"Quality","definition":{"type":"CODE",
+            "sourceCodeLanguage":"TYPESCRIPT","sourceCode":source,"sourceJavaScript":source}}),
+            false,
+        )?;
+        let sample = json!({"traceId":"t","id":"s","input":"in","output":"out",
+            "experimentId":"exp","experimentItemExpectedOutput":"out"});
+        let assignment = json!({"evaluatorId":id});
+        store.access(|conn| {
+            Ok(conn.execute_batch(
+                "CREATE TEMP TRIGGER reject_label BEFORE INSERT ON scores WHEN NEW.name='Label'
+             BEGIN SELECT RAISE(ABORT,'rejected'); END;",
+            )?)
+        })?;
+        evaluate_target(
+            &store,
+            project,
+            Job::Backfill(&json!({"id":"broken"})),
+            &assignment,
+            &sample,
+            "target",
+        )
+        .await?;
+        let failed = store.resources(project, RUNS)?;
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["success"], false);
+        assert_eq!(store.scores(project, Some("t"), None, 10, 0)?.1, 0);
+        store.access(|conn| Ok(conn.execute_batch("DROP TRIGGER reject_label")?))?;
+        for _ in 0..2 {
+            evaluate_target(
+                &store,
+                project,
+                Job::Backfill(&json!({"id":"successful"})),
+                &assignment,
+                &sample,
+                "target",
+            )
+            .await?;
+        }
+        let (scores, count) = store.scores(project, Some("t"), None, 10, 0)?;
+        assert_eq!(count, 2);
+        assert!(
+            scores.iter().all(
+                |score| score["observationId"] == "s" && score["metadata"]["evaluatorId"] == id
+            )
+        );
+        assert!(
+            scores
+                .iter()
+                .any(|score| score["name"] == "Exact" && score["value"] == 1)
+        );
+        assert!(scores.iter().any(|score| score["name"] == "Label"
+            && score["stringValue"] == "pass"
+            && score["configId"].is_null()));
+        let records = store.resources(project, RUNS)?;
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["success"] == true)
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_or_missing_providers_never_fall_back_to_judge() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        for definition in [
+            json!({"type":"UNREGISTERED"}),
+            json!({"type":"CODE","plugin":{"id":"unknown"}}),
+            json!({"type":"PLUGIN","plugin":{"id":"missing"},"config":{}}),
+        ] {
+            assert!(
+                catalog::save(
+                    &store,
+                    project,
+                    &json!({"name":"Missing","definition":definition}),
+                    false
+                )
+                .is_err()
+            );
+        }
+        assert!(store.resources(project, "evaluators")?.is_empty());
+        let error = registry::evaluate(
+            &store,
+            project,
+            None,
+            &json!({"type":"UNKNOWN"}),
+            &Value::Null,
+            &Value::Null,
+            &|_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Unknown evaluator type");
+        Ok(())
+    }
+}

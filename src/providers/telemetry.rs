@@ -1,0 +1,87 @@
+use super::pricing;
+use crate::{
+    model::{Observation, Record, Trace, now_ns, stable_id},
+    store::Store,
+};
+use anyhow::Result;
+use serde_json::Value;
+use uuid::Uuid;
+
+pub fn record_completion(store: &Store, project: &str, record: Completion) -> Result<String> {
+    let id = stable_id(&[&Uuid::new_v4().to_string()], 16);
+    let span = stable_id(&[&id, "completion"], 8);
+    let end = now_ns();
+    let trace = Trace {
+        id: id.clone(),
+        name: record.name.clone(),
+        source: record.source.to_owned(),
+        environment: record.environment.unwrap_or("default").to_owned(),
+        input: record.input.clone(),
+        output: record.output.clone(),
+        metadata: record.metadata.clone(),
+        start_ns: record.start,
+        end_ns: end,
+        received_ns: end,
+        ..Default::default()
+    };
+    let mut obs = Observation {
+        id: span,
+        trace_id: id.clone(),
+        kind: if let Some(kind) = record.observation_kind {
+            kind
+        } else if record.name == "embeddings" {
+            "EMBEDDING"
+        } else {
+            "GENERATION"
+        }
+        .to_owned(),
+        name: record.name,
+        model: record.model,
+        level: if record.error.is_some() {
+            "ERROR"
+        } else {
+            "DEFAULT"
+        }
+        .to_owned(),
+        status_message: record.error,
+        environment: trace.environment.clone(),
+        input: record.input,
+        output: record.output,
+        metadata: record.metadata,
+        model_parameters: record.model_parameters,
+        usage: record.usage,
+        prompt_name: record.prompt_name,
+        prompt_version: record.prompt_version,
+        start_ns: record.start,
+        end_ns: end,
+        ..Default::default()
+    };
+    pricing::apply(store, project, &mut obs)?;
+    store.ingest(
+        project,
+        &[Record {
+            trace,
+            observation: Some(obs),
+            root: true,
+        }],
+    )?;
+    Ok(id)
+}
+
+#[derive(Default)]
+pub struct Completion {
+    pub source: &'static str,
+    pub environment: Option<&'static str>,
+    pub observation_kind: Option<&'static str>,
+    pub name: String,
+    pub model: Option<String>,
+    pub input: Value,
+    pub output: Value,
+    pub usage: Value,
+    pub metadata: Value,
+    pub model_parameters: Value,
+    pub error: Option<String>,
+    pub start: i64,
+    pub prompt_name: Option<String>,
+    pub prompt_version: Option<i64>,
+}

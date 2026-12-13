@@ -3,9 +3,9 @@ use super::{
     analysis::{Advice, Signal, Signals, clip, model_items},
 };
 use crate::{
-    desktop::required,
     model::{now_ns, stable_id},
     providers::Provider,
+    shared::required,
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail, ensure};

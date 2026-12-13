@@ -14,6 +14,12 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "desktop/plugin_model.rs"]
+mod plugin_model;
+#[path = "desktop/plugin_offline.rs"]
+mod plugin_offline;
+#[path = "desktop/procedures.rs"]
+mod procedures;
 #[path = "desktop/recap.rs"]
 mod recap;
 

@@ -1,3 +1,4 @@
+pub(crate) mod workspace;
 use crate::{
     model::{iso, now_ns, stable_id},
     resources::string_list,

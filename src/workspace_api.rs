@@ -245,8 +245,7 @@ pub(crate) async fn dispatch(
                     .configure_provider(project, data)
                     .map_err(input_error)?
             } else {
-                store
-                    .put_resource(project, resource, data)
+                crate::evaluation::access::save(store, project, resource, data)
                     .map_err(input_error)?
             }
         }
@@ -267,8 +266,7 @@ pub(crate) async fn dispatch(
                     .configure_provider(project, config)
                     .map_err(input_error)?
             } else {
-                store
-                    .put_resource(project, resource, data)
+                crate::evaluation::access::save(store, project, resource, data)
                     .map_err(input_error)?
             }
         }
@@ -276,7 +274,8 @@ pub(crate) async fn dispatch(
             let changed = if resource == "llm-connections" {
                 store.remove_provider(project, id)?
             } else {
-                store.delete_resource(project, resource, id)?
+                crate::evaluation::access::remove(store, project, resource, id)
+                    .map_err(input_error)?
             };
             removed(changed)?
         }

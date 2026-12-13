@@ -1,0 +1,19 @@
+{
+  "apiVersion": 1,
+  "id": "example.exact-match",
+  "version": "1.0.0",
+  "publisher": "Confuse examples",
+  "name": "Exact match",
+  "description": "Compare the output to an experiment reference or configured text, locally.",
+  "contributes": {
+    "evaluators": [{
+      "id": "match",
+      "name": "Exact match",
+      "mode": "offline",
+      "fields": [
+        {"key": "expected", "label": "Fallback reference", "type": "string", "default": "OK"},
+        {"key": "ignoreCase", "label": "Ignore case", "type": "boolean", "default": false}
+      ]
+    }]
+  }
+}
