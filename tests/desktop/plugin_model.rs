@@ -136,6 +136,7 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     let data = &result["data"];
     assert_eq!(data["success"], true, "{result}");
     assert!(data.get("_pluginEpoch").is_none());
+    assert!(data.get("_grantGeneration").is_none());
     assert_eq!(data["scores"][0]["value"], 0.8);
     assert_eq!(data["scores"][0]["comment"], "Good");
     let trace = data["executionTraceId"].as_str().unwrap();
@@ -151,13 +152,11 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
             .as_f64()
             .is_some_and(|cost| cost > 0.0)
     );
-    let estimate = app.request(
-        "langfuse.request",
-        json!({
-            "procedure":"evalsV2.activationCostEstimates",
-            "input":{"projectId":project,"evaluatorIds":[owner["id"]],"sampling":1}
-        }),
-    );
+    let cost_request = json!({"procedure":"evalsV2.activationCostEstimates","input":{
+        "projectId":project,"evaluatorIds":[owner["id"]],"sampling":1,"knownTestRunCostUsd":99
+    }});
+    let quote = |app: &mut Desktop| app.request("langfuse.request", cost_request.clone());
+    let estimate = quote(&mut app);
     assert_eq!(
         estimate["data"][0]["testRunCostUsd"],
         data["estimatedCostUsd"]
@@ -208,7 +207,18 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     assert_eq!(cancelled["success"], false, "{replies:?}");
     assert!(cancelled.get("scores").is_none());
     assert!(app.request("langfuse.request", preview.clone())["error"].is_object());
+    let revoked = quote(&mut app);
+    assert_eq!(revoked["data"][0]["matchingObservations"], 1);
+    assert!(revoked["data"][0]["testRunCostUsd"].is_null(), "{revoked}");
     app.request("plugins.authorize", grant(project));
+    // Even an identical model and connection now have a distinct grant.
+    let reauthorized = quote(&mut app);
+    assert_eq!(reauthorized["data"][0]["matchingObservations"], 1);
+    assert!(
+        reauthorized["data"][0]["testRunCostUsd"].is_null(),
+        "{reauthorized}"
+    );
+    assert!(reauthorized["data"][0]["estimatedCostUsd"].is_null());
     set_connection("changed-model");
     assert!(app.exchange("plugins.authorize", grant(project))["error"].is_string());
     let detail = app.request(

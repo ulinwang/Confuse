@@ -76,6 +76,7 @@ pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<
     })?;
     if let Some(fields) = result.as_object_mut() {
         fields.remove("_pluginEpoch");
+        fields.remove("_grantGeneration");
         fields.remove("targetTraceId");
         fields.remove("evaluatorVersionId");
     }
@@ -102,6 +103,9 @@ impl Run<'_> {
         if self.definition["type"] == "PLUGIN" {
             row["plugin"] = self.definition["plugin"].clone();
             row["model"] = self.definition["model"].clone();
+            if let Some(generation) = result["_grantGeneration"].as_str() {
+                row["grantGeneration"] = json!(generation);
+            }
         }
         row
     }
@@ -356,12 +360,25 @@ pub(crate) fn activation_estimates(store: &Store, project: &str, input: &Value) 
         let test_cost = if !registry::uses_model(definition) {
             Some(0.0)
         } else {
-            // Never quote an earlier offline contribution's zero cost after an upgrade.
+            // The same model name can refer to a differently priced connection.
+            // Only use successful samples taken under the current grant.
+            let generation = if plugin {
+                store
+                    .access(|db| crate::plugins::grant_generation(db, project, definition))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             runs.iter()
                 .filter(|run| run["evaluatorId"] == *id)
                 .filter(|run| {
                     !plugin
-                        || (run["plugin"] == definition["plugin"]
+                        || (generation
+                            .as_deref()
+                            .is_some_and(|token| run["grantGeneration"] == token)
+                            && run["success"] == true
+                            && run["plugin"] == definition["plugin"]
                             && run["model"] == definition["model"])
                 })
                 .find_map(|run| run["estimatedCostUsd"].as_f64())

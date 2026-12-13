@@ -239,6 +239,9 @@ pub(crate) async fn run(
     match output {
         Ok(result) => {
             response["_pluginEpoch"] = json!(plugin.epoch());
+            if let Some(generation) = plugin.grant {
+                response["_grantGeneration"] = json!(generation);
+            }
             response["scores"] = result["scores"].clone();
             response["result"] = result;
         }

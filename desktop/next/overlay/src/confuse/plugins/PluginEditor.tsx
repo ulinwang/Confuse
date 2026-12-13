@@ -1,10 +1,10 @@
-import { useEffect, useId } from "react";
+import { useEffect, useId, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { Button } from "@/src/components/ui/button";
 import { Input } from "@/src/components/ui/input";
 import { useDesktopLocale } from "@/src/confuse/DesktopLocale";
 import type { EvaluatorSetupStore } from "@/src/features/evals/v2/store/evaluatorSetupStore/evaluatorSetupStore";
-import { isAuthorized, isConfigured, pluginKey, pluginOptions, selectPlugin, type Field, type FieldValue, type PluginDefinition } from "./definition";
+import { isConfigured, pluginKey, pluginOptions, pluginTestAccess, selectPlugin, type Field, type FieldValue, type PluginDefinition } from "./definition";
 import { PluginManager, PluginSelect, usePluginCatalog } from "./PluginManager";
 
 function ConfigField({ field, value, change }: {
@@ -52,7 +52,10 @@ export function PluginSnapshot({ definition }: { definition: PluginDefinition })
   );
 }
 
-export function PluginEditor({ project, store }: { project: string; store: EvaluatorSetupStore }) {
+// Observe the catalog even when the user collapses the editor step.
+export function PluginEditor({ project, store, children }: {
+  project: string; store: EvaluatorSetupStore; children: (editor: ReactNode) => ReactNode;
+}) {
   const { t } = useDesktopLocale();
   const query = usePluginCatalog(project);
   const id = useId();
@@ -61,15 +64,16 @@ export function PluginEditor({ project, store }: { project: string; store: Evalu
   const selected = draft ? pluginKey(draft.plugin) : "";
   const options = pluginOptions(query.data?.packages ?? []);
   const match = options.find((item) => item.key === selected);
-  const available = match && !query.isError && match.pkg.enabled && isAuthorized(match.evaluator);
-  const valid = Boolean(draft && available && isConfigured(match.evaluator, draft.config));
+  const access = match?.pkg.enabled && !query.isError
+    ? pluginTestAccess(match.evaluator, query.data?.connections ?? []) : undefined;
+  const valid = Boolean(draft && match && access && isConfigured(match.evaluator, draft.config));
   const savedModel = saved?.type === "PLUGIN" ? saved.model : undefined;
-  const model = available ? match.evaluator.authorization?.model : savedModel;
+  const model = access ? match?.evaluator.authorization?.model : savedModel;
   const modelChanged = savedModel && model && model !== savedModel &&
     saved?.type === "PLUGIN" && pluginKey(saved.plugin) === selected;
   useEffect(() => {
-    store.setState({ pluginReady: valid, pluginModel: model });
-  }, [store, valid, draft, model]);
+    store.setState({ pluginReady: valid, pluginModel: model, pluginTestAccess: access });
+  }, [store, valid, draft, model, access]);
 
   const change = (key: string, value?: FieldValue) => {
     if (!draft) return;
@@ -78,7 +82,7 @@ export function PluginEditor({ project, store }: { project: string; store: Evalu
     store.setState({ pluginDraft: { ...draft, config }, pluginReady: false });
   };
 
-  return (
+  return children(
     <div className="flex min-w-0 flex-col gap-3 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <label htmlFor={id} className="font-medium">{t("Plugin evaluator")}</label>
@@ -116,10 +120,11 @@ export function PluginEditor({ project, store }: { project: string; store: Evalu
               {match.evaluator.description && <p>{match.evaluator.description}</p>}
             </div>
             {!match.pkg.enabled ? <p role="alert">{t("Enable this version in Plugins before testing or saving.")}</p>
-              : !isAuthorized(match.evaluator) ? <p role="alert">{t("Authorize a model in Plugins before testing or saving.")}</p>
+              : !access ? <p role="alert">{t("Authorize a model in Plugins before testing or saving.")}</p>
               : <p className="text-muted-foreground break-words text-xs">
                 {match.evaluator.mode === "offline" ? t("Offline") :
-                  t("Authorized model") + " · " + match.evaluator.authorization?.model}
+                  [t("Authorized model"), query.data?.connections.find((item) =>
+                    item.id === match.evaluator.authorization?.connectionId)?.name, model].join(" · ")}
               </p>}
             {modelChanged && <p role="status" className="break-words text-sm">
               {t("The authorized model changed from {previous} to {current}. Save a new version to resume automatic runs.", {

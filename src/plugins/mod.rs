@@ -85,6 +85,7 @@ fn descriptor(db: &Connection, project: &str, sha: &str, package: Package) -> Re
             Some(g) => json!({
                 "connectionId": g.connection,
                 "model": g.model,
+                "generation": g.generation,
                 "valid": g.provider(db, project).is_ok()
             }),
             None => Value::Null,
@@ -375,4 +376,12 @@ pub(crate) fn blocked(store: &Store, project: &str, definition: &Value) -> Optio
 
 pub(crate) fn epoch(db: &Connection, project: &str, definition: &Value) -> Result<String> {
     Ok(resolve_saved(db, project, definition)?.epoch())
+}
+
+pub(crate) fn grant_generation(
+    db: &Connection,
+    project: &str,
+    definition: &Value,
+) -> Result<Option<String>> {
+    Ok(resolve_saved(db, project, definition)?.grant)
 }

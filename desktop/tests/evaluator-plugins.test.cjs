@@ -42,7 +42,7 @@ test("plugin installation stays behind a native file picker and private operatio
 });
 
 test("plugin configuration respects typed defaults and explicit version changes", async () => {
-  const { selectPlugin, isConfigured, isAuthorized, pluginKey, pluginDefinition } = await import(definitionModule);
+  const { selectPlugin, isConfigured, pluginKey, pluginDefinition } = await import(definitionModule);
   const first = selectPlugin(pkg, evaluator);
   assert.deepEqual(first.config, { threshold: 0, strict: false, units: "words" });
   assert.equal(isConfigured(evaluator, first.config), false);
@@ -61,10 +61,25 @@ test("plugin configuration respects typed defaults and explicit version changes"
   assert.notEqual(pluginKey(first.plugin), pluginKey(migrated.plugin));
   assert.notEqual(pluginKey(first.plugin), pluginKey({ ...first.plugin, digest: newer.digest }));
   assert.deepEqual(pluginDefinition({ ...first, version: 99, id: "version-row", model: "old" }), first);
-  assert.equal(isAuthorized(evaluator), true);
-  assert.equal(isAuthorized({ ...evaluator, mode: "model", authorization: null }), false);
-  assert.equal(isAuthorized({ ...evaluator, mode: "model", authorization: { valid: false } }), false);
-  assert.equal(isAuthorized({ ...evaluator, mode: "model", authorization: { valid: true } }), true);
+});
+
+test("same-model connections, endpoints and authorization generations have distinct test identities", async () => {
+  const { pluginTestAccess } = await import(definitionModule);
+  const a = { id: "A", model: "shared", fingerprint: "a" };
+  const b = { id: "B", model: "shared", fingerprint: "b" };
+  const grant = { connectionId: a.id, model: a.model, generation: "first", valid: true };
+  const access = (authorization, connections = [a, b]) =>
+    pluginTestAccess({ ...evaluator, mode: "model", authorization }, connections);
+  assert.equal(pluginTestAccess(evaluator, []), "offline");
+  assert.equal(access(null), undefined);
+  assert.equal(access({ ...grant, valid: false }), undefined);
+  assert.equal(access(grant, [b]), undefined);
+  const initial = access(grant);
+  assert.ok(initial);
+  assert.equal(initial, access({ ...grant }, [b, { ...a }]));
+  assert.notEqual(initial, access({ ...grant, connectionId: b.id }));
+  assert.notEqual(initial, access(grant, [{ ...a, fingerprint: "replacement" }]));
+  assert.notEqual(initial, access({ ...grant, generation: "reissued" }));
 });
 
 test("View traces preserves the rule and root filters and includes plugin runs alongside built-ins",
@@ -94,6 +109,60 @@ test("model approval binds the selected connection snapshot and refuses silent r
   assert.equal(pendingGrant({ id: selected.id }, [selected]), null);
   assert.deepEqual(pendingGrant(refreshed, [refreshed]), { connectionId: refreshed.id, fingerprint: refreshed.fingerprint });
 });
+
+test("a grant switch clears test results and pricing and ignores late success and error after switching back",
+  { skip: !existsSync(path.join(staged, "pages/EvaluatorSetupPage.tsx")) }, async () => {
+    const setup = read(staged, "pages/EvaluatorSetupPage.tsx");
+    const section = (start, end) => setup.slice(setup.indexOf(start), setup.indexOf(end, setup.indexOf(start)));
+    // Run the staged mutation handlers and store subscription against an in-memory test panel.
+    const { panel, run, switchAccess, testEvaluator } = await import(asModule(`
+      export const panel = { result: null, cost: null, completed: false, open: false };
+      const setTestResult = value => panel.result = value;
+      const setLastTestRunCostUsd = value => panel.cost = value;
+      const setHasCompletedTestCall = value => panel.completed = value;
+      const setRawResultOpen = value => panel.open = value;
+      const useRef = current => ({ current }), useEffect = fn => fn();
+      const api = { evalsV2: { test: { useMutation: callbacks => ({
+        ...callbacks, mutate(input) { this.input = input; }, reset() { this.input = null; },
+      }) } } };
+      const onboardingAnalytics = null, trpcErrorToast = () => { throw Error("stale toast"); };
+      let state = { type: "PLUGIN", pluginTestAccess: "A", pluginModel: "same" }, notify;
+      const evaluatorSetupStore = { subscribe(fn) { notify = fn; return () => {}; } };
+      export const switchAccess = pluginTestAccess => {
+        const previous = state;
+        state = { ...state, pluginTestAccess };
+        notify(state, previous);
+      };
+      ${section("const activeTest =", "const suggestName =")}
+      ${section("const resetTestState =", "const openSampleTrace =")}
+      export { testEvaluator };
+      export function run() {
+        const projectId = "p", evaluatorId = "e", definition = { type: "PLUGIN" };
+        const isTraceTest = false, selectedObservation = { id: "o", traceId: "t" };
+        ${section("const request = {\n      projectId,\n      evaluatorId,\n      definition,", "\n  };")}
+        return testEvaluator.input;
+      }
+    `));
+    const first = run();
+    const result = { executionTraceId: "first", success: true, estimatedCostUsd: 2.3 };
+    testEvaluator.onSuccess(result, first);
+    panel.open = true;
+    switchAccess("A");
+    assert.deepEqual(panel, { result, cost: 2.3, completed: true, open: true });
+    const late = run();
+    switchAccess("B");
+    assert.deepEqual(panel, { result: null, cost: null, completed: false, open: false });
+    assert.equal(testEvaluator.input, null);
+    switchAccess("A");
+    const current = run();
+    testEvaluator.onSuccess(result, late);
+    testEvaluator.onError(new Error("expired"), late);
+    assert.deepEqual(panel, { result: null, cost: null, completed: false, open: false });
+    testEvaluator.onSuccess({ ...result, estimatedCostUsd: 0.7 }, current);
+    assert.equal(panel.cost, 0.7);
+    switchAccess(undefined);
+    assert.equal(panel.cost, null);
+  });
 
 test("unavailable packages can be disabled but never enabled or used in an evaluator", async () => {
   const { packageToggle, pluginOptions } = await import(definitionModule);

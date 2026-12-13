@@ -81,6 +81,7 @@ export function adaptEvaluatorPlugins(root, { replace, read, write }) {
   edit(store, "export type EvaluatorSetupStoreState = {", `export type EvaluatorSetupStoreState = {
   pluginDraft?: PluginDefinition;
   pluginModel?: string;
+  pluginTestAccess?: string;
   pluginReady: boolean;`);
   edit(store, "    sourceCode: initialSourceCode,", `    pluginDraft: initialDefinition?.type === "PLUGIN" ? pluginDefinition(initialDefinition) : undefined,
     pluginModel: initialDefinition?.type === "PLUGIN" ? initialDefinition.model ?? undefined : undefined,
@@ -99,8 +100,9 @@ export function adaptEvaluatorPlugins(root, { replace, read, write }) {
   const container = definition + "components/DefinitionStepContainer/DefinitionStepContainer.tsx";
   prepend(container, 'import { PluginEditor } from "@/src/confuse/plugins/PluginEditor";');
   edit(container, '    case "CODE":', `    case "PLUGIN":
-      return <DefinitionStep {...stepProps} type="PLUGIN" typeConfiguration={null}
-        codeEditor={<PluginEditor project={projectId} store={store} />} />;
+      return <PluginEditor project={projectId} store={store}>
+        {(editor) => <DefinitionStep {...stepProps} type="PLUGIN" typeConfiguration={null} codeEditor={editor} />}
+      </PluginEditor>;
     case "CODE":`);
   edit(definition + "DefinitionStep.tsx", '      type: "CODE";', '      type: "CODE" | "PLUGIN";');
   edit(definition + "DefinitionStep.tsx", '    case "CODE":', '    case "PLUGIN":\n    case "CODE":');
@@ -128,23 +130,42 @@ export function adaptEvaluatorPlugins(root, { replace, read, write }) {
   edit(setup, '  const nameAIAssistanceAvailable =', '  const hasCloudSuggestions =');
   edit(setup, '  const effectiveDraftModel =',
     '  const nameAIAssistanceAvailable = hasCloudSuggestions && modelDraft.type !== "PLUGIN";\n  const effectiveDraftModel =');
-  edit(setup, '  const resetTestState = () => {', `  const pluginDraft = useStore(evaluatorSetupStore, (state) => state.pluginDraft);
-  const pluginModel = useStore(evaluatorSetupStore, (state) => state.pluginModel);
-  useEffect(() => {
-    setTestResult(null);
-    setHasCompletedTestCall(false);
-    setLastTestRunCostUsd(null);
-    setRawResultOpen(false);
-  }, [pluginDraft, pluginModel, modelDraft.type]);
+  // Invalidate by request identity on every transition, including A → B → A.
+  // A mutation can still settle after reset, for both successes and failures.
+  edit(setup, '  const testEvaluator = api.evalsV2.test.useMutation({\n    onSuccess: (result) => {',
+    `  const activeTest = useRef<object | null>(null);
+  const testEvaluator = api.evalsV2.test.useMutation({
+    onSuccess: (result, input) => {
+      if (activeTest.current !== input) return;`);
+  edit(setup, '    onError: (error) => {\n      setTestResult({ requestError: error.message });',
+    `    onError: (error, input) => {
+      if (activeTest.current !== input) return;
+      setTestResult({ requestError: error.message });`);
+  edit(setup, '    testEvaluator.mutate({', '    const request = {');
+  edit(setup, '      startTime: selectedObservation.startTime,\n    });',
+    `      startTime: selectedObservation.startTime,
+    };
+    activeTest.current = request;
+    testEvaluator.mutate(request);`);
+  edit(setup, '  const resetTestState = () => {', `  const resetTestState = () => {
+    activeTest.current = null;
+    testEvaluator.reset();`);
+  edit(setup, '  const openSampleTrace = (observation: SampleObservation) => {',
+    `  useEffect(() => {
+    const unsubscribe = evaluatorSetupStore.subscribe((next, prev) => {
+      if (next.type !== prev.type || (next.type === "PLUGIN" && (
+        next.pluginDraft !== prev.pluginDraft || next.pluginTestAccess !== prev.pluginTestAccess
+      ))) resetTestState();
+    });
+    return () => { activeTest.current = null; unsubscribe(); };
+  }, [evaluatorSetupStore, testEvaluator.reset]);
 
-  const resetTestState = () => {`);
-  edit(setup, '    onSuccess: (result) => {\n      setTestResult(result);',
-    `    onSuccess: (result, input) => {
-      const current = evaluatorSetupStore.getState();
-      if (input.definition.type !== current.type ||
-        (current.type === "PLUGIN" && JSON.stringify(current.pluginDraft) !== JSON.stringify(input.definition))) return;
-      setTestResult(result);`);
+  const openSampleTrace = (observation: SampleObservation) => {`);
   edit(setup, '      if (!definition) return;', '      if (!definition || (state.type === "PLUGIN" && !state.pluginReady)) return;');
+  edit(setup, '    saveInFlightRef.current = true;', '    const savedTest = activeTest.current;\n    saveInFlightRef.current = true;');
+  edit(setup, '          hasCompletedTestCall,\n          testRunCostUsd: lastTestRunCostUsd,',
+    `          hasCompletedTestCall: savedTest === activeTest.current && hasCompletedTestCall,
+          testRunCostUsd: savedTest === activeTest.current ? lastTestRunCostUsd : null,`);
   edit(setup, '    if (!definition || !selectedObservation?.traceId) return;', `    if (state.type === "PLUGIN" && !state.pluginReady) return;
     if (!definition || !selectedObservation?.traceId) return;`);
   edit(setup, '            definition.type === "CODE"\n', '            definition.type === "PLUGIN" || definition.type === "CODE"\n');

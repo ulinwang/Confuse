@@ -13,7 +13,7 @@ export type Evaluator = {
   description: string;
   mode: "offline" | "model";
   fields: Field[];
-  authorization: { connectionId: string; model: string; valid: boolean } | null;
+  authorization: { connectionId: string; model: string; valid: boolean; generation: string } | null;
 };
 export type PackageIdentity = { id: string; version: string; digest: string };
 export type PluginPackage = PackageIdentity & {
@@ -50,6 +50,17 @@ export function pendingGrant(selected: Connection | undefined, connections: Conn
   if (!selected?.fingerprint || !connections.some((item) =>
     item.id === selected.id && item.fingerprint === selected.fingerprint)) return null;
   return { connectionId: selected.id, fingerprint: selected.fingerprint };
+}
+
+// This key is transient. A result belongs to one grant, even if the same
+// connection and model are reauthorized before a previous request returns.
+export function pluginTestAccess(evaluator: Evaluator, connections: Connection[]) {
+  if (evaluator.mode === "offline") return "offline";
+  const grant = evaluator.authorization;
+  if (!grant?.valid || !grant.generation) return undefined;
+  const connection = connections.find((item) => item.id === grant.connectionId && item.model === grant.model);
+  if (!connection?.fingerprint) return undefined;
+  return JSON.stringify([connection.id, connection.model, connection.fingerprint, grant.generation]);
 }
 
 export function pluginOptions(packages: PluginPackage[]) {
@@ -91,8 +102,4 @@ export function isConfigured(evaluator: Evaluator, config: PluginDefinition["con
   return evaluator.fields.every((field) => Object.hasOwn(config, field.key)
     ? validValue(field, config[field.key])
     : !field.required);
-}
-
-export function isAuthorized(evaluator: Evaluator) {
-  return evaluator.mode === "offline" || evaluator.authorization?.valid === true;
 }
