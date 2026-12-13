@@ -143,6 +143,19 @@ async function invoke(event, message) {
     const result = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0];
   }
+  if (channel === "desktop.pick-plugin") {
+    const project = payload?.project;
+    if (typeof project !== "string" || !project) throw new Error("Project required");
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ["openFile"], filters: [{ name: "Confuse", extensions: ["confuse-plugin"] }],
+    });
+    const selected = result.filePaths[0];
+    if (result.canceled || !selected) return null;
+    if (!isTrustedSender(event) || !path.isAbsolute(selected) || path.extname(selected) !== ".confuse-plugin") {
+      throw new Error("Invalid plugin selection");
+    }
+    return backend.request("plugins.install", { project, path: selected });
+  }
   if (channel === "desktop.harbor-pick-source") {
     const result = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
     if (result.canceled || !result.filePaths[0]) return null;

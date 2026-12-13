@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { desktopPages, stageSource } from "./source.mjs";
 import { bundleTranscript } from "./transcript.mjs";
+import { adaptEvaluatorPlugins } from "./evaluator-plugins.mjs";
 import { benchmarkCatalog } from "./overlay/src/features/benchmarks/catalog.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -103,6 +104,7 @@ Document.getInitialProps = async (context: DocumentContext) => {
 `);
 
 const evals = path.join(src, "pages/project/[projectId]/evals/index.tsx");
+adaptEvaluatorPlugins(path.join(src, "features/evals/v2"), { replace, read, write });
 replace(
   evals,
   read(evals).split('export { default } from "@/src/features/evals/v2/pages/EvaluatorsPage";')[0],
