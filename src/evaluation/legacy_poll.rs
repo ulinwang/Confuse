@@ -13,30 +13,39 @@ const RULES: &str = "evaluation-rules";
 const PAGE: usize = 50;
 
 pub(crate) async fn poll_evaluators(store: &Store, project: &str) -> Result<()> {
+    poll_until(store, project, now_ns() - 5_000_000_000).await
+}
+
+pub(super) async fn poll_until(store: &Store, project: &str, until: i64) -> Result<()> {
     for rule in store
         .resources(project, RULES)?
         .into_iter()
         .filter(|row| row["evaluator"].is_string() && row["active"] != false)
     {
-        let now = now_ns();
-        let until = now - 5_000_000_000;
         let since = rule["cursorNs"]
             .as_i64()
             .or_else(|| parse_time(&rule["createdAt"]))
-            .unwrap_or(now);
+            .unwrap_or(until);
         if since >= until {
             continue;
         }
-        // Old cursors are inclusive timestamps. Full pages also remember the
-        // last ID so a burst of traces at the same timestamp can span ticks.
+        // A long experiment can finish after we have polled past its start.
+        // Use receipt time, falling back to start time for pre-receipt rows.
+        // Existing timestamp-only cursors include the entire boundary tick.
         let after = rule["cursorTraceId"].as_str();
+        // An old ID tie-breaker orders only traces that *started* at the
+        // boundary. A later arrival with an earlier start may have a lower ID.
+        let old_order = rule["cursorClock"] != "received";
         let source = rule["source"].as_str().filter(|s| !s.is_empty());
         let rows = store.access(|db| {
             let mut query = db.prepare(
-                "SELECT id, start_ns FROM traces WHERE project=?1 AND source<>?2
-                 AND (?3 IS NULL OR source=?3) AND start_ns>=?4 AND start_ns<?5
-                 AND (?6 IS NULL OR start_ns>?4 OR id>?6)
-                 ORDER BY start_ns,id LIMIT ?7",
+                "WITH eligible AS (
+                   SELECT id,start_ns,COALESCE(NULLIF(received_ns,0),start_ns) AS arrived
+                   FROM traces WHERE project=?1 AND source<>?2 AND (?3 IS NULL OR source=?3)
+                 )
+                 SELECT id,arrived FROM eligible WHERE arrived>=?4 AND arrived<?5
+                 AND (?6 IS NULL OR arrived>?4 OR id>?6 OR (?7 AND start_ns<>?4))
+                 ORDER BY arrived,id LIMIT ?8",
             )?;
             Ok(query
                 .query_map(
@@ -47,6 +56,7 @@ pub(crate) async fn poll_evaluators(store: &Store, project: &str) -> Result<()> 
                         since,
                         until,
                         after,
+                        old_order,
                         i64::try_from(PAGE)?
                     ],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
@@ -95,7 +105,7 @@ pub(crate) async fn poll_evaluators(store: &Store, project: &str) -> Result<()> 
                     project,
                     RULES,
                     json!({
-                        "id":id, "cursorNs":cursor, "cursorTraceId":last_id,
+                        "id":id, "cursorNs":cursor, "cursorTraceId":last_id, "cursorClock":"received",
                     }),
                 )?;
             }
@@ -113,11 +123,9 @@ mod tests {
         store::DEFAULT_PROJECT,
     };
 
-    #[tokio::test]
-    async fn pausing_a_legacy_rule_stops_the_page_without_advancing_its_cursor() -> Result<()> {
+    fn with_rule(rule: serde_json::Value) -> Result<Store> {
         let store = Store::memory()?;
         let project = DEFAULT_PROJECT;
-        let time = now_ns() - 60_000_000_000;
         store.put_resource(
             project,
             "evaluators",
@@ -125,13 +133,74 @@ mod tests {
                 "name":"Legacy", "id":"eval", "type":"code", "code":"() => ({value:1})"
             }),
         )?;
-        store.put_resource(
+        store.put_resource(project, RULES, rule)?;
+        Ok(store)
+    }
+
+    fn experiment(id: &str, start_ns: i64, received_ns: i64) -> Record {
+        Record {
+            trace: Trace {
+                id: id.into(),
+                source: "Experiment".into(),
+                start_ns,
+                received_ns,
+                ..Default::default()
+            },
+            observation: None,
+            root: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn experiment_finishing_after_an_empty_poll_is_evaluated_on_arrival() -> Result<()> {
+        let project = DEFAULT_PROJECT;
+        let store = with_rule(json!({
+            "id":"rule", "evaluator":"eval", "source":"Experiment", "cursorNs":1,
+        }))?;
+
+        // The model started at 10. Polling advanced past that point before
+        // the completion was stored at 30. No wall-clock delay is needed.
+        poll_until(&store, project, 20).await?;
+        assert_eq!(
+            store.resource(project, RULES, "rule")?.unwrap()["cursorNs"],
+            20
+        );
+        store.ingest(project, &[experiment("slow", 10, 30)])?;
+        poll_until(&store, project, 30).await?;
+        assert_eq!(store.scores(project, None, None, 0, 0)?.1, 0);
+        poll_until(&store, project, 31).await?;
+        let score = stable_id(&["evaluator", "slow", "eval"], 16);
+        assert_eq!(store.score(project, &score)?.unwrap()["value"], 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_start_cursor_does_not_skip_a_late_arrival_with_a_lower_id() -> Result<()> {
+        let project = DEFAULT_PROJECT;
+        let store = with_rule(json!({
+            "id":"rule", "evaluator":"eval", "cursorNs":20, "cursorTraceId":"m",
+        }))?;
+        store.ingest(
             project,
-            RULES,
-            json!({
-                "id":"rule", "evaluator":"eval", "cursorNs":time, "source":"SDK"
-            }),
+            &[
+                experiment("a-processed", 20, 0),
+                experiment("b-late", 10, 20),
+                experiment("z-historical", 20, 0),
+            ],
         )?;
+        poll_until(&store, project, 21).await?;
+        assert_eq!(store.scores(project, None, None, 0, 0)?.1, 2);
+        assert_eq!(store.scores(project, Some("a-processed"), None, 0, 0)?.1, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pausing_a_legacy_rule_stops_the_page_without_advancing_its_cursor() -> Result<()> {
+        let project = DEFAULT_PROJECT;
+        let time = now_ns() - 60_000_000_000;
+        let store = with_rule(json!({
+            "id":"rule", "evaluator":"eval", "cursorNs":time, "source":"SDK"
+        }))?;
         store.ingest(
             project,
             &[("first", "SDK"), ("second", "SDK"), ("excluded", "Agent")].map(|(id, source)| {
@@ -169,28 +238,17 @@ mod tests {
     #[tokio::test]
     async fn legacy_cursor_pages_tied_traces_without_internal_runs_or_duplicate_scores()
     -> Result<()> {
-        let store = Store::memory()?;
         let project = DEFAULT_PROJECT;
         let time = now_ns() - 60_000_000_000;
-        store.put_resource(
-            project,
-            "evaluators",
-            json!({
-                "name":"Legacy", "id":"eval", "type":"code", "code":"() => ({value:1})"
-            }),
-        )?;
-        store.put_resource(
-            project,
-            RULES,
-            json!({
-                "id":"rule", "evaluator":"Legacy", "cursorNs":time,
-            }),
-        )?;
-        let record = |id: String, source: &str, start_ns| Record {
+        let store = with_rule(json!({
+            "id":"rule", "evaluator":"Legacy", "cursorNs":time,
+        }))?;
+        let record = |id: String, source: &str, received_ns| Record {
             trace: Trace {
                 id,
                 source: source.into(),
-                start_ns,
+                start_ns: time - 1,
+                received_ns,
                 ..Default::default()
             },
             observation: None,
@@ -213,13 +271,13 @@ mod tests {
             json!({"id":existing,"name":"Legacy","traceId":"source-000","value":42}),
         )?;
 
-        poll_evaluators(&store, project).await?;
+        poll_until(&store, project, time + 2).await?;
         let cursor = store.resource(project, RULES, "rule")?.unwrap();
         assert_eq!(cursor["cursorNs"], time);
         assert_eq!(cursor["cursorTraceId"], "source-049");
         assert_eq!(store.scores(project, None, None, 0, 0)?.1, PAGE);
         assert_eq!(store.score(project, &existing)?.unwrap()["value"], 42);
-        poll_evaluators(&store, project).await?;
+        poll_until(&store, project, time + 2).await?;
         let cursor = store.resource(project, RULES, "rule")?.unwrap();
         assert!(cursor["cursorTraceId"].is_null());
         assert!(cursor["cursorNs"].as_i64().unwrap() > time);

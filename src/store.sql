@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS traces(
     PRIMARY KEY(project,id)
 );
 CREATE INDEX IF NOT EXISTS trace_time ON traces(project,start_ns DESC);
+CREATE INDEX IF NOT EXISTS trace_arrival ON traces(project,COALESCE(NULLIF(received_ns,0),start_ns),id);
 CREATE INDEX IF NOT EXISTS trace_session ON traces(project,session,start_ns DESC);
 CREATE TABLE IF NOT EXISTS observations(
     project TEXT NOT NULL, trace TEXT NOT NULL, id TEXT NOT NULL,
