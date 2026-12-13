@@ -85,16 +85,18 @@ impl Store {
     }
 
     pub fn score(&self, project: &str, id: &str) -> Result<Option<Value>> {
-        self.access(|c| {
-            let data: Option<String> = c
-                .query_row(
-                    "SELECT data FROM scores WHERE project=?1 AND id=?2",
-                    params![project, id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            data.map(|data| decode(&data)).transpose()
-        })
+        self.access(|c| Self::score_on(c, project, id))
+    }
+
+    pub(crate) fn score_on(conn: &Connection, project: &str, id: &str) -> Result<Option<Value>> {
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM scores WHERE project=?1 AND id=?2",
+                params![project, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|data| decode(&data)).transpose()
     }
 
     pub fn delete_score(&self, project: &str, id: &str) -> Result<bool> {

@@ -8,6 +8,18 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub fn record_completion(store: &Store, project: &str, record: Completion) -> Result<String> {
+    let entry = prepare_completion(store, project, record)?;
+    store.ingest(project, std::slice::from_ref(&entry))?;
+    Ok(entry.trace.id)
+}
+
+// Experiments publish the trace, its reference answer and the right to
+// evaluate it in one transaction. Pricing reads happen before that transaction.
+pub(crate) fn prepare_completion(
+    store: &Store,
+    project: &str,
+    record: Completion,
+) -> Result<Record> {
     let id = stable_id(&[&Uuid::new_v4().to_string()], 16);
     let span = stable_id(&[&id, "completion"], 8);
     let end = now_ns();
@@ -57,15 +69,11 @@ pub fn record_completion(store: &Store, project: &str, record: Completion) -> Re
         ..Default::default()
     };
     pricing::apply(store, project, &mut obs)?;
-    store.ingest(
-        project,
-        &[Record {
-            trace,
-            observation: Some(obs),
-            root: true,
-        }],
-    )?;
-    Ok(id)
+    Ok(Record {
+        trace,
+        observation: Some(obs),
+        root: true,
+    })
 }
 
 #[derive(Default)]

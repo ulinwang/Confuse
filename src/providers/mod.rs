@@ -6,6 +6,7 @@ pub(crate) mod pricing;
 mod telemetry;
 
 pub(crate) use inference::{TruncatedCompletion, bounded_json, metrics};
+pub(crate) use telemetry::prepare_completion;
 pub use telemetry::{Completion, record_completion};
 
 use crate::{

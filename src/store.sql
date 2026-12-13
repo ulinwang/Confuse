@@ -56,6 +56,13 @@ CREATE TRIGGER IF NOT EXISTS delete_trace_scores AFTER DELETE ON traces
 BEGIN
     DELETE FROM scores WHERE project=old.project AND trace=old.id;
 END;
+-- Unfinished automatic legacy evaluations. Both the experiment and rule
+-- dispatchers reserve the same key before issuing a request.
+CREATE TABLE IF NOT EXISTS legacy_evaluation_claims(
+    project TEXT NOT NULL, trace TEXT NOT NULL, evaluator TEXT NOT NULL, token TEXT NOT NULL,
+    PRIMARY KEY(project,trace,evaluator),
+    FOREIGN KEY(project,trace) REFERENCES traces(project,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY, value
 );

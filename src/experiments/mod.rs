@@ -2,10 +2,10 @@ pub(crate) mod items;
 mod repository;
 use crate::{
     datasets::{dataset, history as dataset_history},
-    evaluation::legacy::evaluate_trace,
+    evaluation::legacy::Claim,
     model::{cost_total, iso, now_ns, stable_id},
-    providers::{Completion, record_completion},
-    resources::string_list,
+    providers::{Completion, prepare_completion},
+    resources::{read_resource, string_list},
     scores::aggregate_scores,
     shared::{
         fail,
@@ -527,7 +527,7 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
         let start = now_ns();
         match provider.complete(project, Some(model), &input).await {
             Ok((output, usage)) => {
-                let trace = record_completion(
+                let mut entry = prepare_completion(
                     store,
                     project,
                     Completion {
@@ -547,20 +547,45 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
                         ..Default::default()
                     },
                 )?;
-                let evaluation = if let Some(evaluator) =
-                    job["evaluator"].as_str().filter(|s| !s.is_empty())
-                {
-                    evaluate_trace(store,project,&json!({"evaluator":evaluator,"traceId":trace,"expectedOutput":item["expectedOutput"]})).await.ok()
-                } else {
-                    None
-                };
-                store.put_resource(
-                    project,
-                    "experiment-items",
-                    json!({"id":run_id,"experimentId":id,"datasetItemId":item_id,
-                    "traceId":trace,"output":output,"input":item["input"],"expectedOutput":item["expectedOutput"],"datasetItemMetadata":item["metadata"],"datasetItemVersion":item["validFrom"],
-                    "score":evaluation,"status":"Complete"}),
-                )?;
+                let claim = store.transaction(|tx| {
+                    // Do not expose the trace until its dataset context and
+                    // any automatic evaluator reservation are visible too.
+                    entry.trace.received_ns = now_ns();
+                    Store::write_records(tx, project, std::slice::from_ref(&entry))?;
+                    let trace = &entry.trace.id;
+                    Store::write_resource(tx, project, "experiment-items", json!({
+                        "id":run_id,"experimentId":id,"datasetItemId":item_id,
+                        "traceId":trace,"output":output,"input":item["input"],
+                        "expectedOutput":item["expectedOutput"],"datasetItemMetadata":item["metadata"],
+                        "datasetItemVersion":item["validFrom"],"score":null,"status":"Complete"
+                    }))?;
+                    let Some(reference) = job["evaluator"].as_str().filter(|s| !s.is_empty()) else {
+                        return Ok(None);
+                    };
+                    let Some(evaluator) = read_resource(tx, project, "evaluators", reference)? else {
+                        return Ok(None);
+                    };
+                    Claim::reserve(tx, project, trace, evaluator)
+                })?;
+                if let Some(claim) = claim {
+                    let result = claim.run(store, project, &item["expectedOutput"]).await;
+                    store.transaction(|tx| {
+                        // Do not recreate a run item deleted or replaced during evaluation.
+                        let current = read_resource(tx, project, "experiment-items", &run_id)?;
+                        if !current.is_some_and(|row| row["traceId"] == entry.trace.id) {
+                            return Ok(());
+                        }
+                        let update = match result {
+                            Ok(score) => {
+                                let score = claim.finish(tx, project, score)?;
+                                json!({"id":run_id,"score":score})
+                            }
+                            Err(error) => json!({"id":run_id,"evaluationError":error.to_string()}),
+                        };
+                        Store::write_resource(tx, project, "experiment-items", update)?;
+                        Ok(())
+                    })?;
+                }
                 complete += 1;
             }
             Err(error) => {

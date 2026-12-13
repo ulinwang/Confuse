@@ -1,6 +1,6 @@
-use super::{INTERNAL_SOURCE, legacy::evaluate_trace};
+use super::{INTERNAL_SOURCE, legacy::evaluate_automatic};
 use crate::{
-    model::{now_ns, parse_time, stable_id},
+    model::{now_ns, parse_time},
     resources::read_resource,
     shared::required,
     store::Store,
@@ -64,29 +64,13 @@ pub(super) async fn poll_until(store: &Store, project: &str, until: i64) -> Resu
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         let reference = rule["evaluator"].as_str().unwrap_or_default();
-        let evaluator = store.resource(project, "evaluators", reference)?;
-        // A legacy rule may refer to the evaluator by name. Scores always use its ID.
-        let evaluator_id = evaluator
-            .as_ref()
-            .and_then(|row| row["id"].as_str())
-            .unwrap_or(reference);
         let id = required(&rule, "id")?;
         for (trace, _) in &rows {
-            let score = stable_id(&["evaluator", trace, evaluator_id], 16);
-            if store.score(project, &score)?.is_some() {
-                continue;
-            }
             // A single page may make multiple paid requests. Stop after a pause or edit.
             if store.resource(project, RULES, id)?.as_ref() != Some(&rule) {
                 break;
             }
-            if let Err(error) = evaluate_trace(
-                store,
-                project,
-                &json!({"traceId":trace,"evaluator":evaluator_id}),
-            )
-            .await
-            {
+            if let Err(error) = evaluate_automatic(store, project, trace, reference).await {
                 store.put_resource(
                     project, "evaluation-errors",
                     json!({"evaluationRuleId":rule["id"], "traceId":trace, "error":error.to_string()}),
@@ -119,7 +103,7 @@ pub(super) async fn poll_until(store: &Store, project: &str, until: i64) -> Resu
 mod tests {
     use super::*;
     use crate::{
-        model::{Record, Trace},
+        model::{Record, Trace, stable_id},
         store::DEFAULT_PROJECT,
     };
 
