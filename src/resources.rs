@@ -110,6 +110,7 @@ impl Store {
             ON CONFLICT(project,kind,id) DO UPDATE SET name=excluded.name,data=excluded.data",
             params![project, kind, id, name, now, serde_json::to_string(&value)?],
         )?;
+        crate::plugins::revoke_stale_grants(tx, project, kind)?;
         Ok(value)
     }
 
@@ -122,11 +123,13 @@ impl Store {
             }
             return Ok(false);
         }
-        self.access(|conn| {
-            Ok(conn.execute(
+        self.transaction(|tx| {
+            let changed = tx.execute(
                 "DELETE FROM resources WHERE project=?1 AND kind=?2 AND (id=?3 OR name=?3)",
                 params![project, kind, id],
-            )? > 0)
+            )? > 0;
+            crate::plugins::revoke_stale_grants(tx, project, kind)?;
+            Ok(changed)
         })
     }
 }

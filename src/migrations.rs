@@ -35,6 +35,9 @@ pub(crate) fn schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 pub(crate) fn data(store: &Store) -> Result<()> {
+    // Older builds retained invalid grants. Discard them before a connection
+    // can be edited back to the values that the user originally authorized.
+    store.transaction(|tx| crate::plugins::reconcile_grants(tx, None))?;
     crate::agents::codex::migrate_turn_spans(store)?;
     crate::agents::migrate_kimi_tool_ids(store)
 }

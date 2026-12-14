@@ -13,3 +13,4 @@ CREATE TABLE IF NOT EXISTS plugin_grants (
     generation TEXT NOT NULL, PRIMARY KEY (project,digest,evaluator),
     FOREIGN KEY(project,digest) REFERENCES plugin_enablements(project,digest) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS plugin_grants_by_connection ON plugin_grants(project,connection);

@@ -5,7 +5,11 @@ mod manifest;
 #[cfg(test)]
 mod tests;
 
-use crate::{providers::Provider, shared::required, store::Store};
+use crate::{
+    providers::{ORGANIZATION_CONNECTIONS, Provider},
+    shared::required,
+    store::{DEFAULT_PROJECT, Store},
+};
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use host::run;
 pub use host::worker;
@@ -46,6 +50,45 @@ impl Grant {
             .filter(|p| p.model == self.model && p.completion_fingerprint() == self.fingerprint)
             .context("The approved connection changed. Authorize the plugin again.")
     }
+}
+
+// Recheck the effective provider inside the connection write transaction. A
+// project override can hide an inherited connection with a *different* ID.
+// Removing a stale grant makes that loss permanent even if the user undoes
+// the change before an in-flight execution checks its generation again.
+pub(crate) fn revoke_stale_grants(
+    tx: &rusqlite::Transaction<'_>,
+    project: &str,
+    kind: &str,
+) -> Result<()> {
+    let scope = match kind {
+        "llm-connections" => Some(project),
+        ORGANIZATION_CONNECTIONS if project == DEFAULT_PROJECT => None,
+        _ => return Ok(()),
+    };
+    reconcile_grants(tx, scope)
+}
+
+pub(crate) fn reconcile_grants(tx: &rusqlite::Transaction<'_>, scope: Option<&str>) -> Result<()> {
+    let connections = tx
+        .prepare(
+            "SELECT DISTINCT project, connection FROM plugin_grants
+             WHERE ?1 IS NULL OR project=?1",
+        )?
+        .query_map([scope], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut revoke = tx.prepare_cached(
+        "DELETE FROM plugin_grants
+         WHERE project=?1 AND connection=?2 AND fingerprint IS NOT ?3",
+    )?;
+    for (project, connection) in connections {
+        let current = Provider::effective(tx, &project, &connection)?
+            .map(|provider| provider.completion_fingerprint());
+        revoke.execute(params![project, connection, current])?;
+    }
+    Ok(())
 }
 
 fn grant(db: &Connection, project: &str, sha: &str, item: &str) -> Result<Option<Grant>> {

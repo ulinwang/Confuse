@@ -153,6 +153,7 @@ impl Store {
         });
         if result.is_ok() {
             self.recap_changed().notify_waiters();
+            self.plugins_changed().notify_waiters();
         }
         if let Some(account) = &staged {
             let unused = if result.is_ok() {
@@ -188,12 +189,14 @@ impl Store {
                 "DELETE FROM resources WHERE project=?1 AND kind=?2 AND id=?3",
                 params![project, kind, id],
             )?;
+            crate::plugins::revoke_stale_grants(tx, project, kind)?;
             if let Some(account) = &account {
                 track_unused_key(tx, account)?;
             }
             Ok(())
         })?;
         self.recap_changed().notify_waiters();
+        self.plugins_changed().notify_waiters();
         if let Some(account) = account {
             self.discard_retired_provider_keys(&[account]);
         }

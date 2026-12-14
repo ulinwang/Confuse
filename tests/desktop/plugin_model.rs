@@ -247,13 +247,16 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     let cost_request = json!({"procedure":"evalsV2.activationCostEstimates","input":{
         "projectId":project,"evaluatorIds":[owner["id"]],"sampling":1,"knownTestRunCostUsd":99
     }});
-    let quote = |app: &mut Desktop| app.request("langfuse.request", cost_request.clone());
+    let quote = |app: &mut Desktop| {
+        let reply = app.request("langfuse.request", cost_request.clone());
+        assert_eq!(reply["data"][0]["matchingObservations"], 1, "{reply}");
+        reply
+    };
     let estimate = quote(&mut app);
     assert_eq!(
         estimate["data"][0]["testRunCostUsd"],
         data["estimatedCostUsd"]
     );
-    assert_eq!(estimate["data"][0]["matchingObservations"], 1);
     assert_eq!(
         estimate["data"][0]["estimatedCostUsd"],
         data["estimatedCostUsd"]
@@ -300,17 +303,28 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     assert!(cancelled.get("scores").is_none());
     assert!(app.request("langfuse.request", preview.clone())["error"].is_object());
     let revoked = quote(&mut app);
-    assert_eq!(revoked["data"][0]["matchingObservations"], 1);
     assert!(revoked["data"][0]["testRunCostUsd"].is_null(), "{revoked}");
     app.request("plugins.authorize", grant(project));
     // Even an identical model and connection now have a distinct grant.
     let reauthorized = quote(&mut app);
-    assert_eq!(reauthorized["data"][0]["matchingObservations"], 1);
     assert!(
         reauthorized["data"][0]["testRunCostUsd"].is_null(),
         "{reauthorized}"
     );
     assert!(reauthorized["data"][0]["estimatedCostUsd"].is_null());
+
+    // Restoring the approved model cannot revive its grant or its preview price.
+    let retested = app.request("langfuse.request", preview.clone());
+    assert_eq!(retested["data"]["success"], true);
+    assert!(quote(&mut app)["data"][0]["testRunCostUsd"].is_number());
+    set_connection("temporary-model");
+    set_connection("gpt-4o-mini");
+    assert!(quote(&mut app)["data"][0]["testRunCostUsd"].is_null());
+    assert!(app.request("langfuse.request", preview.clone())["error"].is_object());
+    app.request("plugins.authorize", grant(project));
+    assert!(quote(&mut app)["data"][0]["testRunCostUsd"].is_null());
+    assert_eq!(requests.lock().unwrap().len(), 3);
+
     check_preview_costs(&mut app, &store, &owner["definition"]);
     set_connection("changed-model");
     assert!(app.exchange("plugins.authorize", grant(project))["error"].is_string());
@@ -320,7 +334,7 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     );
     assert_eq!(detail["data"]["status"], "BLOCKED");
     assert!(app.request("langfuse.request", preview)["error"].is_object());
-    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert_eq!(requests.lock().unwrap().len(), 5);
     assert_eq!(store.scores(project, None, None, 10, 0).unwrap().1, 0);
 
     // A changed model requires a fresh authorization and a saved version.
@@ -384,11 +398,11 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     assert_eq!(scores[0]["value"], 0.8);
     {
         let calls = requests.lock().unwrap();
-        // Four previews, one experiment generation and exactly one plugin request.
-        assert_eq!(calls.len(), 6);
-        assert_eq!(calls[5]["model"], "changed-model");
+        // Five previews, one experiment generation and exactly one plugin request.
+        assert_eq!(calls.len(), 7);
+        assert_eq!(calls[6]["model"], "changed-model");
         assert!(
-            calls[5]["messages"][0]["content"]
+            calls[6]["messages"][0]["content"]
                 .as_str()
                 .unwrap()
                 .contains("Reference output")

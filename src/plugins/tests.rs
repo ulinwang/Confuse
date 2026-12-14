@@ -1,5 +1,4 @@
 use super::*;
-use crate::store::DEFAULT_PROJECT;
 use std::{fs, os::unix::fs::symlink};
 use tempfile::tempdir;
 
@@ -21,6 +20,125 @@ fn fixture() -> Value {
         },
         "scripts": {"test":"this will not compile!"}
     })
+}
+
+fn model_plugin(store: &Store) -> Result<Value> {
+    let dir = tempdir()?;
+    let path = dir.path().join("model.confuse-plugin");
+    let mut package = fixture();
+    package["manifest"]["contributes"]["evaluators"][0]["mode"] = json!("model");
+    fs::write(&path, serde_json::to_vec(&package)?)?;
+    let pkg = install(store, DEFAULT_PROJECT, &path)?;
+    Ok(json!({
+        "type":"PLUGIN", "config":{"count":1},
+        "plugin":{"id":pkg["id"],"version":pkg["version"],"digest":pkg["digest"],"evaluatorId":"test"}
+    }))
+}
+
+fn connection_config(id: &str, name: &str, model: &str) -> Value {
+    json!({"id":id,"name":name,"format":"openai","baseUrl":"https://fixture.example/v1","model":model})
+}
+
+fn approve(store: &Store, project: &str, draft: &Value) -> Result<Resolved> {
+    let mut input = draft["plugin"].clone();
+    input["project"] = json!(project);
+    handle(store, "plugins.enable", &input)?;
+    let connection = &list(store, project)?["connections"][0];
+    input["connectionId"] = connection["id"].clone();
+    input["fingerprint"] = connection["fingerprint"].clone();
+    handle(store, "plugins.authorize", &input)?;
+    store.access(|db| resolve(db, project, draft))
+}
+
+#[test]
+fn restoring_model_settings_or_recreating_a_connection_requires_a_fresh_grant() -> Result<()> {
+    let store = Store::memory()?;
+    let project = DEFAULT_PROJECT;
+    let draft = model_plugin(&store)?;
+    let config = connection_config("shared", "Model", "first");
+    store.configure_provider(project, config.clone())?;
+    let original = approve(&store, project, &draft)?;
+
+    store.configure_provider(project, connection_config("shared", "Renamed", "first"))?;
+    store.access(|db| original.current(db, project))?;
+    store.configure_provider(project, connection_config("shared", "Model", "second"))?;
+    store.configure_provider(project, config.clone())?;
+    assert!(normalize(&store, project, &draft).is_err());
+    assert!(store.access(|db| original.current(db, project)).is_err());
+    let replacement = approve(&store, project, &draft)?;
+    assert_ne!(original.grant, replacement.grant);
+    assert!(store.access(|db| original.current(db, project)).is_err());
+
+    assert!(store.remove_provider(project, "shared")?);
+    store.configure_provider(project, config)?;
+    assert!(normalize(&store, project, &draft).is_err());
+    assert!(store.access(|db| replacement.current(db, project)).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_upgrade_revokes_previously_invalid_grants_before_a_connection_can_be_restored() -> Result<()>
+{
+    let dir = tempdir()?;
+    let path = dir.path().join("confuse.sqlite");
+    let store = Store::open(&path)?;
+    let project = DEFAULT_PROJECT;
+    let draft = model_plugin(&store)?;
+    let config = connection_config("shared", "Model", "original");
+    store.configure_provider(project, config.clone())?;
+    approve(&store, project, &draft)?;
+    // Emulate a connection modified on an older build without revocation.
+    store.access(|db| {
+        db.execute(
+            "UPDATE resources SET data=json_set(data,'$.model','changed')
+            WHERE kind='llm-connections' AND id='shared'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    drop(store);
+    let store = Store::open(&path)?;
+    store.configure_provider(project, config)?;
+    assert!(normalize(&store, project, &draft).is_err());
+    Ok(())
+}
+
+#[test]
+fn connection_overrides_revoke_only_the_projects_that_lose_the_approved_provider() -> Result<()> {
+    let store = Store::memory()?;
+    let project = DEFAULT_PROJECT;
+    let other = store.create_project("Other")?.id;
+    let draft = model_plugin(&store)?;
+    let org = connection_config("org", "Shared", "first");
+    store.configure_provider_for(project, ORGANIZATION_CONNECTIONS, org.clone())?;
+    let inherited = approve(&store, project, &draft)?;
+    let unaffected = approve(&store, &other, &draft)?;
+
+    // A different ID with the same name hides this project's inherited connection.
+    store.configure_provider(project, connection_config("local", "Shared", "first"))?;
+    store.remove_provider(project, "local")?;
+    assert!(store.access(|db| inherited.current(db, project)).is_err());
+    assert!(normalize(&store, project, &draft).is_err());
+    store.access(|db| unaffected.current(db, &other))?;
+
+    // Organization edits through generic workspace CRUD must leave the
+    // project-owned provider with the very same ID and name alone.
+    store.configure_provider(project, org.clone())?;
+    let local = approve(&store, project, &draft)?;
+    store.put_resource(
+        project,
+        ORGANIZATION_CONNECTIONS,
+        json!({"id":"org","model":"second"}),
+    )?;
+    store.put_resource(project, ORGANIZATION_CONNECTIONS, org.clone())?;
+    store.access(|db| local.current(db, project))?;
+    assert!(store.access(|db| unaffected.current(db, &other)).is_err());
+    let restored = approve(&store, &other, &draft)?;
+    assert!(store.delete_resource(project, ORGANIZATION_CONNECTIONS, "org")?);
+    store.configure_provider_for(project, ORGANIZATION_CONNECTIONS, org)?;
+    store.access(|db| local.current(db, project))?;
+    assert!(store.access(|db| restored.current(db, &other)).is_err());
+    Ok(())
 }
 
 #[test]
