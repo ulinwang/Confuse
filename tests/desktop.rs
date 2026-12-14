@@ -14,6 +14,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "desktop/plugin_deleted_source.rs"]
+mod plugin_deleted_source;
 #[path = "desktop/plugin_model.rs"]
 mod plugin_model;
 #[path = "desktop/plugin_offline.rs"]

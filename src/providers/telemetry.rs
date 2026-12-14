@@ -4,8 +4,30 @@ use crate::{
     store::Store,
 };
 use anyhow::Result;
+use rusqlite::{Transaction, params};
 use serde_json::Value;
 use uuid::Uuid;
+
+fn completion_span(trace: &str) -> String {
+    stable_id(&[trace, "completion"], 8)
+}
+
+// A provider may finish successfully before its caller rejects the result.
+// Update only the original completion, retaining its usage, pricing and output.
+// An execution trace that was itself deleted must stay deleted.
+pub(crate) fn reject_completion(
+    tx: &Transaction<'_>,
+    project: &str,
+    trace: &str,
+    reason: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE observations SET data=json_set(data,'$.level','ERROR','$.status_message',?4)
+         WHERE project=?1 AND trace=?2 AND id=?3 AND json_extract(data,'$.level')='DEFAULT'",
+        params![project, trace, completion_span(trace), reason],
+    )?;
+    Ok(())
+}
 
 pub fn record_completion(store: &Store, project: &str, record: Completion) -> Result<String> {
     let entry = prepare_completion(store, project, record)?;
@@ -21,7 +43,7 @@ pub(crate) fn prepare_completion(
     record: Completion,
 ) -> Result<Record> {
     let id = stable_id(&[&Uuid::new_v4().to_string()], 16);
-    let span = stable_id(&[&id, "completion"], 8);
+    let span = completion_span(&id);
     let end = now_ns();
     let trace = Trace {
         id: id.clone(),

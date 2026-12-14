@@ -20,6 +20,16 @@ use uuid::Uuid;
 
 const RUNS: &str = "evaluation-runs";
 
+fn sync_execution_error(tx: &Transaction<'_>, project: &str, result: &Value) -> Result<()> {
+    if result["success"] == false
+        && let Some(trace) = result["executionTraceId"].as_str()
+        && let Some(reason) = result["error"].as_str()
+    {
+        crate::providers::reject_completion(tx, project, trace, reason)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<Value> {
     let start = Instant::now();
     let definition = registry::normalize(store, project, &input["definition"])?;
@@ -61,6 +71,7 @@ pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<
                 "evaluatorVersionId":result["evaluatorVersionId"], "targetTraceId":trace.id
             });
         }
+        sync_execution_error(tx, project, &result)?;
         if let (Some(evaluator), Some(execution)) = (evaluator, result["executionTraceId"].as_str())
             && (Uuid::parse_str(evaluator).is_ok() || saved.is_some())
         {
@@ -190,6 +201,8 @@ impl Run<'_> {
                 Store::put_score_on(tx, project, score)?;
             }
         }
+        // Includes the second commit after a score write rolled the first one back.
+        sync_execution_error(tx, project, &row)?;
         row["status"] = json!(if row["success"] == true {
             "COMPLETED"
         } else {
@@ -547,6 +560,13 @@ mod tests {
         let failed = store.resources(project, RUNS)?;
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0]["success"], false);
+        let execution = required(&failed[0], "executionTraceId")?;
+        let (observations, _) = store.observations(project, Some(execution), None, 10, 0)?;
+        assert_eq!(observations[0].level, "ERROR");
+        assert_eq!(
+            observations[0].status_message.as_deref(),
+            failed[0]["error"].as_str()
+        );
         assert_eq!(store.scores(project, Some("t"), None, 10, 0)?.1, 0);
         store.access(|conn| Ok(conn.execute_batch("DROP TRIGGER reject_label")?))?;
         for _ in 0..2 {

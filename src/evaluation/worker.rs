@@ -446,6 +446,19 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0]["status"], "FAILED");
         assert!(runs[0]["error"].as_str().unwrap().contains("disabled"));
+        let events = crate::observability::projections::event_rows(
+            &store,
+            project,
+            &rule_query(&rule["id"]),
+        )?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["traceId"], runs[0]["executionTraceId"]);
+        assert_eq!(events[0]["level"], "ERROR");
+        assert_eq!(events[0]["statusMessage"], runs[0]["error"]);
+        assert_eq!(
+            store.observation(project, "first")?.unwrap().status_message,
+            None
+        );
 
         // Simulate revocation while waiting for provider credentials after claim.
         let saved = catalog::get(&store, project, &evaluator)?;
