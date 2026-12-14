@@ -144,6 +144,7 @@ impl Run<'_> {
         if row["success"] == true
             && let Err(error) = job
                 .ensure_current(tx, project)
+                .and_then(|_| registry::ensure_target(tx, project, sample))
                 .and_then(|_| registry::check_result(tx, project, self.definition, result))
         {
             row["success"] = json!(false);
@@ -416,7 +417,70 @@ pub(crate) fn summaries(store: &Store, project: &str, input: &Value) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::DEFAULT_PROJECT;
+    use crate::{
+        model::{Observation, Record, Trace},
+        store::DEFAULT_PROJECT,
+    };
+
+    fn put_target(store: &Store, project: &str, trace: &str, span: &str) -> Result<()> {
+        store.ingest(
+            project,
+            &[Record {
+                trace: Trace {
+                    id: trace.into(),
+                    ..Default::default()
+                },
+                observation: Some(Observation {
+                    id: span.into(),
+                    trace_id: trace.into(),
+                    ..Default::default()
+                }),
+                root: true,
+            }],
+        )
+    }
+
+    #[test]
+    fn backfill_discards_scores_when_only_the_original_observation_is_deleted() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        let other = store.create_project("Other")?;
+        put_target(&store, project, "t", "s")?;
+        put_target(&store, project, "t", "sibling")?;
+        put_target(&store, project, "other", "s")?;
+        put_target(&store, &other.id, "t", "s")?;
+        let sample = json!({"traceId":"t","id":"s"});
+        let run = Run {
+            evaluator: "code",
+            rule: "batch",
+            target: "target",
+            definition: &json!({"type":"CODE"}),
+        };
+        store.transaction(|tx| {
+            registry::ensure_target(tx, project, &sample)?;
+            tx.execute(
+                "DELETE FROM observations WHERE project=?1 AND trace='t' AND id='s'",
+                [project],
+            )?;
+            run.persist(
+                tx,
+                project,
+                &json!({}),
+                &sample,
+                &json!({"success":true,"scores":[{"name":"Quality","value":1}]}),
+                Job::Backfill(&json!({"id":"batch"})),
+            )
+        })?;
+        let saved = store.resource(project, RUNS, &run.id())?.unwrap();
+        assert_eq!(saved["status"], "FAILED");
+        assert_eq!(saved["success"], false);
+        assert_eq!(
+            saved["error"],
+            "Evaluation target trace or observation no longer exists"
+        );
+        assert_eq!(store.scores(project, None, None, 10, 0)?.1, 0);
+        Ok(())
+    }
 
     #[test]
     fn interrupted_paid_request_is_never_resent_for_the_same_target() -> Result<()> {
@@ -463,6 +527,7 @@ mod tests {
         )?;
         let sample = json!({"traceId":"t","id":"s","input":"in","output":"out",
             "experimentId":"exp","experimentItemExpectedOutput":"out"});
+        put_target(&store, project, "t", "s")?;
         let assignment = json!({"evaluatorId":id});
         store.access(|conn| {
             Ok(conn.execute_batch(

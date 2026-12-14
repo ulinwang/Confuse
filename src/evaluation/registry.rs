@@ -9,7 +9,7 @@ use crate::{
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 
@@ -113,6 +113,28 @@ pub(super) fn check(conn: &Connection, project: &str, definition: &Value) -> Res
     (resolve(definition)?.check)(conn, project, definition)
 }
 
+// A worker holds a snapshot of the sample while the provider runs. Observation
+// IDs alone are not unique across traces or projects.
+pub(super) fn ensure_target(conn: &Connection, project: &str, sample: &Value) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM observations o JOIN traces t ON t.project=o.project AND t.id=o.trace
+            WHERE o.project=?1 AND o.trace=?2 AND o.id=?3
+        )",
+        params![
+            project,
+            required(sample, "traceId")?,
+            required(sample, "id")?
+        ],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        exists,
+        "Evaluation target trace or observation no longer exists"
+    );
+    Ok(())
+}
+
 // Authorizations may be revoked and reissued between running the provider
 // and committing its results. A replacement grant cannot publish old scores.
 pub(super) fn check_result(
@@ -166,7 +188,13 @@ pub(super) async fn evaluate(
         definition,
         sample,
         mapping,
-        before_send: &|db| job.map_or(Ok(()), |job| job.ensure_current(db, project)),
+        before_send: &|db| {
+            if let Some(job) = job {
+                job.ensure_current(db, project)?;
+                ensure_target(db, project, sample)?;
+            }
+            Ok(())
+        },
     })
     .await;
     // Resolution, mapping and transport errors may precede the provider's own
