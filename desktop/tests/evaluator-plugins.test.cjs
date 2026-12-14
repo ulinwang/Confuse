@@ -82,6 +82,33 @@ test("same-model connections, endpoints and authorization generations have disti
   assert.notEqual(initial, access({ ...grant, generation: "reissued" }));
 });
 
+test("the default test selector skips plugin executions and picks the latest business sample",
+  { skip: !existsSync(path.join(staged, "constants/experimentAndEvalFilters.ts")) }, async () => {
+    const shared = asModule(`
+      export const LangfuseInternalTraceEnvironment = { CodeEval: "langfuse-code-eval", LLMJudge: "langfuse-llm-as-a-judge" };
+      export const PUBLIC_INTERNAL_EVAL_ENVIRONMENTS = [];
+    `);
+    const constants = asModule(read(staged, "constants/experimentAndEvalFilters.ts").replace("@langfuse/shared", shared));
+    const components = "components/Evaluators/Testing/components/";
+    const filters = read(staged, components + "SampleObservationSelectorBase/fns/buildSampleQueryFilters.ts")
+      .replace("@/src/features/evals/v2/constants/experimentAndEvalFilters", constants);
+    const { buildSampleQueryFilters, removeInternalEvaluationEnvironmentOptions } = await import(asModule(filters));
+    const selector = read(staged, components + "EvaluatorSampleObservationSelector/EvaluatorSampleObservationSelector.tsx");
+    const { resolveSelection } = await import(asModule(selector.slice(
+      selector.indexOf("export const resolveSelection"), selector.indexOf("export function EvaluatorSampleObservationSelector"),
+    )));
+    const samples = [
+      { id: "plugin", environment: "confuse-plugin-eval" },
+      { id: "judge", environment: "langfuse-llm-as-a-judge" },
+      { id: "sdk", environment: "production" },
+    ];
+    const exclude = buildSampleQueryFilters([]).find((f) => f.column === "environment" && f.operator === "none of");
+    const visible = samples.filter((row) => !exclude.value.includes(row.environment));
+    assert.equal(resolveSelection(visible, null).id, "sdk");
+    const options = samples.map(({ environment }) => ({ value: environment }));
+    assert.deepEqual(removeInternalEvaluationEnvironmentOptions({ environment: options }).environment, [{ value: "production" }]);
+  });
+
 test("View traces preserves the rule and root filters and includes plugin runs alongside built-ins",
   { skip: !existsSync(path.join(staged, "fns/rules/ruleExecutionsUrl.ts")) }, async () => {
     const source = read(staged, "fns/rules/ruleExecutionsUrl.ts");
