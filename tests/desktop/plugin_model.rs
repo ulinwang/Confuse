@@ -26,6 +26,96 @@ fn send(app: &mut Desktop, channel: &str, payload: &Value) -> u64 {
     app.id
 }
 
+const ALTERNATE_RUBRIC: &str = "Check every citation in the response.";
+
+fn check_preview_costs(app: &mut Desktop, store: &Store, definition: &Value) {
+    let project = DEFAULT_PROJECT;
+    let evaluator = uuid::Uuid::new_v4().to_string();
+    let rpc = |app: &mut Desktop, procedure: &str, mut input: Value| {
+        input["projectId"] = json!(project);
+        input["evaluatorId"] = json!(evaluator);
+        let reply = app.request(
+            "langfuse.request",
+            json!({"procedure":procedure,"input":input}),
+        );
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["data"].clone()
+    };
+    let quote = |app: &mut Desktop| {
+        let estimates = rpc(
+            app,
+            "evalsV2.activationCostEstimates",
+            json!({"evaluatorIds":[evaluator],"sampling":1,"knownTestRunCostUsd":99}),
+        );
+        assert_eq!(estimates[0]["matchingObservations"], 1);
+        assert_eq!(
+            estimates[0]["estimatedCostUsd"],
+            estimates[0]["testRunCostUsd"]
+        );
+        estimates[0]["testRunCostUsd"].clone()
+    };
+    let test = |app: &mut Desktop, draft: &Value| {
+        let result = rpc(
+            app,
+            "evalsV2.test",
+            json!({
+                "definition":draft,"traceId":"source","observationId":"span"
+            }),
+        );
+        assert_eq!(result["success"], true, "{result}");
+        assert!(result["estimatedCostUsd"].is_number());
+        result["estimatedCostUsd"].clone()
+    };
+
+    // A preview made before creation has no version ID. Omitting the default
+    // config and saving it explicitly describe the same plugin execution.
+    let mut draft = definition.clone();
+    draft["config"] = json!({});
+    let original = test(app, &draft);
+    let saved = json!({"name":"Preview costs","definition":definition});
+    rpc(app, "evalsV2.create", saved.clone());
+    assert_eq!(quote(app), original);
+    draft["config"] = json!({"rubric":ALTERNATE_RUBRIC});
+    let alternative = test(app, &draft);
+    assert_ne!(alternative, original);
+    assert_eq!(
+        quote(app),
+        original,
+        "a different draft must not override the saved quote"
+    );
+    let mut changed = saved.clone();
+    changed["definition"]["config"] = json!({"rubric":"Untested rubric"});
+    rpc(app, "evalsV2.update", changed);
+    assert!(quote(app).is_null());
+    rpc(app, "evalsV2.update", saved);
+    assert_eq!(quote(app), original);
+
+    // Neither automatic runs nor failed or pre-digest previews are estimates.
+    let mut row = store
+        .resources(project, "evaluation-runs")
+        .unwrap()
+        .into_iter()
+        .find(|row| row["evaluatorId"] == evaluator && row["estimatedCostUsd"] == original)
+        .unwrap();
+    assert!(row["evaluatorVersionId"].is_null());
+    assert!(row["definitionDigest"].is_string());
+    assert!(row.get("config").is_none());
+    for (rule, success) in [("live", true), ("test", false), ("test", true)] {
+        row["ruleId"] = json!(rule);
+        row["success"] = json!(success);
+        if rule == "test" && success {
+            store
+                .delete_resource(project, "evaluation-runs", row["id"].as_str().unwrap())
+                .unwrap();
+            row.as_object_mut().unwrap().remove("definitionDigest");
+        }
+        store
+            .put_resource(project, "evaluation-runs", row.clone())
+            .unwrap();
+        assert!(quote(app).is_null(), "{row}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     let data = tempdir().unwrap();
@@ -50,6 +140,8 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
         post(move |Json(body): Json<Value>| {
             let seen = seen.clone();
             async move {
+                let prompt_tokens = if body["messages"][0]["content"].as_str()
+                    .is_some_and(|prompt| prompt.contains(ALTERNATE_RUBRIC)) { 700 } else { 7 };
                 let number = {
                     let mut calls = seen.lock().unwrap();
                     calls.push(body);
@@ -60,7 +152,7 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
                 }
                 Json(json!({
                     "choices":[{"message":{"content":r#"{"score":0.8,"reasoning":"Good"}"#}}],
-                    "usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}
+                    "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":4,"total_tokens":prompt_tokens+4}
                 }))
             }
         }),
@@ -219,6 +311,7 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
         "{reauthorized}"
     );
     assert!(reauthorized["data"][0]["estimatedCostUsd"].is_null());
+    check_preview_costs(&mut app, &store, &owner["definition"]);
     set_connection("changed-model");
     assert!(app.exchange("plugins.authorize", grant(project))["error"].is_string());
     let detail = app.request(
@@ -227,7 +320,7 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     );
     assert_eq!(detail["data"]["status"], "BLOCKED");
     assert!(app.request("langfuse.request", preview)["error"].is_object());
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 4);
     assert_eq!(store.scores(project, None, None, 10, 0).unwrap().1, 0);
 
     // A changed model requires a fresh authorization and a saved version.
@@ -291,11 +384,11 @@ async fn model_plugin_requires_a_current_project_grant_and_cancels_in_flight() {
     assert_eq!(scores[0]["value"], 0.8);
     {
         let calls = requests.lock().unwrap();
-        // Two previews, one experiment generation and exactly one plugin request.
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls[3]["model"], "changed-model");
+        // Four previews, one experiment generation and exactly one plugin request.
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[5]["model"], "changed-model");
         assert!(
-            calls[3]["messages"][0]["content"]
+            calls[5]["messages"][0]["content"]
                 .as_str()
                 .unwrap()
                 .contains("Reference output")

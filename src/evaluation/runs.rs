@@ -101,6 +101,14 @@ struct Run<'a> {
     definition: &'a Value,
 }
 
+// A preview can run before a version exists. Hash the normalized definition
+// shared by preview and save, excluding version IDs and audit fields.
+fn plugin_definition_digest(definition: &Value) -> String {
+    let mut canonical = definition.clone();
+    canonical.sort_all_objects();
+    stable_id(&["plugin-definition-v1", &canonical.to_string()], 32)
+}
+
 impl Run<'_> {
     fn id(&self) -> String {
         stable_id(&[self.rule, self.evaluator, self.target], 16)
@@ -116,6 +124,9 @@ impl Run<'_> {
             row["model"] = self.definition["model"].clone();
             if let Some(generation) = result["_grantGeneration"].as_str() {
                 row["grantGeneration"] = json!(generation);
+                if self.rule == "test" && result["success"] == true {
+                    row["definitionDigest"] = json!(plugin_definition_digest(self.definition));
+                }
             }
         }
         row
@@ -370,34 +381,34 @@ pub(crate) fn activation_estimates(store: &Store, project: &str, input: &Value) 
     for (index, id) in ids.iter().enumerate() {
         let evaluator = get(store, project, id)?;
         let definition = &evaluator["definition"];
-        let plugin = definition["type"] == "PLUGIN";
         let test_cost = if !registry::uses_model(definition) {
             Some(0.0)
+        } else if definition["type"] == "PLUGIN" {
+            let digest = plugin_definition_digest(definition);
+            // Reauthorization can change pricing even for the same model.
+            store
+                .access(|db| crate::plugins::grant_generation(db, project, definition))
+                .ok()
+                .flatten()
+                .and_then(|generation| {
+                    runs.iter()
+                        .filter(|run| {
+                            run["evaluatorId"] == *id
+                                && run["ruleId"] == "test"
+                                && run["success"] == true
+                                && run["grantGeneration"] == generation
+                                && run["plugin"] == definition["plugin"]
+                                && run["model"] == definition["model"]
+                                && run["definitionDigest"] == digest
+                        })
+                        .find_map(|run| run["estimatedCostUsd"].as_f64())
+                })
         } else {
-            // The same model name can refer to a differently priced connection.
-            // Only use successful samples taken under the current grant.
-            let generation = if plugin {
-                store
-                    .access(|db| crate::plugins::grant_generation(db, project, definition))
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
             runs.iter()
                 .filter(|run| run["evaluatorId"] == *id)
-                .filter(|run| {
-                    !plugin
-                        || (generation
-                            .as_deref()
-                            .is_some_and(|token| run["grantGeneration"] == token)
-                            && run["success"] == true
-                            && run["plugin"] == definition["plugin"]
-                            && run["model"] == definition["model"])
-                })
                 .find_map(|run| run["estimatedCostUsd"].as_f64())
                 .or_else(|| {
-                    (index == 0 && !plugin)
+                    (index == 0)
                         .then(|| input["knownTestRunCostUsd"].as_f64())
                         .flatten()
                 })
