@@ -265,34 +265,6 @@ fn field_selection(field: &Value, selector: &Value) -> Result<Value> {
     })
 }
 
-fn substitute(template: &str, values: &[Value]) -> String {
-    let mut remaining = template;
-    let mut text = String::new();
-    while let Some((literal, rest)) = remaining.split_once("{{") {
-        text.push_str(literal);
-        let Some((key, tail)) = rest.split_once("}}") else {
-            text.push_str("{{");
-            remaining = rest;
-            break;
-        };
-        if let Some(item) = values.iter().find(|item| item["var"] == key.trim()) {
-            let field = &item["value"];
-            if let Some(string) = field.as_str() {
-                text.push_str(string);
-            } else {
-                text.push_str(&field.to_string());
-            }
-        } else {
-            text.push_str("{{");
-            text.push_str(key);
-            text.push_str("}}");
-        }
-        remaining = tail;
-    }
-    text.push_str(remaining);
-    text
-}
-
 fn score_value(output: &Value, raw: &Value) -> Result<Value> {
     let score = &raw["score"];
     let valid = match output["dataType"].as_str() {
@@ -358,8 +330,14 @@ pub(super) async fn run(
         let value = field_selection(parsed.as_ref().unwrap_or(field), &entry["jsonSelector"])?;
         variables.push(json!({"var":var,"value":value}));
     }
+    let lookup = |key: &str| {
+        variables
+            .iter()
+            .find(|item| item["var"] == key)
+            .map(|item| &item["value"])
+    };
     let mut messages = definition["promptMessages"].as_array().context("Evaluator has no messages")?.iter()
-        .map(|message| json!({"role":message["role"],"content":substitute(message["content"].as_str().unwrap_or_default(),&variables)}))
+        .map(|message| json!({"role":message["role"],"content":crate::prompts::substitute(message["content"].as_str().unwrap_or_default(), lookup)}))
         .collect::<Vec<_>>();
     let prompt = messages
         .iter()
