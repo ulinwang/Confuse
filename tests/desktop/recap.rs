@@ -34,6 +34,9 @@ struct Model {
     invalid_signals: AtomicBool,
     truncate_batches: AtomicBool,
     malformed: AtomicBool,
+    broken_batches: Mutex<Vec<usize>>,
+    fail_extraction_at: AtomicUsize,
+    duplicate_draft: AtomicBool,
 }
 
 impl Model {
@@ -94,6 +97,28 @@ async fn complete(
             if anthropic && model.truncate_batches.load(SeqCst) && traces.len() > 2 {
                 return truncated_response();
             }
+            if !anthropic
+                && model.truncate_batches.load(SeqCst)
+                && (batch == 1
+                    || body["max_tokens"] != 4_096
+                    || body.get("max_completion_tokens").is_some())
+            {
+                return (
+                    StatusCode::OK,
+                    Json(json!({"choices":[{"message":{"content":"{"},"finish_reason":"length"}]})),
+                );
+            }
+            if model.fail_extraction_at.load(SeqCst) == batch {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+            }
+            if model.broken_batches.lock().unwrap().contains(&batch) {
+                return (
+                    StatusCode::OK,
+                    Json(
+                        json!({"choices":[{"message":{"content":r#"{"items":[{} {}]}"#},"finish_reason":"stop"}]}),
+                    ),
+                );
+            }
             if model.malformed.swap(false, SeqCst) {
                 return (
                     StatusCode::OK,
@@ -148,7 +173,7 @@ async fn complete(
             if model.fail_composition_at.load(SeqCst) == batch {
                 return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
             }
-            json!({"items": input["groups"].as_array().unwrap().iter().map(|group| {
+            let mut items = input["groups"].as_array().unwrap().iter().map(|group| {
                 let (title, content) = if group["kind"] == "prompt" {
                     ("Launch notes", "Draft notes for {{audience}} using {{changes}}.")
                 } else {
@@ -160,7 +185,13 @@ async fn complete(
                     content.to_owned()
                 };
                 json!({"groupId":group["groupId"],"title":title,"description":"Use source evidence for release notes.","content":content})
-            }).collect::<Vec<_>>() })
+            }).collect::<Vec<_>>();
+            if model.duplicate_draft.swap(false, SeqCst) {
+                let mut duplicate = items[0].clone();
+                duplicate["content"] = json!("Conflicting draft");
+                items.push(duplicate);
+            }
+            json!({"items":items})
         }
         operation => panic!("unexpected model operation {operation}"),
     };
@@ -1511,6 +1542,153 @@ async fn recap_recomposes_after_a_draft_source_is_deleted() {
     assert_eq!(cards[0]["evidenceCount"], 2);
     assert_eq!(cards[0]["evidence"][0]["traceId"], "first");
     assert_eq!(cards[0]["evidence"][1]["traceId"], "second");
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_splits_a_broken_object_once_and_never_retries_a_single_item() {
+    for (count, broken, status, sizes) in [
+        (8, vec![1], "succeeded", vec![8, 4, 4]),
+        (8, vec![1, 2], "failed", vec![8, 4]),
+        (1, vec![1], "failed", vec![1]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, model) = setup(dir.path()).await;
+        let records = (0..count)
+            .map(|i| record(&format!("trace-{i}"), "SDK", "Summarize the report.", false))
+            .collect::<Vec<_>>();
+        store.ingest(DEFAULT_PROJECT, &records).unwrap();
+        *model.broken_batches.lock().unwrap() = broken;
+        let mut app = Desktop::launch(dir.path());
+        let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+        let state = wait_for_run(&mut app, &initial["run"]["id"], status);
+        let batches = model.batches();
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), sizes);
+        if status == "succeeded" {
+            assert_eq!(batches[1..].concat(), batches[0]);
+            assert_eq!(state["run"]["checkedTraces"], count);
+            assert_eq!(state["run"]["analyzedTraces"], count);
+        } else {
+            assert_eq!(state["run"]["error"], "invalid-response");
+        }
+        app.quit();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_keeps_valid_extractions_when_the_second_half_fails() {
+    for (broken, failed_request, error) in [
+        (vec![1, 3], 0, "invalid-response"),
+        (vec![1], 3, "request-failed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, model) = setup(dir.path()).await;
+        store
+            .ingest(DEFAULT_PROJECT, &launch_note_traces())
+            .unwrap();
+        *model.broken_batches.lock().unwrap() = broken;
+        model.fail_extraction_at.store(failed_request, SeqCst);
+        let mut app = Desktop::launch(dir.path());
+        let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+        let failed = wait_for_run(&mut app, &initial["run"]["id"], "failed");
+        assert_eq!(failed["run"]["error"], error);
+        assert_eq!(failed["run"]["checkedTraces"], 1);
+        assert_eq!(model.compositions.load(SeqCst), 0);
+        assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+
+        let retry = app.request("recap.run", json!({}));
+        let done = wait_for_run(&mut app, &retry["id"], "succeeded");
+        assert_eq!(done["run"]["analyzedTraces"], 1);
+        assert_eq!(done["run"]["cardsCreated"], 2);
+        assert_eq!(
+            &model.batches()[1..],
+            &[["agent-a"], ["agent-b"], ["agent-b"]]
+        );
+        app.quit();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_discards_partial_extractions_if_the_connection_changed_during_a_failed_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    store
+        .ingest(DEFAULT_PROJECT, &launch_note_traces())
+        .unwrap();
+    *model.broken_batches.lock().unwrap() = vec![1];
+    model.pause_at.store(3, SeqCst);
+    model.fail_extraction_at.store(3, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    model.wait_until_paused();
+    // Change the connection from a separate Store to exercise the transaction's
+    // recheck even when the desktop worker receives no cancellation signal.
+    add_connection(
+        &store,
+        DEFAULT_PROJECT,
+        CONNECTION,
+        "Fixture",
+        "replacement",
+    );
+    model.pause_at.store(0, SeqCst);
+    let failed = wait_for_run(&mut app, &initial["run"]["id"], "failed");
+    assert_eq!(failed["run"]["error"], "connection-changed");
+    assert_eq!(failed["run"]["checkedTraces"], 0);
+
+    add_connection(&store, DEFAULT_PROJECT, CONNECTION, "Fixture", "fixture");
+    let retry = app.request("recap.run", json!({}));
+    let done = wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(done["run"]["analyzedTraces"], 2);
+    assert_eq!(model.batches()[3], ["agent-a", "agent-b"]);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_rejects_duplicate_drafts_without_repeating_extraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    store
+        .ingest(DEFAULT_PROJECT, &launch_note_traces())
+        .unwrap();
+    model.duplicate_draft.store(true, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let failed = wait_for_run(&mut app, &initial["run"]["id"], "failed");
+    assert_eq!(failed["run"]["error"], "invalid-response");
+    assert_eq!(model.compositions.load(SeqCst), 1);
+    assert!(list(&mut app, DEFAULT_PROJECT, "pending").is_empty());
+
+    let retry = app.request("recap.run", json!({}));
+    let done = wait_for_run(&mut app, &retry["id"], "succeeded");
+    assert_eq!(done["run"]["cardsCreated"], 2);
+    assert_eq!(model.batches().len(), 1);
+    assert_eq!(model.compositions.load(SeqCst), 2);
+    app.quit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recap_retries_a_truncated_deepseek_item_with_max_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, model) = setup(dir.path()).await;
+    add_connection(
+        &store,
+        DEFAULT_PROJECT,
+        CONNECTION,
+        "Fixture",
+        "deepseek-flash",
+    );
+    store
+        .ingest(
+            DEFAULT_PROJECT,
+            &[record("first", "SDK", "Summarize the report.", false)],
+        )
+        .unwrap();
+    model.truncate_batches.store(true, SeqCst);
+    let mut app = Desktop::launch(dir.path());
+    let initial = app.request("recap.configure", json!({"providerId":CONNECTION}));
+    let done = wait_for_run(&mut app, &initial["run"]["id"], "succeeded");
+    assert_eq!(done["run"]["analyzedTraces"], 1);
+    assert_eq!(model.batches(), [["first"], ["first"]]);
     app.quit();
 }
 
