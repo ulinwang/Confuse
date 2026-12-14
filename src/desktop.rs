@@ -1,3 +1,4 @@
+use crate::shared::required;
 use crate::{
     agents::{Agent, Collector, Discovery, Selection},
     api::Server,
@@ -12,11 +13,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     env,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -57,48 +53,10 @@ async fn serve(
     let harbor = crate::harbor::Harbor::open(store.clone(), data, home.clone())?;
     let mut service = Desktop::open(store.clone(), home).await?;
     harbor.recover();
+    let mut tests = tokio::task::JoinSet::new();
     let mut harbor_requests = tokio::task::JoinSet::new();
     let stream_store = store.clone();
-    let topic_task = tokio::spawn(crate::topics::worker(store.clone()));
-    let recap_task = tokio::spawn(crate::recap::worker(store.clone()));
-    let workspace_task = tokio::spawn(crate::workspace::worker(store.clone()));
-    let evaluation_task = tokio::spawn(crate::langfuse::evaluation_rules::worker(store.clone()));
-    let export_task = tokio::spawn(crate::langfuse::batch_exports::worker(store.clone()));
-    let stopping = Arc::new(AtomicBool::new(false));
-    let connection_task = {
-        let store = store.clone();
-        let stopping = stopping.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let store = store.clone();
-                let stopping = stopping.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    Collector::new(store).prepare_queued_connections(&stopping)
-                })
-                .await;
-            }
-        })
-    };
-    let collector_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let store = store.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let collector = Collector::new(store.clone());
-                if let Ok(projects) = store.projects() {
-                    for project in projects {
-                        let _ = collector.update(&project.id);
-                    }
-                }
-            })
-            .await;
-        }
-    });
+    let workers = crate::jobs::Workers::start(store);
 
     let mut requests = BufReader::new(tokio::io::stdin()).lines();
     let mut streams: HashMap<u64, JoinHandle<()>> = HashMap::new();
@@ -131,13 +89,34 @@ async fn serve(
             }
             streams.insert(
                 request.id,
-                tokio::spawn(crate::langfuse::playground::run(
+                tokio::spawn(crate::playground::run(
                     stream_store.clone(),
                     request.id,
                     request.payload,
                     outbound.clone(),
                 )),
             );
+            continue;
+        }
+        // Testing a provider may wait on model I/O. Keep project deletion,
+        // plugin revocation and shutdown responsive while it runs.
+        if request.channel == "langfuse.request" && request.payload["procedure"] == "evalsV2.test" {
+            while tests.try_join_next().is_some() {}
+            if tests.len() >= 4 {
+                let _ = outbound
+                    .send(json!({"id":request.id,"error":"Too many evaluator tests"}))
+                    .await;
+                continue;
+            }
+            let store = stream_store.clone();
+            let out = outbound.clone();
+            tests.spawn(async move {
+                let reply = match crate::langfuse::request(&store, &request.payload).await {
+                    Ok(result) => json!({"id":request.id,"result":result}),
+                    Err(e) => json!({"id":request.id,"error":e.to_string()}),
+                };
+                let _ = out.send(reply).await;
+            });
             continue;
         }
         if request.channel.starts_with("harbor.") {
@@ -187,22 +166,17 @@ async fn serve(
             break;
         }
     }
+    // Harbor may need its full grace period. Stop issuing model calls as soon
+    // as the desktop requests shutdown, before waiting for sandbox cleanup.
+    for (_, stream) in streams {
+        stream.abort();
+    }
+    tokio::join!(workers.shutdown(), tests.shutdown());
     harbor.shutdown().await;
     harbor_requests.shutdown().await;
     if let Ok(Some(cleanup)) = harbor.discard_all_previews() {
         let _ = cleanup.await;
     }
-    for (_, stream) in streams {
-        stream.abort();
-    }
-    stopping.store(true, Ordering::Relaxed);
-    connection_task.abort();
-    collector_task.abort();
-    topic_task.abort();
-    recap_task.abort();
-    workspace_task.abort();
-    evaluation_task.abort();
-    export_task.abort();
     if let Some(server) = service.server.take() {
         server.stop().await;
     }
@@ -250,6 +224,9 @@ impl Desktop {
 
     async fn handle(&mut self, channel: &str, payload: &Value) -> Result<Value> {
         match channel {
+            op if op.starts_with("plugins.") => {
+                return crate::plugins::handle(&self.store, op, payload);
+            }
             "langfuse.session" => return crate::langfuse::session(&self.store),
             "langfuse.media-port" => {
                 return Ok(json!(
@@ -423,13 +400,6 @@ impl Desktop {
     }
 }
 
-pub(crate) fn required<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .with_context(|| format!("{field} is required"))
-}
 fn offset(value: &Value) -> usize {
     value["offset"]
         .as_u64()

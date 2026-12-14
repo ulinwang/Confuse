@@ -11,6 +11,11 @@ use std::{
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next();
+    match command.as_deref() {
+        Some("plugin-worker") => return confuse::plugins::worker(),
+        Some("plugin") => return confuse::plugins::cli(&args.collect::<Vec<_>>()),
+        _ => {}
+    }
     let override_root = args.next().map(PathBuf::from);
     let data_dir = data_dir(override_root)?;
     match command.as_deref() {
@@ -45,7 +50,9 @@ fn main() -> Result<()> {
                 anyhow::Ok(())
             })?;
         }
-        _ => bail!("Usage: confuse serve [data-dir] | confuse key [data-dir]"),
+        _ => bail!(
+            "Usage: confuse serve [data-dir] | confuse key [data-dir] | confuse plugin pack <directory> <file.confuse-plugin> | confuse plugin validate <file>"
+        ),
     }
     Ok(())
 }

@@ -8,6 +8,14 @@ Confuse reuses and adapts the MIT-licensed Next.js frontend from Langfuse v4.88.
 
 The build excludes Langfuse Enterprise Edition source directories. The installed app ships the original Langfuse license with the bundled workspace and includes the Confuse license with the upstream copyright attribution to ClickHouse, Inc. [Confuse license](LICENSE) · [Upstream license](https://github.com/langfuse/langfuse/blob/9eea2e60a1222936d78a28a0f0b2cafe690fc2a5/LICENSE)
 
+The [backend architecture review](docs/backend-architecture.md) compares the responsibilities of the original Langfuse modules with Confuse. The [procedure inventory](docs/procedure-owners.tsv) maps each desktop operation to its owning module. Run `node scripts/check-procedures.mjs` to check it.
+
+## Evaluator plugins
+
+Open **Evaluators → Plugins** to install a local `.confuse-plugin` file and enable it in the current project. Choose **New evaluator → Plugin** to configure and test it. Offline evaluators run locally. Model-assisted evaluators need explicit project authorization and can send one prompt per sample to the approved connection. Check the package source and data it can send before enabling automatic evaluation.
+
+The [plugin guide](docs/evaluator-plugins.md) covers the package format, limits, version history and recovery. Try the [offline comparison](examples/plugins/exact-match) and [model-assisted review](examples/plugins/semantic-review) examples.
+
 ## Install
 
 Find `Confuse-<version>-arm64.dmg` in the release assets. Mount it and drag **Confuse** into Applications. Open `Install.txt` in the DMG for first-launch instructions if macOS blocks the app. [GitHub Releases](https://github.com/ulinwang/Confuse/releases)

@@ -130,7 +130,7 @@ async fn handle(State(store): State<Store>, request: Request) -> ApiResult<Respo
         .and_then(|value| value.split_once("/v1/"))
         && matches!(format, "openai" | "anthropic")
     {
-        return crate::providers::gateway(&store, method, format, route, &parts.headers, body)
+        return crate::gateway::http::gateway(&store, method, format, route, &parts.headers, body)
             .await;
     }
     if let Some(grant) = path.strip_prefix("/media-object/") {
@@ -140,7 +140,7 @@ async fn handle(State(store): State<Store>, request: Request) -> ApiResult<Respo
     if method == Method::GET
         && let Some(grant) = path.strip_prefix("/batch-export/")
     {
-        return crate::langfuse::batch_exports::download(&store, grant).await;
+        return crate::exports::http::download(&store, grant).await;
     }
     let path = path
         .strip_prefix("/api/public/")

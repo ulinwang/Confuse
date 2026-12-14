@@ -1,115 +1,30 @@
 use crate::{
-    desktop::required,
-    model::{iso, now_ns, parse_time},
+    annotation, batch_actions, comments, dashboard, datasets, experiments,
+    exports as batch_exports, gateway,
+    gateway::connections as gateway_connections,
+    media::{media_by_id, trace_media},
+    model::parse_time,
+    monitors,
+    observability::{session_views, sessions, tracing, users, views},
+    playground, projects,
+    providers::pricing as model_pricing,
+    scores,
+    scores::analytics as score_analytics,
+    shared::{LOCAL_ORGANIZATION, ProcedureError, fail, required},
     store::Store,
+    topics::maps as topic_maps,
 };
-use anyhow::{Result, anyhow, bail};
-use rusqlite::params;
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::{fmt, sync::LazyLock};
-
-mod annotation;
-mod batch_actions;
-pub(crate) mod batch_exports;
-mod code_evaluator;
-mod comments;
-mod dashboard;
-mod dataset_batch;
-pub(crate) mod dataset_history;
-pub(crate) mod dataset_media;
-mod datasets;
-pub(crate) mod evaluation_rules;
+use std::sync::LazyLock;
+mod evaluation_rules;
 mod evaluators;
-mod experiment_items;
-pub(crate) mod gateway;
-pub(crate) mod gateway_budgets;
-pub(crate) mod gateway_connections;
 mod legacy_evaluators;
-pub(crate) mod model_pricing;
-pub(crate) mod monitors;
-pub(crate) mod playground;
-mod projects;
-mod prompt_metrics;
-mod score_analytics;
-mod scores;
-mod session_views;
-pub(crate) mod topic_maps;
-pub(crate) mod topic_setup;
-mod tracing;
-mod users;
-mod versioned;
-mod views;
-
-const LOCAL_ORGANIZATION: &str = "local";
+pub(crate) use crate::projects::session;
 static PROCEDURES: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../desktop/next/procedures.json"))
         .expect("valid Langfuse procedure manifest")
 });
-
-#[derive(Debug)]
-struct ProcedureError {
-    code: &'static str,
-    message: String,
-}
-
-impl fmt::Display for ProcedureError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ProcedureError {}
-
-fn fail(code: &'static str, message: impl Into<String>) -> anyhow::Error {
-    ProcedureError {
-        code,
-        message: message.into(),
-    }
-    .into()
-}
-
-pub(crate) fn session(store: &Store) -> Result<Value> {
-    let projects = store.access(|conn| {
-        let mut statement = conn.prepare(
-            "SELECT id,name,created_ns,EXISTS(SELECT 1 FROM traces WHERE project=projects.id)
-             FROM projects ORDER BY created_ns,id",
-        )?;
-        Ok(statement
-            .query_map([], |row| {
-                Ok(json!({
-                    "id": row.get::<_, String>(0)?,
-                    "name": row.get::<_, String>(1)?,
-                    "createdAt": iso(row.get(2)?),
-                    "hasTraces": row.get::<_, bool>(3)?,
-                    "metadata": {}, "deletedAt": null, "retentionDays": null,
-                    "forceV3Experience": false, "traceEvalsEnabled": true, "scoreEditsDisabled": false,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    })?;
-    let last_project = store.access(|conn| {
-        use rusqlite::OptionalExtension;
-        Ok(conn
-            .query_row(
-                "SELECT projects.id FROM projects JOIN settings ON settings.value=projects.id
-             WHERE settings.key='last-visited-project'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?)
-    })?;
-    let display_name = store.access(|conn| {
-        use rusqlite::OptionalExtension;
-        Ok(conn
-            .query_row(
-                "SELECT value FROM settings WHERE key='account-display-name'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?)
-    })?;
-    Ok(json!({ "projects": projects, "lastProjectId": last_project, "displayName": display_name }))
-}
 
 pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
     let name = required(payload, "procedure")?;
@@ -147,7 +62,7 @@ pub(crate) async fn request(store: &Store, payload: &Value) -> Result<Value> {
                 users::bigint_fields(name, &data)
             };
             let decimals = if matches!(name, "sessions.metrics" | "sessions.metricsFromEvents") {
-                tracing::serialize_session_costs(&mut data)
+                sessions::serialize_session_costs(&mut data)
             } else {
                 Vec::new()
             };
@@ -201,18 +116,11 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "public.tracingSearchConfig" => json!({ "legacyTracingIoSearchEnabled": true }),
         "public.markdownRenderConfig" => json!({ "characterLimit": 200_000 }),
         "public.checkUpdate" => Value::Null,
-        "userAccount.updateDisplayName" => {
-            let name = required(input, "name")?.trim();
-            if name.is_empty() || name.chars().count() > 100 || name.contains(['<', '>', '\0']) {
-                return Err(fail("BAD_REQUEST", "Invalid display name"));
-            }
-            store.access(|conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO settings(key,value) VALUES('account-display-name',?1)",
-                    [name],
-                )?;
-                Ok(Value::Null)
-            })?
+        _ if name.starts_with("projects.")
+            || name.starts_with("projectApiKeys.")
+            || name == "userAccount.updateDisplayName" =>
+        {
+            projects::request(store, project, name, input).await?
         }
         "backgroundMigrations.status" => json!({ "status": "FINISHED" }),
         "evals.codeEvalCapabilities" => {
@@ -221,7 +129,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         "evals.globalJobConfigs" => json!(evaluation_rules::MAX_BACKFILL_ITEMS),
         _ if name.starts_with("evals.") => legacy_evaluators::request(store, project, name, input)?,
         "batchAction.runEvaluation.create" => evaluation_rules::queue_batch(store, project, input)?,
-        "batchAction.addToDataset.create" => dataset_batch::queue(store, project, input)?,
+        "batchAction.addToDataset.create" => datasets::batch::queue(store, project, input)?,
         "batchAction.all" | "batchAction.byId" | "table.getIsBatchActionInProgress" => {
             batch_actions::request(store, project, name, input)?
         }
@@ -252,7 +160,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
             0
         }),
         _ if name.starts_with("monitors.") => monitors::request(store, project, name, input)?,
-        "scores.getScoreColumns" => dashboard::score_columns(store, project, input)?,
+        "scores.getScoreColumns" => scores::score_columns(store, project, input)?,
         _ if name.starts_with("scoreAnalytics.") => {
             score_analytics::request(store, project, name, input)?
         }
@@ -270,7 +178,7 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
             annotation::request(store, project, name, input)?
         }
         _ if name.starts_with("llmApiKey.") || name.starts_with("organizationLlmApiKey.") => {
-            playground::connection(store, project, name, input).await?
+            crate::providers::connections::connection(store, project, name, input).await?
         }
         _ if name.starts_with("llmSchemas.") || name.starts_with("llmTools.") => {
             playground::saved_configuration(store, project, name, input)?
@@ -278,116 +186,30 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         _ if name.starts_with("models.") || name.starts_with("organizationModels.") => {
             model_pricing::request(store, project, name, input)?
         }
-        "projects.create" => json!(store.create_project(project_name(input, "name")?)?),
-        "projects.deletionProtection" => projects::deletion_protection(store, project)?,
-        "projects.delete" => projects::delete(store, project).await?,
-        "projects.visit" => {
-            store.access(|conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO settings(key,value) VALUES('last-visited-project',?1)",
-                    [project],
-                )?;
-                Ok(())
-            })?;
-            Value::Null
-        }
-        "projects.update" => {
-            let name = project_name(input, "newName")?;
-            store.transaction(|tx| {
-                let duplicate = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id<>?1 AND name=?2)",
-                    params![project, name],
-                    |r| r.get::<_, bool>(0),
-                )?;
-                if duplicate {
-                    return Err(fail("CONFLICT", "A project with this name already exists"));
-                }
-                tx.execute(
-                    "UPDATE projects SET name=?2 WHERE id=?1",
-                    params![project, name],
-                )?;
-                Ok(json!(true))
-            })?
-        }
-        "projects.environmentFilterOptions" => {
-            let from = input.get("fromTimestamp").and_then(parse_time);
-            store.access(|conn| {
-                let mut query = conn.prepare(
-                    "SELECT 'default' AS environment UNION
-                     SELECT json_extract(data,'$.environment') FROM traces
-                         WHERE project=?1 AND (?2 IS NULL OR start_ns>=?2)
-                     UNION SELECT json_extract(data,'$.environment') FROM scores
-                         WHERE project=?1 AND (?2 IS NULL OR created_ns>=?2)
-                     ORDER BY environment",
-                )?;
-                let rows = query
-                    .query_map(params![project, from], |row| {
-                        row.get::<_, Option<String>>(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!(
-                    rows.into_iter()
-                        .flatten()
-                        .filter(|s| !s.is_empty())
-                        .map(|environment| json!({ "environment": environment }))
-                        .collect::<Vec<_>>()
-                ))
-            })?
-        }
-        "projectApiKeys.byProjectId" => json!(
-            store
-                .keys(project)?
-                .into_iter()
-                .filter(|key| key["kind"] == "sdk")
-                .collect::<Vec<_>>()
-        ),
-        "projectApiKeys.create" => {
-            if !input["role"].is_null() && input["role"] != "LEGACY_PROJECT_API_KEY" {
-                bail!("This desktop workspace supports project SDK keys");
-            }
-            let expiry = if input["expiresAt"].is_null() {
-                None
-            } else {
-                Some(
-                    parse_time(&input["expiresAt"])
-                        .filter(|time| *time > now_ns())
-                        .ok_or_else(|| anyhow!("Expiration date must be in the future"))?,
-                )
-            };
-            json!(store.create_key_with_attributes(
-                project,
-                "sdk",
-                input["name"].as_str(),
-                expiry
-            )?)
-        }
-        "projectApiKeys.updateName" => {
-            if !store.set_key_note(project, required(input, "keyId")?, required(input, "name")?)? {
-                return Err(fail("NOT_FOUND", "API key not found"));
-            }
-            Value::Null
-        }
-        "projectApiKeys.delete" => {
-            let id = required(input, "id")?;
-            if !store
-                .keys(project)?
-                .iter()
-                .any(|key| key["kind"] == "sdk" && key["id"] == id)
-                || !store.revoke_key(project, id)?
-            {
-                return Err(fail("NOT_FOUND", "API key not found"));
-            }
-            Value::Null
-        }
         _ if name.starts_with("dashboard.") || name.starts_with("dashboardWidgets.") => {
             dashboard::request(store, project, name, input)?
         }
         "experiments.items" | "experiments.itemsCount" | "experiments.batchIO" => {
-            experiment_items::request(store, project, input, name)?
+            experiments::items::request(store, project, input, name)?
         }
-        _ if name.starts_with("datasets.") || name.starts_with("experiments.") => {
-            datasets::request(store, project, name, input)?
+        _ if name.starts_with("experiments.")
+            || matches!(
+                name,
+                "datasets.countAllDatasetItems"
+                    | "datasets.deleteDatasetRuns"
+                    | "datasets.runsByDatasetId"
+                    | "datasets.baseRunDataByDatasetId"
+                    | "datasets.runById"
+                    | "datasets.runsByDatasetIdMetrics"
+                    | "datasets.runFilterOptions"
+                    | "datasets.runItemFilterOptions"
+                    | "datasets.runItemsByRunId"
+                    | "datasets.runItemsByItemId"
+            ) =>
+        {
+            experiments::request(store, project, name, input)?
         }
+        _ if name.starts_with("datasets.") => datasets::request(store, project, name, input)?,
         _ if gateway_connections::handles(name) => {
             gateway_connections::request(store, name, input).await?
         }
@@ -395,88 +217,25 @@ async fn execute(store: &Store, name: &str, input: &Value) -> Result<Value> {
         _ if name.starts_with("topics.") => {
             topic_maps::request(store, project, name, input).await?
         }
-        _ if name.starts_with("prompts.") || name.starts_with("skills.") => {
-            versioned::request(store, project, name, input)?
+        _ if name.starts_with("prompts.") => crate::prompts::request(store, project, name, input)?,
+        _ if name.starts_with("skills.") => {
+            crate::skills::workspace::request(store, project, name, input)?
         }
-        _ => tracing::request(store, project, name, input)?,
+        _ if name.starts_with("sessions.") => sessions::request(store, project, name, input)?,
+        _ if name.starts_with("traces.")
+            || name.starts_with("events.")
+            || name.starts_with("observations.") =>
+        {
+            tracing::request(store, project, name, input)?
+        }
+        _ => {
+            return Err(fail(
+                "NOT_IMPLEMENTED",
+                format!("Unknown procedure: {name}"),
+            ));
+        }
     };
     Ok(value)
-}
-
-fn project_name<'a>(input: &'a Value, field: &str) -> Result<&'a str> {
-    let name = required(input, field)?.trim();
-    if name.len() > 128 || name.contains(['<', '>', '\0']) {
-        bail!("Invalid project name");
-    }
-    Ok(name)
-}
-
-const MEDIA_TTL_SECONDS: i64 = 3600;
-
-fn signed_media(
-    tx: &rusqlite::Transaction<'_>,
-    project: &str,
-    id: &str,
-    mime: &str,
-    size: i64,
-    now: i64,
-) -> Result<Value> {
-    let grant = uuid::Uuid::new_v4().to_string();
-    let expiry = now + MEDIA_TTL_SECONDS * 1_000_000_000;
-    tx.execute(
-        "INSERT INTO media_read_grants(grant,project,media_id,expires_ns) VALUES(?1,?2,?3,?4)",
-        params![grant, project, id, expiry],
-    )?;
-    Ok(json!({"mediaId":id,"contentType":mime,"contentLength":size,
-        "url":format!("confuse-ui://workspace/api/confuse/media/{grant}"),"urlExpiry":iso(expiry)}))
-}
-
-fn media_by_id(store: &Store, project: &str, input: &Value) -> Result<Value> {
-    use rusqlite::OptionalExtension;
-    let id = required(input, "mediaId")?;
-    store.transaction(|tx| {
-        let (mime, size) = tx
-            .query_row(
-                "SELECT mime,size FROM media WHERE project=?1 AND id=?2 AND bytes IS NOT NULL",
-                params![project, id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| fail("NOT_FOUND", "Media asset not found"))?;
-        let now = now_ns();
-        tx.execute("DELETE FROM media_read_grants WHERE expires_ns<=?1", [now])?;
-        let mut media = signed_media(tx, project, id, &mime, size, now)?;
-        media["urlTtlSeconds"] = json!(MEDIA_TTL_SECONDS);
-        Ok(media)
-    })
-}
-
-fn trace_media(store: &Store, project: &str, input: &Value) -> Result<Value> {
-    let trace = required(input, "traceId")?;
-    let observation = input["observationId"].as_str().unwrap_or_default();
-    let now = now_ns();
-    store.transaction(|tx| {
-        let mut query = tx.prepare(
-            "SELECT m.id,m.mime,m.size,l.field FROM media_trace_links l JOIN media m ON m.project=l.project AND m.id=l.media_id
-                WHERE l.project=?1 AND l.trace=?2 AND l.observation=?3 AND m.bytes IS NOT NULL
-             UNION ALL
-             SELECT m.id,m.mime,m.size,'input' FROM media m WHERE m.project=?1 AND m.trace=?2 AND ?3=''
-                AND m.bytes IS NOT NULL AND NOT EXISTS(
-                    SELECT 1 FROM media_trace_links l WHERE l.project=m.project AND l.media_id=m.id)
-             ORDER BY 1,4 LIMIT 500",
-        )?;
-        let matches=query.query_map(params![project,trace,observation],|row|
-            Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,i64>(2)?, row.get::<_,String>(3)?))
-        )?.collect::<rusqlite::Result<Vec<_>>>()?;
-        tx.execute("DELETE FROM media_read_grants WHERE expires_ns<=?1",[now])?;
-        let mut rows=Vec::with_capacity(matches.len());
-        for (id,mime,size,field) in matches {
-            let mut media = signed_media(tx, project, &id, &mime, size, now)?;
-            media["field"] = json!(field);
-            rows.push(media);
-        }
-        Ok(json!(rows))
-    })
 }
 
 fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool) {
@@ -569,11 +328,14 @@ fn mark_dates(value: &Value, parent: &str, dates: &mut Vec<String>, topics: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::MEDIA_TTL_SECONDS;
+    use crate::model::now_ns;
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
     use base64::{Engine, engine::general_purpose::STANDARD};
+    use rusqlite::params;
     use tower::ServiceExt;
 
     #[tokio::test]

@@ -10,14 +10,14 @@ pub(crate) use kimi::migrate_tool_ids as migrate_kimi_tool_ids;
 pub(crate) use normalize::message_role;
 
 use crate::{
-    model::{Record, iso, now_ns, parse_time, stable_id},
+    model::{Record, now_ns, parse_time, stable_id},
     store::{Store, decode},
 };
 use anyhow::{Context, Result, bail};
 use normalize::{KimiTool, Session, antigravity_step_id};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, Metadata},
@@ -973,60 +973,6 @@ fn open_session(root: &Path, path: &Path) -> Result<(File, PathBuf)> {
         bail!("Not a regular session file");
     }
     Ok((file, canonical))
-}
-
-impl Store {
-    pub(crate) fn write_notification(
-        conn: &rusqlite::Connection,
-        project: &str,
-        title: &str,
-        message: &str,
-        level: &str,
-        source: Option<&str>,
-        repeat: bool,
-    ) -> Result<()> {
-        let day = now_ns() / 86_400_000_000_000;
-        let fingerprint =
-            (!repeat).then(|| format!("{}:{title}:{message}:{day}", source.unwrap_or("local")));
-        conn.execute("INSERT OR IGNORE INTO notifications(project,title,message,level,source,created_ns,fingerprint)
-            VALUES(?1,?2,?3,?4,?5,?6,?7)",params![project,title,message,level,source,now_ns(),fingerprint])?;
-        Ok(())
-    }
-
-    pub fn notify(
-        &self,
-        project: &str,
-        title: &str,
-        message: &str,
-        level: &str,
-        source: Option<&str>,
-        repeat: bool,
-    ) -> Result<()> {
-        self.access(|conn| {
-            Self::write_notification(conn, project, title, message, level, source, repeat)
-        })
-    }
-
-    pub fn notifications(&self, project: &str) -> Result<Vec<Value>> {
-        self.access(|conn|{
-            let mut stmt=conn.prepare("SELECT id,title,message,level,source,created_ns,read FROM notifications WHERE project=?1 ORDER BY id DESC LIMIT 100")?;
-            Ok(stmt.query_map([project],|row|Ok(json!({
-                "id":row.get::<_,i64>(0)?,"title":row.get::<_,String>(1)?,"message":row.get::<_,String>(2)?,
-                "level":row.get::<_,String>(3)?,"source":row.get::<_,Option<String>>(4)?,"createdAt":iso(row.get(5)?),
-                "read":row.get::<_,bool>(6)?
-            })))?.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    pub fn mark_notifications_read(&self, project: &str) -> Result<()> {
-        self.access(|conn| {
-            conn.execute(
-                "UPDATE notifications SET read=1 WHERE project=?1",
-                [project],
-            )?;
-            Ok(())
-        })
-    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
-use super::{
-    evaluators, fail,
-    tracing::{includes, paginate, sort_rows},
+use crate::{
+    evaluation::runs,
+    shared::query::{includes, paginate, sort_rows},
+    shared::{fail, required},
+    store::Store,
 };
-use crate::{desktop::required, store::Store};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -10,6 +11,16 @@ use std::collections::BTreeMap;
 const RULES: &str = "evaluation-rules";
 const EVALUATORS: &str = "evaluators";
 const VERSIONS: &str = "evaluator-versions";
+
+fn execution_status(run: &Value) -> &'static str {
+    if run["status"] == "RUNNING" {
+        "PENDING"
+    } else if run["success"] == true {
+        "COMPLETED"
+    } else {
+        "ERROR"
+    }
+}
 
 fn legacy_template(project: &str, evaluator: &Value, version: &Value) -> Value {
     let code = matches!(evaluator["type"].as_str(), Some("CODE" | "code"));
@@ -42,7 +53,8 @@ impl History {
             .resources(project, EVALUATORS)?
             .into_iter()
             .filter(|row| {
-                row["type"] != "FACET"
+                row["type"] != "PLUGIN"
+                    && row["type"] != "FACET"
                     && row["type"] != "DECISION_MODEL"
                     && row["deletedAt"].is_null()
             })
@@ -242,7 +254,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             )
         }
         "evals.costByEvaluatorIds" => {
-            evaluators::costs(store, project, &input["evaluatorIds"], "ruleId")?
+            runs::costs(store, project, &input["evaluatorIds"], "ruleId")?
         }
         "evals.getLogs" => {
             let scope = input["jobConfigurationId"].as_str();
@@ -263,7 +275,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             }).map(|run| {
                 let score = run["executionTraceId"].as_str().and_then(|id|scores.get(id));
                 json!({"id":run["id"],"jobConfigurationId":run["ruleId"],
-                "status":if run["success"] == true {"COMPLETED"} else {"ERROR"},
+                "status":execution_status(&run),
                 "startTime":run["createdAt"],"endTime":run["updatedAt"],"createdAt":run["createdAt"],
                 "executionTraceId":run["executionTraceId"],"error":run["error"],"updatedAt":run["updatedAt"],
                 "jobInputTraceId":run["targetTraceId"].as_str().or_else(|| score?["traceId"].as_str()),
@@ -290,11 +302,7 @@ pub(super) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 if let Some(id) = run["ruleId"].as_str()
                     && let Some(group) = groups.get_mut(id)
                 {
-                    let state = if run["success"] == true {
-                        "COMPLETED"
-                    } else {
-                        "ERROR"
-                    };
+                    let state = execution_status(&run);
                     *group.entry(state).or_default() += 1;
                 }
             }

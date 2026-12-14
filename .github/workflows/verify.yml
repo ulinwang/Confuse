@@ -59,6 +59,7 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       - run: npm ci --prefix desktop/next --ignore-scripts --legacy-peer-deps
+      - run: node scripts/check-procedures.mjs
       - run: npm test --prefix desktop
   next-workspace:
     runs-on: macos-26
@@ -71,6 +72,8 @@ jobs:
           cache-dependency-path: desktop/next/package-lock.json
       - run: npm ci --prefix desktop/next --ignore-scripts --legacy-peer-deps
       - run: npm run build --prefix desktop
+      - name: Test plugin adaptations against staged Langfuse pages
+        run: node --test desktop/tests/evaluator-plugins.test.cjs
       - run: node desktop/next/audit.mjs --json > next-workspace-audit.json
       - uses: actions/upload-artifact@v7
         with:
