@@ -1,6 +1,6 @@
 use crate::{
     model::now_ns,
-    providers::{Completion, bounded_json, metrics, record_completion},
+    providers::{Completion, bounded_json, capture_chat_tools, metrics, record_completion},
     shared::{fail, required},
     store::Store,
 };
@@ -132,14 +132,17 @@ async fn stream(
         normalized.push(wire);
     }
     data["messages"] = json!(normalized);
-    for (camel, key) in [
-        ("temperature", "temperature"),
-        ("maxTokens", "max_tokens"),
-        ("topP", "top_p"),
-    ] {
+    for (camel, key) in [("temperature", "temperature"), ("topP", "top_p")] {
         if let Some(value) = params[camel].as_f64() {
             data[key] = json!(value);
         }
+    }
+    if !params["maxTokens"].is_null() {
+        let limit = params["maxTokens"]
+            .as_u64()
+            .filter(|limit| *limit > 0)
+            .context("maxTokens must be a positive integer")?;
+        data["max_tokens"] = json!(limit);
     }
     if anthropic {
         if tools.is_some()
@@ -192,6 +195,8 @@ async fn stream(
     let mut text = String::new();
     let mut usage = json!({});
     let mut result = Value::Null;
+    let mut metadata = Value::Null;
+    let mut tool_output = None;
     if upstream_stream {
         if !response
             .headers()
@@ -220,6 +225,11 @@ async fn stream(
         }
         usage = metrics(&completion["usage"]);
         if tools.is_some() {
+            let raw = &message["tool_calls"];
+            capture_chat_tools(&mut metadata, &data["tools"], raw);
+            if raw.as_array().is_some_and(|calls| !calls.is_empty()) {
+                tool_output = Some(json!({"role":"assistant", "content":text, "tool_calls":raw}));
+            }
             let calls: Vec<_> = message["tool_calls"]
                 .as_array()
                 .into_iter()
@@ -250,7 +260,8 @@ async fn stream(
             name: "Playground".to_owned(),
             model: Some(model.to_owned()),
             input: input["messages"].clone(),
-            output: json!(text),
+            output: tool_output.unwrap_or_else(|| json!(text)),
+            metadata,
             usage,
             start,
             prompt_name: saved_prompt
@@ -341,7 +352,7 @@ async fn read_sse(
 
 pub(crate) async fn complete(store: &Store, project: &str, payload: &Value) -> Result<Value> {
     let provider = store.provider(project, required(payload, "provider")?)?;
-    let mut prompt = payload["prompt"].as_str().unwrap_or_default().to_owned();
+    let mut prompt = payload["prompt"].clone();
     let name = payload["promptName"]
         .as_str()
         .filter(|name| !name.is_empty());
@@ -360,29 +371,22 @@ pub(crate) async fn complete(store: &Store, project: &str, payload: &Value) -> R
             )?
             .context("Prompt version unavailable")?;
         version = saved["version"].as_i64();
-        prompt = saved["prompt"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| saved["prompt"].to_string());
+        prompt = saved["prompt"].clone();
     }
-    if let Some(variables) = payload["variables"].as_object() {
-        for (key, value) in variables {
-            let replacement = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string());
-            prompt = prompt.replace(&format!("{{{{{key}}}}}"), &replacement);
-        }
-    }
-    if prompt.trim().is_empty() {
-        bail!("Enter a prompt");
-    }
+    let messages = crate::prompts::render_messages(&prompt, &payload["variables"])?;
+    let input = if prompt.is_string() {
+        messages[0]["content"].clone()
+    } else {
+        json!(messages)
+    };
     let start = now_ns();
     let model = payload["model"]
         .as_str()
         .unwrap_or(&provider.model)
         .to_owned();
-    let (output, usage) = provider.complete(project, Some(&model), &prompt).await?;
+    let (output, usage) = provider
+        .complete_messages(project, Some(&model), &messages, &payload["modelParams"])
+        .await?;
     let trace = record_completion(
         store,
         project,
@@ -390,7 +394,7 @@ pub(crate) async fn complete(store: &Store, project: &str, payload: &Value) -> R
             source: "Playground",
             name: "Playground".to_owned(),
             model: Some(model),
-            input: json!(prompt),
+            input,
             output: json!(output),
             usage: usage.clone(),
             start,
@@ -400,4 +404,63 @@ pub(crate) async fn complete(store: &Store, project: &str, payload: &Value) -> R
         },
     )?;
     Ok(json!({"output":output,"traceId":trace,"usage":usage}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+
+    #[tokio::test]
+    async fn tool_only_reply_is_visible_to_evaluators_and_keeps_the_playground_contract()
+    -> Result<()> {
+        let store = Store::memory()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        store.configure_provider(
+            "local",
+            json!({"name":"fixture","format":"openai",
+            "baseUrl":format!("http://{}/v1",listener.local_addr()?),"model":"fixture"}),
+        )?;
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["max_tokens"].as_u64(), Some(96));
+                Json(
+                    json!({"choices":[{"message":{"content":null,"reasoning_content":"private",
+                "tool_calls":[{"id":"one","type":"function","function":{
+                    "name":"classify","arguments":"{\"label\":\"git\"}"}}]}}]}),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (out, mut rx) = mpsc::channel(4);
+        let mut input = json!({"projectId":"local",
+            "modelParams":{"model":"fixture","provider":"fixture","maxTokens":96},
+            "messages":[{"role":"user","content":"Classify."}],
+            "tools":[{"name":"classify","parameters":{"type":"object"}}]});
+        run(store.clone(), 1, input.clone(), out.clone()).await;
+        server.abort();
+        assert_eq!(rx.recv().await.unwrap()["status"], 200);
+        let chunk = rx.recv().await.unwrap();
+        let body: Value = serde_json::from_str(chunk["chunk"].as_str().unwrap())?;
+        assert_eq!(
+            body["tool_calls"][0],
+            json!({"id":"one","name":"classify","args":{"label":"git"}})
+        );
+        let (observations, count) = store.observations("local", None, Some("GENERATION"), 2, 0)?;
+        assert_eq!(count, 1);
+        let obs = &observations[0];
+        assert_eq!(obs.output["tool_calls"][0]["function"]["name"], "classify");
+        assert!(obs.output.get("reasoning_content").is_none());
+        assert_eq!(obs.metadata["tools"][0]["function"]["name"], "classify");
+        assert_eq!(obs.metadata["toolCalls"][0]["arguments"]["label"], "git");
+        for invalid in [json!(0), json!(-1), json!(1.5)] {
+            input["modelParams"]["maxTokens"] = invalid;
+            let error = stream(&store, 2, &input, &out, &mut false)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "maxTokens must be a positive integer");
+        }
+        Ok(())
+    }
 }

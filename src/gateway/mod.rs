@@ -458,18 +458,22 @@ mod tests {
             .await
             .unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        let mock = tokio::spawn(async move {
-            let app = Router::new().route(
+        let mock =
+            tokio::spawn(async move {
+                let app = Router::new().route(
                 "/v1/chat/completions",
                 post(|Json(body): Json<Value>| async move {
                     assert_eq!(body["model"], "gpt-4o");
-                    Json(json!({"choices":[{"message":{"content":"Answer"}}],
+                    Json(json!({"choices":[{"message":{"content":"Answer","tool_calls":[{
+                        "id":"call", "type":"function",
+                        "function":{"name":"lookup","arguments":"{}"}
+                    }]}}],
                         "usage":{"prompt_tokens":12,"completion_tokens":10,"total_tokens":22},
                     }))
                 }),
             );
-            axum::serve(listener, app).await.unwrap();
-        });
+                axum::serve(listener, app).await.unwrap();
+            });
         store
             .configure_provider_for(
                 DEFAULT_PROJECT,
@@ -488,7 +492,8 @@ mod tests {
             Request::post("/openai/v1/chat/completions")
             .header("Authorization",format!("Bearer {secret}"))
             .header("Content-Type","application/json")
-            .body(Body::from(json!({"model":"catalog:gpt-4o","messages":[{"role":"user","content":"Sample"}]}).to_string()))
+            .body(Body::from(json!({"model":"catalog:gpt-4o","messages":[{"role":"user","content":"Sample"}],
+                "tools":[{"type":"function","function":{"name":"lookup"}}]}).to_string()))
             .unwrap()
         };
         let gateway = crate::api::router(store.clone());
@@ -502,6 +507,8 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert!(rows[0].input.is_null() && rows[0].output.is_null());
+        assert!(rows[0].metadata.get("tools").is_none());
+        assert!(rows[0].metadata.get("toolCalls").is_none());
         assert_eq!(rows[0].usage["total"], 22);
         assert!(rows[0].cost["total"].as_f64().unwrap() > 0.0001);
         assert_eq!(

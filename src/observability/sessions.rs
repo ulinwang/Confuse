@@ -1,6 +1,6 @@
 use super::projections::{
-    compact_io, event_wire, graph_nodes, observation, observation_metrics, observation_wire,
-    options, trace_filter_options, trace_observation, trace_rows,
+    compact_io, event_wire, graph_nodes, hide_tool_fields, observation, observation_metrics,
+    observation_wire, options, trace_filter_options, trace_observation, trace_rows,
 };
 use crate::shared::fail;
 use crate::shared::query::{includes, paginate, table_page};
@@ -161,6 +161,9 @@ pub(crate) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                                     .collect::<String>()
                             );
                         }
+                    }
+                    if wire["metadataTruncated"] == true {
+                        hide_tool_fields(&mut wire);
                     }
                     rows.push(wire);
                 }

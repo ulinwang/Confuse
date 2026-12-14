@@ -7,7 +7,7 @@ mod telemetry;
 
 pub(crate) use inference::{TruncatedCompletion, bounded_json, metrics};
 pub use telemetry::{Completion, record_completion};
-pub(crate) use telemetry::{prepare_completion, reject_completion};
+pub(crate) use telemetry::{capture_chat_tools, prepare_completion, reject_completion};
 
 use crate::{
     model::stable_id,

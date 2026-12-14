@@ -35,6 +35,39 @@ pub(crate) fn observation(
     })
 }
 
+fn tool_json(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+    }
+}
+
+// The desktop joins these arrays by position. Evaluators in Rust still read
+// the original named objects from metadata, including older agents' `args`.
+pub(super) fn project_tool_calls(data: &mut Value, metadata: &Value) {
+    let Some(calls) = metadata["toolCalls"].as_array() else {
+        return;
+    };
+    let mut names = Vec::with_capacity(calls.len());
+    let mut entries = Vec::with_capacity(calls.len());
+    for (index, call) in calls.iter().enumerate() {
+        let Some(name) = call["name"].as_str() else {
+            continue;
+        };
+        names.push(Value::String(name.to_owned()));
+        let entry = json!({
+            "id": call["id"].as_str().unwrap_or_default(),
+            "arguments": tool_json(call.get("arguments").or_else(|| call.get("args"))),
+            "type": call["type"].as_str().unwrap_or("function"),
+            "index": call["index"].as_u64().unwrap_or(index as u64),
+        });
+        entries.push(Value::String(entry.to_string()));
+    }
+    data["toolCalls"] = Value::Array(entries);
+    data["toolCallNames"] = Value::Array(names);
+}
+
 pub(crate) fn observation_wire(item: &Observation, project: &str, with_io: bool) -> Value {
     let mut data = item.public(project);
     data["internalModel"] = json!(item.model);
@@ -50,15 +83,23 @@ pub(crate) fn observation_wire(item: &Observation, project: &str, with_io: bool)
     data["updatedAt"] = json!(iso(item.end_ns.max(item.start_ns)));
     data["providedUsageDetails"] = json!({});
     data["providedCostDetails"] = json!({});
-    for field in [
-        "promptId",
-        "toolDefinitions",
-        "toolCalls",
-        "toolCallNames",
-        "usagePricingTierId",
-        "usagePricingTierName",
-    ] {
+    for field in ["promptId", "toolDefinitions", "toolCalls", "toolCallNames"] {
         data[field] = Value::Null;
+    }
+    project_tool_calls(&mut data, &item.metadata);
+    if let Some(tools) = item.metadata["tools"].as_array() {
+        let mut definitions = Map::new();
+        for tool in tools {
+            let function = tool.get("function").unwrap_or(tool);
+            if let Some(name) = function["name"].as_str() {
+                let definition = json!({
+                    "description": function["description"].as_str().unwrap_or_default(),
+                    "parameters": tool_json(function.get("parameters")),
+                });
+                definitions.insert(name.to_owned(), Value::String(definition.to_string()));
+            }
+        }
+        data["toolDefinitions"] = Value::Object(definitions);
     }
     data["usagePricingTierId"] = item.metadata["pricingTierId"].clone();
     data["usagePricingTierName"] = item.metadata["pricingTierName"].clone();
@@ -111,6 +152,7 @@ pub(super) fn trace_observation(trace: &Trace) -> Observation {
 }
 
 pub(crate) fn compact_io(data: &mut Value, verbosity: Option<&str>) {
+    let mut hide_tools = verbosity == Some("compact");
     for key in ["input", "output", "metadata"] {
         if let Some(value) = data.get_mut(key) {
             if value.is_null() {
@@ -122,9 +164,26 @@ pub(crate) fn compact_io(data: &mut Value, verbosity: Option<&str>) {
                 .unwrap_or_else(|| value.to_string());
             *value = match verbosity {
                 Some("compact") => Value::Null,
-                Some("truncated") => json!(source.chars().take(10_000).collect::<String>()),
+                Some("truncated") => {
+                    let preview = source.chars().take(10_000).collect::<String>();
+                    hide_tools |= key == "metadata" && preview.len() < source.len();
+                    Value::String(preview)
+                }
                 _ => json!(source),
             };
+        }
+    }
+    if hide_tools {
+        hide_tool_fields(data);
+    }
+}
+
+// Omit projected copies when the source metadata was withheld or cut.
+// Cutting the serialized arguments themselves would leave invalid JSON.
+pub(super) fn hide_tool_fields(data: &mut Value) {
+    for field in ["toolDefinitions", "toolCalls", "toolCallNames"] {
+        if let Some(value) = data.get_mut(field) {
+            *value = Value::Null;
         }
     }
 }
