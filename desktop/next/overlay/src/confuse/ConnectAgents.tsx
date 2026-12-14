@@ -16,7 +16,7 @@ import { FormError } from "@/src/components/design-system/FormError/FormError";
 import { Switch } from "@/src/components/design-system/Switch/Switch";
 import { Tooltip } from "@/src/components/design-system/Tooltip/Tooltip";
 import {
-  agents, agentSetup, importErrors, reconcileFolders,
+  agents, agentSetup, connectionView, importErrors, reconcileFolders,
   type Agent, type Drafts, type Installation, type Selection, type Source,
 } from "./agentSetup";
 import { useDesktopLocale } from "./DesktopLocale";
@@ -29,19 +29,23 @@ export function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus 
   const [installations, setInstallations] = useState<Installation[]>([]);
   const [drafts, setDrafts] = useState<Drafts>({});
   const [busy, setBusy] = useState(false);
-  const [submitted, setSubmitted] = useState<Selection[]>([]);
+  const [view, setView] = useState(() => connectionView(project));
   const [scanning, setScanning] = useState(true);
   const [error, setError] = useState("");
   const sourcesQuery = useQuery({
-    queryKey: ["desktop-agent-sources", project],
+    queryKey: view.queryKey,
     queryFn: () => invoke<Source[]>("agents.status", { project }),
+    gcTime: 0,
+    retry: false, // The polling interval also retries failed status reads.
     refetchInterval: 1_000,
     refetchIntervalInBackground: true,
   });
-  const sources = sourcesQuery.data ?? [];
-  const { available, connections, missing, selections } = agentSetup(installations, sources, drafts, submitted);
-  const statusError = error || sourcesQuery.error?.message;
-  const showingProgress = submitted.length > 0;
+  const { available, connections, missing, selections, waitingForStatus } =
+    agentSetup(installations, sourcesQuery.data, drafts, view);
+  const statusError = error || (waitingForStatus && sourcesQuery.error
+    ? t("Connection status is unavailable. Retrying automatically.")
+    : sourcesQuery.error?.message);
+  const showingProgress = view.page === "progress";
   const canClose = !busy && (!firstLaunch || showingProgress);
   const disabled = busy || scanning;
 
@@ -73,8 +77,7 @@ export function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus 
         firstLaunch ? "desktop.complete-onboarding" : "agents.connect", { project, selections: choices },
       );
       if (receipt.state === "complete") return onClose();
-      await sourcesQuery.refetch();
-      setSubmitted(choices);
+      setView(connectionView(project, "progress", choices));
     });
   }
 
@@ -168,18 +171,20 @@ export function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus 
                     <div className="flex min-w-0 flex-1 flex-col gap-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium">{agents[agent]}</span>
-                        <ConnectionStatus source={source} />
+                        {waitingForStatus
+                          ? <Badge role="status" text={t("Waiting for connection status…")} color="info" />
+                          : <ConnectionStatus source={source} />}
                       </div>
                       <span title={root} className="truncate text-xs text-muted-foreground">{root}</span>
                       {source?.preparation?.filesTotal ? (
                         <Progress value={Math.min(100, 100 * source.preparation.filesScanned / source.preparation.filesTotal)} />
                       ) : null}
                     </div>
-                    {!showingProgress && folderButton(agent)}
+                    {!showingProgress && !waitingForStatus && folderButton(agent)}
                     {(active || source?.importError === "connection-failed") && (
                       <Button variant="ghost" disabled={busy} onClick={() => void run(async () => {
                         await invoke(active ? "agents.disable" : "agents.retry", { project, agent });
-                        await sourcesQuery.refetch({ throwOnError: true });
+                        setView(connectionView(project, view.page, connections));
                       })}>{t(action)}</Button>
                     )}
                   </li>

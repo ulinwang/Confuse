@@ -1,8 +1,9 @@
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
-const { stripTypeScriptTypes } = require("node:module");
+const { createRequire, stripTypeScriptTypes } = require("node:module");
 const path = require("node:path");
 const test = require("node:test");
+const { QueryClient } = createRequire(path.join(__dirname, "../next/package.json"))("@tanstack/react-query");
 
 const source = readFileSync(path.join(__dirname, "../next/overlay/src/confuse/agentSetup.ts"), "utf8");
 const setup = import("data:text/javascript;base64," + Buffer.from(stripTypeScriptTypes(source)).toString("base64"));
@@ -59,12 +60,13 @@ test("active, queued and failed connections are managed separately and never sil
 });
 
 test("progress follows the submitted agents across canonical paths, preparation, and cancellation", async () => {
-  const { agentSetup } = await setup;
+  const { agentSetup, connectionView } = await setup;
   const request = { agent: "codex", root: "/tmp/codex", history: true };
   const selection = { ...request, root: "/private/tmp/codex" };
   const inactive = { selection, active: false };
   const unrelated = { selection: { agent: "pi", root: "/pi" }, active: true };
-  const progress = (...sources) => agentSetup([codex], [inactive, unrelated, ...sources], {}, [request]);
+  const view = connectionView("local", "progress", [request]);
+  const progress = (...sources) => agentSetup([codex], [inactive, unrelated, ...sources], {}, view);
   for (const status of [{ preparation: { filesScanned: 2, filesTotal: 5 } }, { active: true, pending: true }, { active: true }]) {
     const source = { selection, ...status };
     const rows = progress(source);
@@ -73,4 +75,67 @@ test("progress follows the submitted agents across canonical paths, preparation,
     assert.deepEqual(rows.available, []);
   }
   assert.deepEqual(progress().connections, [{ agent: "codex", root: request.root, source: undefined }]);
+});
+
+const replacement = { agent: "codex", root: "/new", history: true };
+const oldSource = { selection: { ...replacement, root: "/old" }, active: true };
+
+test("a queued replacement immediately shows its folder while both old and new status reads are pending", async () => {
+  const { agentSetup, connectionView } = await setup;
+  const client = new QueryClient();
+  const initial = connectionView("local");
+  await client.fetchQuery({ queryKey: initial.queryKey, queryFn: async () => [oldSource] });
+  const old = Promise.withResolvers();
+  const refresh = client.fetchQuery({ queryKey: initial.queryKey, queryFn: () => old.promise });
+  const progress = connectionView("local", "progress", [replacement]);
+  const current = Promise.withResolvers();
+  const firstStatus = client.fetchQuery({ queryKey: progress.queryKey, queryFn: () => current.promise });
+  const rows = () => agentSetup([], client.getQueryData(progress.queryKey), {}, progress);
+  assert.equal(progress.page, "progress");
+  assert.equal(rows().waitingForStatus, true);
+  assert.deepEqual(rows().connections, [{ agent: "codex", root: "/new", source: undefined }]);
+
+  old.resolve([oldSource]);
+  await refresh;
+  assert.equal(rows().waitingForStatus, true);
+  assert.equal(rows().connections[0].source, undefined);
+  const confirmed = { selection: { ...replacement, root: "/private/new" }, active: true };
+  current.resolve([confirmed]);
+  await firstStatus;
+  assert.equal(rows().waitingForStatus, false);
+  assert.deepEqual(rows().connections, [{ agent: "codex", root: "/private/new", source: confirmed }]);
+});
+
+test("a failed first status read exposes no stale actions and a later empty response confirms disconnection", async () => {
+  const { agentSetup, connectionView } = await setup;
+  const client = new QueryClient();
+  const previous = connectionView("local", "progress", [replacement]);
+  await client.fetchQuery({ queryKey: previous.queryKey, queryFn: async () => [oldSource] });
+  const progress = connectionView("local", "progress", [replacement]);
+  const { queryKey } = progress;
+  const rows = () => agentSetup([], client.getQueryData(queryKey), {}, progress);
+  await assert.rejects(client.fetchQuery({
+    queryKey, queryFn: async () => { throw new Error("Status unavailable"); },
+  }), /Status unavailable/);
+  assert.equal(rows().waitingForStatus, true);
+  assert.deepEqual(rows().connections, [{ agent: "codex", root: "/new", source: undefined }]);
+  await client.fetchQuery({ queryKey, queryFn: async () => [] });
+  assert.equal(rows().waitingForStatus, false);
+  assert.equal(rows().connections[0].source, undefined);
+});
+
+test("retry and disconnect keep other drafts but hide previous actions until the next status arrives", async () => {
+  const { agentSetup, connectionView } = await setup;
+  const drafts = { pi: { ...draft, root: "/pi", custom: true } };
+  for (const source of [oldSource, { ...oldSource, active: false, importError: "connection-failed" }]) {
+    const before = agentSetup([codex], [source], drafts);
+    const view = connectionView("local", "setup", before.connections);
+    const pending = agentSetup([codex], undefined, drafts, view);
+    assert.equal(pending.waitingForStatus, true);
+    assert.deepEqual(pending.connections, [{ agent: "codex", root: "/old", source: undefined }]);
+    assert.deepEqual(pending.selections, [{ agent: "pi", root: "/pi", history: false }]);
+    assert.deepEqual(pending.available.map(row => row.agent), ["pi"]);
+    assert.deepEqual(agentSetup([codex], [], drafts, view).connections, []);
+    assert.deepEqual(agentSetup([codex], [oldSource], drafts, view).connections[0].source, oldSource);
+  }
 });

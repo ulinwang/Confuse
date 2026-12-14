@@ -28,6 +28,18 @@ export type Source = {
 export type Draft = { root: string; selected: boolean; history: boolean; custom: boolean };
 export type Drafts = Partial<Record<Agent, Draft>>;
 
+// An accepted change invalidates even in-flight status reads. Carry only
+// folder labels into the next view, never an old connection's actions.
+export function connectionView(
+  project: string, page: "setup" | "progress" = "setup", folders: Pick<Selection, "agent" | "root">[] = [],
+) {
+  return {
+    queryKey: ["desktop-agent-sources", project, crypto.randomUUID()],
+    page,
+    folders: folders.map(({ agent, root }) => ({ agent, root })),
+  };
+}
+
 // A rescan must not transfer consent to a different directory. Explicit folder
 // choices are independent of discovery, even after unchecking a row.
 export function reconcileFolders(drafts: Drafts, installations: Installation[]): Drafts {
@@ -42,7 +54,9 @@ export function reconcileFolders(drafts: Drafts, installations: Installation[]):
   return next;
 }
 
-export function agentSetup(installations: Installation[], sources: Source[], drafts: Drafts, submitted: Selection[] = []) {
+export function agentSetup(
+  installations: Installation[], sources: Source[] | undefined, drafts: Drafts, view?: ReturnType<typeof connectionView>,
+) {
   const available: { agent: Agent; root: string; draft?: Draft; replacing: boolean }[] = [];
   const missing: { agent: Agent; installed: boolean }[] = [];
   const connections: { agent: Agent; root: string; source?: Source }[] = [];
@@ -50,13 +64,13 @@ export function agentSetup(installations: Installation[], sources: Source[], dra
   for (const agent of Object.keys(agents) as Agent[]) {
     const installation = installations.find(item => item.agent === agent);
     // Status also includes inactive directories from earlier connections.
-    const source = sources.find(item => item.selection.agent === agent &&
+    const source = sources?.find(item => item.selection.agent === agent &&
       (item.active || item.preparation || item.importError === "connection-failed"));
     // The backend has one current connection per agent and canonicalizes its
     // directory (e.g. /tmp becomes /private/tmp on macOS).
-    if (submitted.length) {
-      const request = submitted.find(item => item.agent === agent);
-      if (request) connections.push({ agent, root: source?.selection.root ?? request.root, source });
+    const folder = view?.folders.find(item => item.agent === agent);
+    if (view?.page === "progress" || (folder && !sources)) {
+      if (folder) connections.push({ agent, root: source?.selection.root ?? folder.root, source });
       continue;
     }
     const draft = drafts[agent];
@@ -72,5 +86,7 @@ export function agentSetup(installations: Installation[], sources: Source[], dra
       missing.push({ agent, installed: Boolean(installation?.executable) });
     }
   }
-  return { connections, available, missing, selections };
+  // An empty response confirms disconnection. No response yet does not.
+  const waitingForStatus = sources === undefined && connections.length > 0;
+  return { connections, available, missing, selections, waitingForStatus };
 }
