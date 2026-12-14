@@ -80,6 +80,42 @@ test("progress follows the submitted agents across canonical paths, preparation,
 const replacement = { agent: "codex", root: "/new", history: true };
 const oldSource = { selection: { ...replacement, root: "/old" }, active: true };
 
+test("reopening setup never offers a detected or manual replacement before the first status succeeds", async () => {
+  const { agentSetup, connectionView } = await setup;
+  const client = new QueryClient();
+  const view = connectionView("local");
+  const { queryKey } = view;
+  const rows = () => agentSetup([codex], client.getQueryData(queryKey), {}, view);
+  const assertWaiting = () => {
+    const pending = rows();
+    assert.equal(pending.waitingForStatus, true);
+    assert.deepEqual(pending.available, []);
+    assert.deepEqual(pending.missing, []);
+    assert.deepEqual(pending.selections, []);
+  };
+  assertWaiting();
+  await assert.rejects(client.fetchQuery({
+    queryKey, queryFn: async () => { throw new Error("Status unavailable"); },
+  }), /Status unavailable/);
+  assertWaiting();
+  await client.fetchQuery({ queryKey, queryFn: async () => [oldSource] });
+  assert.equal(rows().waitingForStatus, false);
+  assert.deepEqual(rows().connections, [{ agent: "codex", root: "/old", source: oldSource }]);
+  assert.deepEqual(rows().available, []);
+});
+
+test("first launch unlocks detected folders and manual setup after an empty status response", async () => {
+  const { agentSetup, connectionView } = await setup;
+  const view = connectionView("local");
+  const pending = agentSetup([], undefined, {}, view);
+  assert.equal(pending.waitingForStatus, true);
+  assert.deepEqual(pending.missing, []);
+  const ready = agentSetup([codex], [], {}, view);
+  assert.equal(ready.waitingForStatus, false);
+  assert.deepEqual(ready.available.map(row => row.agent), ["codex"]);
+  assert.ok(ready.missing.some(row => row.agent === "pi"));
+});
+
 test("a queued replacement immediately shows its folder while both old and new status reads are pending", async () => {
   const { agentSetup, connectionView } = await setup;
   const client = new QueryClient();

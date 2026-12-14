@@ -37,17 +37,18 @@ export function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus 
     queryFn: () => invoke<Source[]>("agents.status", { project }),
     gcTime: 0,
     retry: false, // The polling interval also retries failed status reads.
+    meta: { silentAllErrors: true }, // Status failures are shown inline.
     refetchInterval: 1_000,
     refetchIntervalInBackground: true,
   });
   const { available, connections, missing, selections, waitingForStatus } =
     agentSetup(installations, sourcesQuery.data, drafts, view);
-  const statusError = error || (waitingForStatus && sourcesQuery.error
+  const statusError = error || (sourcesQuery.error
     ? t("Connection status is unavailable. Retrying automatically.")
-    : sourcesQuery.error?.message);
+    : "");
   const showingProgress = view.page === "progress";
   const canClose = !busy && (!firstLaunch || showingProgress);
-  const disabled = busy || scanning;
+  const disabled = busy || scanning || waitingForStatus;
 
   const scan = useCallback(async () => {
     setScanning(true);
@@ -151,7 +152,7 @@ export function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus 
             <p className="text-muted-foreground">{t("You can close this window. Imports continue in the background and results appear in Notifications.")}</p>
           ) : (
             <div className="flex items-center justify-between gap-4">
-              <p className="text-muted-foreground">{t(empty && !scanning
+              <p className="text-muted-foreground">{t(empty && !scanning && !waitingForStatus
                 ? "Choose an agent and locate its session folder, or scan again."
                 : "Select agents to sync new sessions. You can also import past sessions.")}</p>
               <Button className="shrink-0 gap-1.5" variant="ghost" disabled={disabled} onClick={() => void scan()}>
@@ -194,7 +195,9 @@ export function ConnectAgents({ project, firstLaunch, onClose, onCloseAutoFocus 
           )}
           {!showingProgress && (empty ? (
             <div className="flex flex-col items-center gap-3 rounded-md border border-dashed py-8">
-              {scanning ? <Spinner size="lg" variant="muted" /> : <>
+              {scanning ? <Spinner size="lg" variant="muted" /> : waitingForStatus ? (
+                <span role="status">{t("Waiting for connection status…")}</span>
+              ) : <>
                 <FolderSearch size="xl" color="muted" aria-hidden />
                 <span className="font-medium">{t("No session folders found")}</span>
                 {addManually}

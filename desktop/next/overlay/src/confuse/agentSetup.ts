@@ -61,6 +61,12 @@ export function agentSetup(
   const missing: { agent: Agent; installed: boolean }[] = [];
   const connections: { agent: Agent; root: string; source?: Source }[] = [];
   const selections: Selection[] = [];
+  const waitingForStatus = sources === undefined;
+  // A detected folder may differ from the current connection. On open, wait
+  // for this view's first status before offering any folder as a new source.
+  if (waitingForStatus && !view?.folders.length) {
+    return { connections, available, missing, selections, waitingForStatus };
+  }
   for (const agent of Object.keys(agents) as Agent[]) {
     const installation = installations.find(item => item.agent === agent);
     // Status also includes inactive directories from earlier connections.
@@ -69,7 +75,7 @@ export function agentSetup(
     // The backend has one current connection per agent and canonicalizes its
     // directory (e.g. /tmp becomes /private/tmp on macOS).
     const folder = view?.folders.find(item => item.agent === agent);
-    if (view?.page === "progress" || (folder && !sources)) {
+    if (view?.page === "progress" || (folder && waitingForStatus)) {
       if (folder) connections.push({ agent, root: source?.selection.root ?? folder.root, source });
       continue;
     }
@@ -86,7 +92,5 @@ export function agentSetup(
       missing.push({ agent, installed: Boolean(installation?.executable) });
     }
   }
-  // An empty response confirms disconnection. No response yet does not.
-  const waitingForStatus = sources === undefined && connections.length > 0;
   return { connections, available, missing, selections, waitingForStatus };
 }
