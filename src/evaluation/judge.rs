@@ -156,6 +156,34 @@ fn model(store: &Store, project: &str, definition: &Value) -> Result<(Provider, 
     ))
 }
 
+// A judge may inherit both the connection and the inference parameters.
+// Capture the resolved values used for this request, even if defaults change
+// while the response is in flight.
+fn quote_digest(
+    definition: &Value,
+    provider: &Provider,
+    model: &str,
+    parameters: &Value,
+) -> String {
+    let mut config = json!([
+        definition,
+        provider.completion_fingerprint(),
+        model,
+        parameters
+    ]);
+    config.sort_all_objects();
+    stable_id(&["judge-definition-v1", &config.to_string()], 32)
+}
+
+pub(super) fn current_quote_digest(
+    store: &Store,
+    project: &str,
+    definition: &Value,
+) -> Result<String> {
+    let (provider, model, parameters) = model(store, project, definition)?;
+    Ok(quote_digest(definition, &provider, &model, &parameters))
+}
+
 pub(crate) async fn suggest(
     store: &Store,
     project: &str,
@@ -380,6 +408,8 @@ pub(super) async fn run(
         Ok(score) => {
             response["success"] = json!(true);
             response["result"] = score;
+            response["_judgeDigest"] =
+                json!(quote_digest(definition, &provider, &model, &parameters));
         }
         Err(error) => {
             response["success"] = json!(false);

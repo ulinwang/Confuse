@@ -518,7 +518,8 @@ mod tests {
             let app = Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
                 assert_eq!(body["messages"][0]["role"], "system");
                 assert_eq!(body["messages"][1]["content"], "Judge fixture");
-                Json(json!({"choices":[{"message":{"content":"{\"score\":0.75,\"scoreExplanation\":\"Matched\"}"}}]}))
+                Json(json!({"choices":[{"message":{"content":"{\"score\":0.75,\"scoreExplanation\":\"Matched\"}"}}],
+                "usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}}))
             }));
             axum::serve(listener, app).await.unwrap();
         });
@@ -531,7 +532,7 @@ mod tests {
             .unwrap();
         let mut input = json!({"projectId":project,"evaluatorId":Uuid::new_v4().to_string(),
             "name":"Quality","definition":{"type":"LLM_AS_JUDGE",
-                "modelConfig":{"provider":"fixture","model":"fixture"},
+                "modelConfig":{"provider":"fixture","model":"gpt-4o-mini"},
                 "promptMessages":[{"role":"system","content":"Score the answer."},{"role":"user","content":"Judge {{output}}"}],
                 "variableMapping":[{"templateVariable":"output","selectedColumnId":"output","jsonSelector":"$.text"}],
                 "outputDefinition":{"dataType":"NUMERIC","reasoning":{"description":""},"score":{"minValue":0,"maxValue":1}}}});
@@ -616,6 +617,27 @@ mod tests {
         )
         .await;
         assert_eq!(summary["data"][evaluator], json!({"total":1,"failed":0}));
+        let quote = || {
+            rpc(
+                "evalsV2.activationCostEstimates",
+                json!({
+                    "projectId":project, "evaluatorIds":[evaluator], "sampling":1, "knownTestRunCostUsd":0
+                }),
+            )
+        };
+        // A live call and an unverified client hint are not test runs.
+        assert!(quote().await["data"][0]["testRunCostUsd"].is_null());
+        let preview = rpc("evalsV2.test", json!({"projectId":project,"evaluatorId":evaluator,
+            "definition":input["definition"], "traceId":"fixture-trace","observationId":"fixture-span"
+        })).await;
+        let cost = &preview["data"]["estimatedCostUsd"];
+        assert!(cost.as_f64().is_some_and(|c| c > 0.), "{preview}");
+        assert!(preview["data"].get("_judgeDigest").is_none());
+        assert_eq!(quote().await["data"][0]["testRunCostUsd"], *cost);
+        input["definition"]["promptMessages"][0]["content"] = json!("New rubric");
+        let changed = rpc("evalsV2.update", input).await;
+        assert_eq!(changed["data"]["versions"][0]["version"], 3);
+        assert!(quote().await["data"][0]["testRunCostUsd"].is_null());
         server.abort();
     }
 }

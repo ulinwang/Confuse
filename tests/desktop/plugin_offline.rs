@@ -119,6 +119,28 @@ fn packed_offline_evaluator_pins_versions_and_runs_on_backfill_and_new_observati
     let mut app = Desktop::launch(root.path());
     let original = install(&mut app, &file);
     let draft = definition(&original, "match");
+    // The create page keeps its draft ID when switching from an offline
+    // contribution to an LLM judge. The free preview must not price the judge.
+    let draft_id = uuid::Uuid::new_v4().to_string();
+    let trial = preview(&mut app, &json!({"id":draft_id, "definition":draft}));
+    assert_eq!(trial["estimatedCostUsd"], 0.0);
+    let judge = rpc(
+        &mut app,
+        "evalsV2.create",
+        json!({"name":"Quality","evaluatorId":draft_id,
+        "definition":{"type":"LLM_AS_JUDGE","promptMessages":[{"role":"user","content":"Check the answer."}],
+        "outputDefinition":{"dataType":"NUMERIC"}}}),
+    );
+    assert_eq!(judge["usesModel"], true);
+    let quote = rpc(
+        &mut app,
+        "evalsV2.activationCostEstimates",
+        json!({"evaluatorIds":[draft_id],"sampling":1,"knownTestRunCostUsd":0}),
+    );
+    assert_eq!(quote[0]["matchingObservations"], 1);
+    assert!(quote[0]["testRunCostUsd"].is_null());
+    assert!(quote[0]["estimatedCostUsd"].is_null());
+
     let first = rpc(
         &mut app,
         "evalsV2.create",

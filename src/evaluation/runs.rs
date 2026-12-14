@@ -1,7 +1,7 @@
 use super::{
     INTERNAL_SOURCE,
     catalog::{self, get},
-    registry,
+    judge, registry,
     rules::Job,
     worker,
 };
@@ -86,6 +86,7 @@ pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<
         Ok(())
     })?;
     if let Some(fields) = result.as_object_mut() {
+        fields.remove("_judgeDigest");
         fields.remove("_pluginEpoch");
         fields.remove("_grantGeneration");
         fields.remove("targetTraceId");
@@ -128,6 +129,11 @@ impl Run<'_> {
                     row["definitionDigest"] = json!(plugin_definition_digest(self.definition));
                 }
             }
+        } else if self.definition["type"] == "LLM_AS_JUDGE"
+            && self.rule == "test"
+            && result["success"] == true
+        {
+            row["definitionDigest"] = result["_judgeDigest"].clone();
         }
         row
     }
@@ -378,7 +384,7 @@ pub(crate) fn activation_estimates(store: &Store, project: &str, input: &Value) 
     let matching = projections::event_rows(store, project, &json!({"filter":filters}))?.len();
     let runs = store.resources(project, RUNS)?;
     let mut results = Vec::with_capacity(ids.len());
-    for (index, id) in ids.iter().enumerate() {
+    for id in &ids {
         let evaluator = get(store, project, id)?;
         let definition = &evaluator["definition"];
         let test_cost = if !registry::uses_model(definition) {
@@ -404,13 +410,19 @@ pub(crate) fn activation_estimates(store: &Store, project: &str, input: &Value) 
                         .find_map(|run| run["estimatedCostUsd"].as_f64())
                 })
         } else {
-            runs.iter()
-                .filter(|run| run["evaluatorId"] == *id)
-                .find_map(|run| run["estimatedCostUsd"].as_f64())
-                .or_else(|| {
-                    (index == 0)
-                        .then(|| input["knownTestRunCostUsd"].as_f64())
-                        .flatten()
+            // A draft ID survives type changes. A client-supplied price alone
+            // cannot identify the model and prompt that produced it.
+            judge::current_quote_digest(store, project, definition)
+                .ok()
+                .and_then(|digest| {
+                    runs.iter()
+                        .filter(|run| {
+                            run["evaluatorId"] == *id
+                                && run["ruleId"] == "test"
+                                && run["success"] == true
+                                && run["definitionDigest"] == digest
+                        })
+                        .find_map(|run| run["estimatedCostUsd"].as_f64())
                 })
         };
         results.push(json!({"evaluatorId":id,"matchingObservations":matching,"sampling":sampling,
