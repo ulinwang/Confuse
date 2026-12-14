@@ -398,24 +398,8 @@ pub(crate) fn apply(store: &Store, project: &str, observation: &mut Observation)
     ) else {
         return Ok(());
     };
-    let mut cost = Map::new();
-    for (name, usage) in observation.usage.as_object().into_iter().flatten() {
-        if let (Some(units), Some(price)) = (
-            usage.as_f64().filter(|n| *n >= 0.),
-            tier["prices"][name].as_f64(),
-        ) && (units * price).is_finite()
-        {
-            cost.insert(name.clone(), json!(units * price));
-        }
-    }
-    if !cost.is_empty() && !cost.contains_key("total") {
-        cost.insert(
-            "total".to_owned(),
-            json!(cost.values().filter_map(Value::as_f64).sum::<f64>()),
-        );
-    }
     if observation.cost.is_null() || observation.cost.as_object().is_some_and(Map::is_empty) {
-        observation.cost = Value::Object(cost);
+        observation.cost = priced_usage(&observation.usage, &tier["prices"]);
     }
     if observation.metadata.is_null() {
         observation.metadata = json!({});
@@ -427,4 +411,108 @@ pub(crate) fn apply(store: &Store, project: &str, observation: &mut Observation)
         meta.insert("pricingTierName".to_owned(), tier["name"].clone());
     }
     Ok(())
+}
+
+fn priced_usage(usage: &Value, prices: &Value) -> Value {
+    let mut cost = Map::new();
+    let mut input = usage["input"].as_f64().unwrap_or_default().max(0.);
+    // Cached units are part of input. Deduct them once, and only if the
+    // selected tier has a separate rate (including an explicit zero rate).
+    for (field, aliases) in [
+        (
+            "input_cached",
+            &[
+                "input_cached_tokens",
+                "input_cache_read",
+                "cache_read_input_tokens",
+            ][..],
+        ),
+        (
+            "input_cache_write",
+            &[
+                "input_cache_write_tokens",
+                "input_cache_creation",
+                "cache_write_tokens",
+            ][..],
+        ),
+    ] {
+        if let Some(units) = usage[field].as_f64().filter(|n| *n > 0. && *n <= input)
+            && let Some(price) = prices[field]
+                .as_f64()
+                .or_else(|| aliases.iter().find_map(|name| prices[*name].as_f64()))
+            && (units * price).is_finite()
+        {
+            cost.insert(field.to_owned(), json!(units * price));
+            input -= units;
+        }
+    }
+    for (name, value) in usage.as_object().into_iter().flatten() {
+        if matches!(name.as_str(), "input_cached" | "input_cache_write") {
+            continue;
+        }
+        if let (Some(mut units), Some(price)) =
+            (value.as_f64().filter(|n| *n >= 0.), prices[name].as_f64())
+        {
+            if name == "input" {
+                units = input;
+            }
+            if (units * price).is_finite() {
+                cost.insert(name.clone(), json!(units * price));
+            }
+        }
+    }
+    if !cost.is_empty() && !cost.contains_key("total") {
+        cost.insert(
+            "total".to_owned(),
+            json!(cost.values().filter_map(Value::as_f64).sum::<f64>()),
+        );
+    }
+    Value::Object(cost)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::metrics;
+
+    #[test]
+    fn cache_prices_do_not_double_count_inclusive_input() {
+        let prices = json!({"input":2,"output":4,"input_cached_tokens":1,"input_cache_read":1});
+        for payload in [
+            json!({"prompt_tokens":307, "completion_tokens":38, "prompt_cache_hit_tokens":128,
+                "prompt_tokens_details":{"cached_tokens":128}}),
+            json!({"prompt_tokens":307, "completion_tokens":38, "prompt_tokens_details":{"cached_tokens":128}}),
+            json!({"input_tokens":307, "output_tokens":38, "input_tokens_details":{"cached_tokens":128}}),
+            json!({"input_tokens":179, "output_tokens":38, "cache_read_input_tokens":128}),
+        ] {
+            let usage = metrics(&payload);
+            assert_eq!(usage["input"], 307);
+            assert_eq!(usage["input_cached"], 128);
+            assert_eq!(
+                priced_usage(&usage, &prices),
+                json!({"input":358.,"input_cached":128.,"output":152.,"total":638.})
+            );
+            assert_eq!(
+                priced_usage(&usage, &json!({"input":2,"output":4}))["total"],
+                766.
+            );
+            assert_eq!(
+                priced_usage(&usage, &json!({"input":2,"input_cached":0}))["total"],
+                358.
+            );
+        }
+        let usage = metrics(
+            &json!({"input_tokens":10, "cache_read_input_tokens":3, "cache_creation_input_tokens":2}),
+        );
+        assert_eq!(usage["input"], 15);
+        assert_eq!(
+            priced_usage(
+                &usage,
+                &json!({"input":2,"input_cache_creation":5,"input_cache_read":1})
+            )["total"],
+            33.
+        );
+        let invalid = metrics(&json!({"prompt_tokens":7,"prompt_cache_hit_tokens":100}));
+        assert_eq!(priced_usage(&invalid, &prices)["total"], 14.);
+    }
 }

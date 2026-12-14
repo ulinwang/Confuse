@@ -17,6 +17,17 @@ impl std::fmt::Display for TruncatedCompletion {
 
 impl std::error::Error for TruncatedCompletion {}
 
+fn output_limit(parameters: &Value) -> Result<Option<u64>> {
+    match &parameters["max_tokens"] {
+        Value::Null => Ok(None),
+        value => value
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .context("max_tokens must be a positive integer"),
+    }
+}
+
 impl Provider {
     async fn with_key(
         &self,
@@ -163,7 +174,7 @@ impl Provider {
         parameters: &Value,
         before_send: impl FnOnce() -> Result<()> + Send,
     ) -> Result<(String, Value)> {
-        let (route, body) = self.completion_request(model, messages, parameters);
+        let (route, body) = self.completion_request(model, messages, parameters)?;
         let response = self
             .send_request_with_credential(project, route, &body, None, before_send)
             .await?;
@@ -188,21 +199,23 @@ impl Provider {
         project: &str,
         credential: Option<&str>,
     ) -> Result<()> {
-        let messages = [json!({"role":"user","content":"How are you?"})];
-        tokio::time::timeout(
-            Duration::from_secs(22),
+        tokio::time::timeout(Duration::from_secs(22), async {
+            if self.format == "openai" && Self::is_embedding_model(&self.model) {
+                return self.test_embedding(project, &self.model, credential).await;
+            }
             self.complete_with_credential(
                 project,
                 None,
-                &messages,
+                &[json!({"role":"user","content":"Reply with OK."})],
                 &Value::Null,
                 credential,
                 false,
-            ),
-        )
+            )
+            .await?;
+            Ok(())
+        })
         .await
-        .context("Model connection test timed out")??;
-        Ok(())
+        .context("Model connection test timed out")?
     }
 
     async fn complete_with_credential(
@@ -214,7 +227,7 @@ impl Provider {
         credential: Option<&str>,
         reject_truncated: bool,
     ) -> Result<(String, Value)> {
-        let (route, body) = self.completion_request(model, messages, parameters);
+        let (route, body) = self.completion_request(model, messages, parameters)?;
         let value = bounded_json(
             self.send_request_with_credential(project, route, &body, credential, || Ok(()))
                 .await?,
@@ -236,7 +249,7 @@ impl Provider {
             None,
             &[json!({"role":"user","content":prompt})],
             &json!({"max_tokens":2048}),
-        );
+        )?;
         // Each plugin execution may submit only one prompt, even on transport errors.
         let request = client_builder()
             .retry(reqwest::retry::never())
@@ -256,12 +269,26 @@ impl Provider {
         self.completion_text(&response, true)
     }
 
+    // The native DeepSeek endpoint accepts max_completion_tokens but ignores
+    // it. Keep the same bound for generated requests and proxied chat calls.
+    pub(crate) fn normalize_chat_limit(&self, body: &mut Value) {
+        let model = body["model"].as_str().unwrap_or(&self.model);
+        if (self.base.host_str() == Some("api.deepseek.com") || model.starts_with("deepseek-"))
+            && body["max_tokens"].is_null()
+            && let Some(limit) = body
+                .as_object_mut()
+                .and_then(|body| body.remove("max_completion_tokens"))
+        {
+            body["max_tokens"] = limit;
+        }
+    }
+
     fn completion_request(
         &self,
         model: Option<&str>,
         messages: &[Value],
         parameters: &Value,
-    ) -> (&'static str, Value) {
+    ) -> Result<(&'static str, Value)> {
         let model = model.filter(|s| !s.is_empty()).unwrap_or(&self.model);
         let mut body = json!({"model":model,"messages":messages});
         for field in ["temperature", "top_p"] {
@@ -269,7 +296,7 @@ impl Provider {
                 body[field] = parameters[field].clone();
             }
         }
-        let max_tokens = parameters["max_tokens"].as_u64().filter(|n| *n > 0);
+        let max_tokens = output_limit(parameters)?;
         let route = if self.format == "anthropic" {
             let (system, chat): (Vec<_>, Vec<_>) = messages
                 .iter()
@@ -288,10 +315,11 @@ impl Provider {
         } else {
             if let Some(max_tokens) = max_tokens {
                 body["max_completion_tokens"] = json!(max_tokens);
+                self.normalize_chat_limit(&mut body);
             }
             "chat/completions"
         };
-        (route, body)
+        Ok((route, body))
     }
 
     fn completion_result(&self, value: Value, reject_truncated: bool) -> Result<(String, Value)> {
@@ -328,6 +356,29 @@ impl Provider {
         Ok(output)
     }
 
+    pub(crate) fn is_embedding_model(model: &str) -> bool {
+        model.to_ascii_lowercase().contains("embedding")
+    }
+
+    pub(crate) async fn test_embedding(
+        &self,
+        project: &str,
+        model: &str,
+        credential: Option<&str>,
+    ) -> Result<()> {
+        let response = self
+            .send_request_with_credential(
+                project,
+                "embeddings",
+                &json!({"model":model,"input":"test"}),
+                credential,
+                || Ok(()),
+            )
+            .await?;
+        Self::embedding_vector(&bounded_json(response).await?)?;
+        Ok(())
+    }
+
     pub async fn embed(&self, project: &str, text: &str, dimensions: usize) -> Result<Vec<f64>> {
         if self.format != "openai" || self.embedding_model.is_empty() {
             bail!("Choose a configured embeddings model");
@@ -339,8 +390,20 @@ impl Provider {
                 &json!({"model":self.embedding_model,"input":text,"dimensions":dimensions}),
             )
             .await?;
+        let vector = Self::embedding_vector(&value)?;
+        if vector.len() != dimensions {
+            bail!(
+                "Embedding model returned {} dimensions, expected {dimensions}",
+                vector.len()
+            );
+        }
+        Ok(vector)
+    }
+
+    fn embedding_vector(value: &Value) -> Result<Vec<f64>> {
         let raw = value["data"][0]["embedding"]
             .as_array()
+            .filter(|values| !values.is_empty())
             .context("Embedding response has no vector")?;
         let vector = raw
             .iter()
@@ -350,11 +413,8 @@ impl Provider {
                     .context("Invalid embedding component")
             })
             .collect::<Result<Vec<_>>>()?;
-        if vector.len() != dimensions || vector.iter().all(|value| *value == 0.) {
-            bail!(
-                "Embedding model returned {} dimensions, expected {dimensions}",
-                vector.len()
-            );
+        if vector.iter().all(|value| *value == 0.) {
+            bail!("Embedding model returned a zero vector");
         }
         Ok(vector)
     }
@@ -396,8 +456,36 @@ pub(crate) fn metrics(data: &Value) -> Value {
         ("input_cached", &["cache_read_input_tokens"][..]),
         ("input_cache_write", &["cache_creation_input_tokens"][..]),
     ] {
-        if let Some(number) = keys.iter().find_map(|name| data[*name].as_i64()) {
+        if let Some(number) = keys
+            .iter()
+            .find_map(|name| data[*name].as_i64())
+            .filter(|n| *n >= 0)
+        {
             result.insert(name.to_owned(), json!(number));
+        }
+    }
+    // Report total input consistently. Anthropic excludes cache reads/writes
+    // from input_tokens. Chat Completions and Responses already include hits.
+    if let Some(input) = result.get("input").and_then(Value::as_i64) {
+        if data.get("cache_read_input_tokens").is_some()
+            || data.get("cache_creation_input_tokens").is_some()
+        {
+            let total = ["input_cached", "input_cache_write"]
+                .iter()
+                .fold(input, |n, key| {
+                    n.saturating_add(result.get(*key).and_then(Value::as_i64).unwrap_or_default())
+                });
+            result.insert("input".into(), json!(total));
+        } else if let Some(hits) = [
+            &data["prompt_cache_hit_tokens"],
+            &data["prompt_tokens_details"]["cached_tokens"],
+            &data["input_tokens_details"]["cached_tokens"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_i64)
+        .find(|hits| (0..=input).contains(hits))
+        {
+            result.insert("input_cached".into(), json!(hits));
         }
     }
     Value::Object(result)
@@ -406,11 +494,70 @@ pub(crate) fn metrics(data: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, http::StatusCode, routing::post};
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn output_limit_follows_the_selected_model_and_rejects_invalid_limits() -> Result<()> {
+        let provider = Provider::from_value(&json!({
+            "id":"fixture", "name":"local","model":"chat","format":"openai",
+            "baseUrl":"http://127.0.0.1:1/v1"
+        }))?;
+        let parameters = json!({"max_tokens":6});
+        let (_, chat) = provider.completion_request(None, &[], &parameters)?;
+        assert_eq!(chat["max_completion_tokens"], 6);
+        let (_, flash) = provider.completion_request(Some("deepseek-flash"), &[], &parameters)?;
+        assert_eq!(flash["max_tokens"], 6);
+        assert!(flash.get("max_completion_tokens").is_none());
+        for n in [json!(0), json!(-1), json!(2.5)] {
+            assert!(
+                provider
+                    .completion_request(None, &[], &json!({"max_tokens":n}))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connection_test_uses_the_selected_model_and_temporary_credential() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let app = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture");
+                    assert_eq!(body, json!({"model":"Mixed-Embedding","input":"test"}));
+                    Json(json!({"data":[{"embedding":[1]}]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["model"], "chat");
+                    assert!(body["messages"].is_array());
+                    Json(json!({"choices":[{"message":{"content":"OK"}}]}))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for model in ["Mixed-Embedding", "chat"] {
+            let provider = Provider::from_value(&json!({
+                "id":"fixture","name":"local","model":model,"format":"openai",
+                "baseUrl":format!("http://{address}/v1"),
+            }))?;
+            provider.test_connection("project", Some("fixture")).await?;
+        }
+        server.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn plugin_calls_recheck_authorization_and_use_only_the_approved_model() -> Result<()> {
