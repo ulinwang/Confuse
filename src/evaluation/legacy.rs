@@ -286,8 +286,9 @@ mod tests {
         assert!(prompt.contains("Reference answer"));
         let item = &store.resources(project, "experiment-items")?[0];
         let trace = required(item, "traceId")?;
+        let (observations, _) = store.observations(project, Some(trace), None, 1, 0)?;
         assert_eq!(
-            store.experiment_context(project, trace)?["expectedOutput"],
+            store.experiment_context(project, &observations[0])?["expectedOutput"],
             "Reference answer"
         );
         // The rule sees the trace while the experiment is still waiting on its

@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS dataset_item_history(
     deleted INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project,dataset,item,version_ms)
 );
 CREATE INDEX IF NOT EXISTS dataset_history_versions ON dataset_item_history(project,dataset,version_ms DESC);
+CREATE INDEX IF NOT EXISTS experiment_item_trace ON resources(project,json_extract(data,'$.traceId'))
+    WHERE kind='experiment-items';
 CREATE INDEX IF NOT EXISTS dataset_item_source ON resources(
     project,json_extract(data,'$.sourceTraceId'),json_extract(data,'$.sourceObservationId'))
     WHERE kind='dataset-items';

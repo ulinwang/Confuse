@@ -1,15 +1,15 @@
 //! A single provider contract for definition writes, tests and background runs.
 //! Extension package discovery and permissions belong to the plugin host.
-use super::{INTERNAL_SOURCE, code, judge, rules::Job};
+use super::{INTERNAL_SOURCE, code, judge, rules::Job, worker};
 use crate::{
     model::now_ns,
     plugins,
     providers::{Completion, record_completion},
     shared::required,
-    store::Store,
+    store::{Store, decode},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 
@@ -113,24 +113,36 @@ pub(super) fn check(conn: &Connection, project: &str, definition: &Value) -> Res
     (resolve(definition)?.check)(conn, project, definition)
 }
 
-// A worker holds a snapshot of the sample while the provider runs. Observation
-// IDs alone are not unique across traces or projects.
+// Ingestion may replace an observation in place, or reuse its IDs after a
+// deletion. Check the same evaluator inputs before sending and at score commit.
 pub(super) fn ensure_target(conn: &Connection, project: &str, sample: &Value) -> Result<()> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM observations o JOIN traces t ON t.project=o.project AND t.id=o.trace
-            WHERE o.project=?1 AND o.trace=?2 AND o.id=?3
-        )",
-        params![
-            project,
-            required(sample, "traceId")?,
-            required(sample, "id")?
-        ],
-        |row| row.get(0),
-    )?;
+    let trace_id = required(sample, "traceId")?;
+    let (observation, trace): (String, String) = conn.query_row(
+        "SELECT o.data,t.data FROM observations o JOIN traces t ON t.project=o.project AND t.id=o.trace
+         WHERE o.project=?1 AND o.trace=?2 AND o.id=?3",
+        params![project, trace_id, required(sample, "id")?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?.context("Evaluation target trace or observation no longer exists")?;
+    let observation = decode(&observation)?;
+    let experiment = Store::experiment_context_on(conn, project, &observation)?;
+    let current = worker::evaluation_sample(&observation, &decode(&trace)?, project, &experiment);
+    // Ignore unrelated trace updates, e.g. tags or an additional sibling span.
+    let fields = [
+        "startTime",
+        "input",
+        "output",
+        "metadata",
+        "toolCalls",
+        "threads",
+        "experimentId",
+        "experimentItemId",
+        "isExperimentItemRootSpan",
+        "experimentItemExpectedOutput",
+        "experimentItemMetadata",
+    ];
     ensure!(
-        exists,
-        "Evaluation target trace or observation no longer exists"
+        fields.iter().all(|&key| current[key] == sample[key]),
+        "Evaluation target changed while evaluating"
     );
     Ok(())
 }
@@ -191,9 +203,8 @@ pub(super) async fn evaluate(
         before_send: &|db| {
             if let Some(job) = job {
                 job.ensure_current(db, project)?;
-                ensure_target(db, project, sample)?;
             }
-            Ok(())
+            ensure_target(db, project, sample)
         },
     })
     .await;

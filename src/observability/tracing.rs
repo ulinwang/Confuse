@@ -214,7 +214,7 @@ pub(crate) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                         value["toolCalls"] = observation.metadata["toolCalls"].clone();
                     }
                     if name == "events.experimentBatchIO" {
-                        let context = store.experiment_context(project, trace)?;
+                        let context = store.experiment_context(project, &observation)?;
                         value["experimentItemExpectedOutput"] = context["expectedOutput"].clone();
                         value["experimentItemMetadata"] = context["metadata"].clone();
                     }

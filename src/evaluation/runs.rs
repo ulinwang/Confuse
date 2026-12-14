@@ -38,7 +38,7 @@ pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<
     let observation = projections::observation(store, project, trace, id)?
         .ok_or_else(|| fail("NOT_FOUND", "Observation not found"))?;
     let trace = store.trace(project, trace)?.context("Trace not found")?;
-    let experiment = store.experiment_context(project, &trace.id)?;
+    let experiment = store.experiment_context(project, &observation)?;
     let data = worker::evaluation_sample(&observation, &trace, project, &experiment);
     let mut result = registry::evaluate(
         store,
@@ -62,7 +62,8 @@ pub(crate) async fn test(store: &Store, project: &str, input: &Value) -> Result<
     }
     store.transaction(|tx| {
         if result["success"] == true
-            && let Err(error) = registry::check_result(tx, project, &definition, &result)
+            && let Err(error) = registry::ensure_target(tx, project, &data)
+                .and_then(|_| registry::check_result(tx, project, &definition, &result))
         {
             result = json!({
                 "success":false, "error":error.to_string(), "durationMs":result["durationMs"],
@@ -469,11 +470,54 @@ mod tests {
                 observation: Some(Observation {
                     id: span.into(),
                     trace_id: trace.into(),
+                    input: json!("in"),
+                    output: json!("out"),
                     ..Default::default()
                 }),
                 root: true,
             }],
         )
+    }
+
+    fn target_sample(store: &Store, project: &str) -> Result<Value> {
+        let trace = store.trace(project, "t")?.unwrap();
+        let observation = projections::observation(store, project, "t", "s")?.unwrap();
+        Ok(worker::evaluation_sample(
+            &observation,
+            &trace,
+            project,
+            &store.experiment_context(project, &observation)?,
+        ))
+    }
+
+    fn put_reference(store: &Store, project: &str, expected: &str) -> Result<()> {
+        store.put_resource(
+            project,
+            "experiments",
+            json!({"id":"exp","status":"Complete"}),
+        )?;
+        store.put_resource(project, "experiment-items", json!({"id":"row","traceId":"t",
+            "experimentId":"exp","datasetItemId":"item","expectedOutput":expected,"datasetItemMetadata":{}}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_reference_invalidates_a_pending_sample() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        put_target(&store, project, "t", "s")?;
+        put_reference(&store, project, "out")?;
+        let sample = target_sample(&store, project)?;
+        store.access(|db| registry::ensure_target(db, project, &sample))?;
+        put_reference(&store, project, "new answer")?;
+        let error = store
+            .access(|db| registry::ensure_target(db, project, &sample))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Evaluation target changed while evaluating"
+        );
+        Ok(())
     }
 
     #[test]
@@ -485,7 +529,7 @@ mod tests {
         put_target(&store, project, "t", "sibling")?;
         put_target(&store, project, "other", "s")?;
         put_target(&store, &other.id, "t", "s")?;
-        let sample = json!({"traceId":"t","id":"s"});
+        let sample = target_sample(&store, project)?;
         let run = Run {
             evaluator: "code",
             rule: "batch",
@@ -561,9 +605,9 @@ mod tests {
             "sourceCodeLanguage":"TYPESCRIPT","sourceCode":source,"sourceJavaScript":source}}),
             false,
         )?;
-        let sample = json!({"traceId":"t","id":"s","input":"in","output":"out",
-            "experimentId":"exp","experimentItemExpectedOutput":"out"});
         put_target(&store, project, "t", "s")?;
+        put_reference(&store, project, "out")?;
+        let sample = target_sample(&store, project)?;
         let assignment = json!({"evaluatorId":id});
         store.access(|conn| {
             Ok(conn.execute_batch(

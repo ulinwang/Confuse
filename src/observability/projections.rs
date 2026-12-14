@@ -191,21 +191,18 @@ pub(crate) fn event_rows_with_io(
                 return None;
             }
             let mut row = event_wire(&item, trace, project, true);
-            if trace.source == "Experiment"
-                && input["filter"].as_array().is_some_and(|filters| {
-                    filters.iter().any(|filter| {
-                        filter["column"].as_str().is_some_and(|column| {
-                            column.starts_with("experiment") || column == "isExperimentItemRootSpan"
-                        })
+            if input["filter"].as_array().is_some_and(|filters| {
+                filters.iter().any(|filter| {
+                    filter["column"].as_str().is_some_and(|column| {
+                        column.starts_with("experiment") || column == "isExperimentItemRootSpan"
                     })
                 })
-            {
-                let context = store.experiment_context(project, &trace.id).ok()?;
+            }) {
+                let context = store.experiment_context(project, &item).ok()?;
                 row["experimentId"] = context["experimentId"].clone();
                 row["experimentName"] = context["experimentName"].clone();
                 row["experimentDatasetId"] = context["datasetId"].clone();
-                row["isExperimentItemRootSpan"] =
-                    json!(context.is_object() && item.parent_id.is_none());
+                row["isExperimentItemRootSpan"] = json!(context["isRoot"] == true);
             }
             if let Some(names) = topics.get(&trace.id) {
                 row["topics"] = names.clone();

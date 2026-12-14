@@ -221,7 +221,25 @@ fn packed_offline_evaluator_pins_versions_and_runs_on_backfill_and_new_observati
             "evaluatorAssignments":[{"evaluatorId":failing["id"]},{"evaluatorId":id}]
         }),
     );
-    sample(&store, PROJECT, "live", "OK");
+    // This SDK observation only matches the experiment reference, not the configured default.
+    sample(&store, PROJECT, "live", "Different");
+    store
+        .put_resource(
+            PROJECT,
+            "experiments",
+            json!({"id":"trial","status":"Complete","datasetId":"set"}),
+        )
+        .unwrap();
+    store
+        .put_resource(
+            PROJECT,
+            "experiment-items",
+            json!({
+                "id":"row-1","experimentId":"trial","traceId":"live","observationId":"live-span",
+                "datasetItemId":"test","expectedOutput":"Different","datasetItemMetadata":{}
+            }),
+        )
+        .unwrap();
     let batch = backfill(&mut app, json!([id]));
     assert_eq!(batch["status"], "COMPLETED");
     let until = Instant::now() + Duration::from_secs(20);

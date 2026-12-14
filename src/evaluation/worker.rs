@@ -84,10 +84,7 @@ async fn poll(store: &Store, project: &str, rule: &Value, until: i64) -> Result<
             .map(|row| {let (data,time)=row?; Ok((decode::<Trace>(&data)?,time))}).collect::<Result<Vec<_>>>()
     })?;
     for (trace, received) in ready {
-        let target_is_experiment = trace.source == "Experiment";
-        if rule["targetObject"] != EXPERIMENT || target_is_experiment {
-            evaluate_trace(store, project, rule, &trace).await?;
-        }
+        evaluate_trace(store, project, rule, &trace).await?;
         let active = store.access(|conn| {
             Ok(conn.execute(
                 "UPDATE resources SET data=json_set(data,
@@ -115,16 +112,14 @@ async fn poll(store: &Store, project: &str, rule: &Value, until: i64) -> Result<
 async fn evaluate_trace(store: &Store, project: &str, rule: &Value, trace: &Trace) -> Result<()> {
     let (observations, _) =
         store.observations(project, Some(&trace.id), None, i64::MAX as usize, 0)?;
-    let experiment = if trace.source == "Experiment" {
-        store.experiment_context(project, &trace.id)?
-    } else {
-        Value::Null
-    };
     for observation in observations {
+        // SDK observations can also carry experiment references.
+        let experiment = store.experiment_context(project, &observation)?;
+        if rule["targetObject"] == EXPERIMENT && experiment["isRoot"] != true {
+            continue;
+        }
         let row = evaluation_sample(&observation, trace, project, &experiment);
-        if !includes(&row, &rule["filter"])
-            || (rule["targetObject"] == EXPERIMENT && row["isExperimentItemRootSpan"] != true)
-        {
+        if !includes(&row, &rule["filter"]) {
             continue;
         }
         evaluate_sample(store, project, Job::Live(rule), &row).await?;
@@ -143,8 +138,8 @@ pub(super) fn evaluation_sample(
     row["experimentDatasetId"] = experiment["datasetId"].clone();
     row["experimentId"] = experiment["experimentId"].clone();
     row["experimentName"] = experiment["experimentName"].clone();
-    row["isExperimentItemRootSpan"] =
-        json!(experiment.is_object() && observation.parent_id.is_none());
+    row["experimentItemId"] = experiment["itemId"].clone();
+    row["isExperimentItemRootSpan"] = json!(experiment["isRoot"] == true);
     row["experimentItemExpectedOutput"] = experiment["expectedOutput"].clone();
     row["experimentItemMetadata"] = experiment["metadata"].clone();
     row
@@ -180,7 +175,7 @@ async fn process_batch(store: &Store, project: &str, job: &Value) -> Result<()> 
             store.trace(project, trace_id)?,
             observation(store, project, trace_id, observation_id)?,
         ) {
-            let context = store.experiment_context(project, trace_id)?;
+            let context = store.experiment_context(project, &observation)?;
             let row = evaluation_sample(&observation, &trace, project, &context);
             evaluate_sample(store, project, Job::Backfill(job), &row).await?;
         }
@@ -214,6 +209,92 @@ mod tests {
                 "value":["langfuse-code-eval","langfuse-llm-as-a-judge","confuse-plugin-eval"]},
             {"column":"isRootObservation","type":"boolean","operator":"=","value":true}
         ]})
+    }
+
+    #[tokio::test]
+    async fn sdk_experiment_rules_use_only_the_reference_bound_to_each_observation() -> Result<()> {
+        use crate::evaluation::{catalog, rules};
+        use crate::observability::projections::event_rows;
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        let source = r#"function evaluate(ctx){return {scores:[{name:"Exact",dataType:"BOOLEAN",
+            value:ctx.observation.output===ctx.experiment.itemExpectedOutput}]}}"#;
+        let evaluator = catalog::save(
+            &store,
+            project,
+            &json!({
+                "name":"Exact","definition":{"type":"CODE","sourceCodeLanguage":"TYPESCRIPT",
+                "sourceCode":source,"sourceJavaScript":source}
+            }),
+            false,
+        )?;
+        let rule = rules::change(
+            &store,
+            project,
+            "create",
+            &json!({
+                "name":"SDK experiment","enabled":true,"sampling":1,"filter":[],"targetObject":"experiment",
+                "evaluatorAssignments":[{"evaluatorId":evaluator}]
+            }),
+        )?;
+        let now = now_ns();
+        let trace = Trace {
+            id: "sdk".into(),
+            source: "SDK".into(),
+            start_ns: now,
+            received_ns: now,
+            ..Default::default()
+        };
+        store.put_resource(
+            project,
+            "experiments",
+            json!({"id":"exp","datasetId":"dataset"}),
+        )?;
+        for id in ["first", "second", "unrelated"] {
+            store.ingest(
+                project,
+                &[Record {
+                    trace: trace.clone(),
+                    observation: Some(Observation {
+                        id: id.into(),
+                        trace_id: trace.id.clone(),
+                        output: json!(id),
+                        start_ns: now,
+                        ..Default::default()
+                    }),
+                    root: true,
+                }],
+            )?;
+            if id != "unrelated" {
+                store.put_resource(
+                    project,
+                    "experiment-items",
+                    json!({
+                        "id":id,"experimentId":"exp","datasetItemId":id,"traceId":trace.id,
+                        "observationId":id,"expectedOutput":id
+                    }),
+                )?;
+            }
+        }
+        let filtered = event_rows(
+            &store,
+            project,
+            &json!({"filter":[
+                {"type":"boolean","column":"isExperimentItemRootSpan","operator":"=","value":true}
+            ]}),
+        )?;
+        assert_eq!(filtered.len(), 2);
+        poll(&store, project, &rule, now + 1).await?;
+        let (scores, count) = store.scores(project, Some("sdk"), None, 10, 0)?;
+        assert_eq!(count, 2);
+        for id in ["first", "second"] {
+            assert!(
+                scores
+                    .iter()
+                    .any(|s| s["observationId"] == id && s["value"] == 1)
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
