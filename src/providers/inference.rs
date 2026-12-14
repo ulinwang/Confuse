@@ -229,8 +229,9 @@ impl Provider {
         &self,
         project: &str,
         prompt: &str,
+        usage: &mut Value,
         before_send: impl FnOnce() -> Result<()> + Send,
-    ) -> Result<(String, Value)> {
+    ) -> Result<String> {
         let (route, body) = self.completion_request(
             None,
             &[json!({"role":"user","content":prompt})],
@@ -249,7 +250,10 @@ impl Provider {
         if !response.status().is_success() {
             bail!("{} returned HTTP {}", self.name, response.status().as_u16());
         }
-        self.completion_result(bounded_json(response).await?, true)
+        let response = bounded_json(response).await?;
+        // The provider can bill for a truncated or empty answer.
+        *usage = metrics(&response["usage"]);
+        self.completion_text(&response, true)
     }
 
     fn completion_request(
@@ -291,6 +295,13 @@ impl Provider {
     }
 
     fn completion_result(&self, value: Value, reject_truncated: bool) -> Result<(String, Value)> {
+        Ok((
+            self.completion_text(&value, reject_truncated)?,
+            metrics(&value["usage"]),
+        ))
+    }
+
+    fn completion_text(&self, value: &Value, reject_truncated: bool) -> Result<String> {
         if reject_truncated
             && (value["stop_reason"] == "max_tokens"
                 || value["choices"][0]["finish_reason"] == "length")
@@ -314,7 +325,7 @@ impl Provider {
         if output.trim().is_empty() {
             bail!("{} returned no text", self.name);
         }
-        Ok((output, metrics(&value["usage"])))
+        Ok(output)
     }
 
     pub async fn embed(&self, project: &str, text: &str, dimensions: usize) -> Result<Vec<f64>> {
@@ -429,18 +440,19 @@ mod tests {
             }))
         };
         let provider = configured("openai")?;
+        let mut usage = Value::Null;
         let blocked = provider
-            .plugin_completion("project", "private", || bail!("grant revoked"))
+            .plugin_completion("project", "private", &mut usage, || bail!("grant revoked"))
             .await;
         assert_eq!(blocked.unwrap_err().to_string(), "grant revoked");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        let (text, usage) = provider
-            .plugin_completion("project", "prompt", || Ok(()))
+        let text = provider
+            .plugin_completion("project", "prompt", &mut usage, || Ok(()))
             .await?;
         assert_eq!(text, "answer");
         assert_eq!(usage, json!({"input":3,"output":7,"total":10}));
         let error = configured("anthropic")?
-            .plugin_completion("project", "prompt", || Ok(()))
+            .plugin_completion("project", "prompt", &mut usage, || Ok(()))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("HTTP 307"));

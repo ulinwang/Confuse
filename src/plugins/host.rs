@@ -146,15 +146,14 @@ async fn execute(
             .as_str()
             .filter(|v| !v.trim().is_empty() && v.len() <= 65536)
             .context("prepare must return a non-empty prompt of at most 64 KiB")?;
-        let (text, metrics) = provider
-            .plugin_completion(project, prompt, || {
+        let text = provider
+            .plugin_completion(project, prompt, usage, || {
                 store.access(|db| {
                     plugin.current(db, project)?;
                     before_send(db)
                 })
             })
             .await?;
-        *usage = metrics;
         store.access(|db| plugin.current(db, project))?;
         ensure!(
             text.len() <= OUTPUT,
