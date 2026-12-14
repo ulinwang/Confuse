@@ -30,27 +30,35 @@ pub const FACETS: [(&str, &str, &str); 4] = [
     (
         "intent",
         "Intent",
-        "Describe what the user was trying to accomplish as a short verb phrase.",
+        "Return a short verb phrase in the user's language naming the goal and specific feature.",
     ),
     (
         "sentiment",
         "Sentiment",
-        "Classify the user's expressed reaction as Positive, Neutral, Mixed or Negative; give the concrete signal.",
+        "Classify only the user's expressed reaction. If there is no reaction, return exactly Neutral with no explanation. Otherwise give one label (Positive, Neutral, Mixed or Negative) followed by a short quote supporting it. Omit the task and the assistant's response.",
     ),
     (
         "outcome",
         "Outcome",
-        "Describe the result and whether it was completed, partial, unconfirmed or blocked.",
+        "Start with completed, partial, unconfirmed or blocked. Give one short clause about the result. A plan alone is unconfirmed.",
     ),
     (
         "issues",
         "Issues",
-        "Describe the most consequential failure clearly. Use not_applicable if there was no relevant issue.",
+        "If there is no evidence of a failure, return exactly not_applicable. Report only an explicitly observed error, a user correction of the Agent, or an admitted mistake in this interaction. Missing details, truncated text, unverified success, a plan, or the bug the user asked to fix do not qualify. When unsure return exactly not_applicable. Otherwise name the observed failure in one short phrase in the user's language.",
     ),
 ];
 
 pub fn facets() -> Vec<Value> {
     FACETS.iter().map(|(id,name,description)|json!({"id":id,"name":name,"description":description,"isBuiltIn":true,"active":true})).collect()
+}
+
+// Editing a built-in prompt keeps its ID and isBuiltIn flag, but increments
+// the version. Only these original prompts specify fixed label sets.
+fn grouped_by_label(definition: &Value) -> bool {
+    matches!(definition["id"].as_str(), Some("sentiment" | "outcome"))
+        && definition["isBuiltIn"] == true
+        && definition["versions"][0]["version"] == 1
 }
 
 pub(crate) fn facet_versions(store: &Store, project: &str) -> Result<Vec<Value>> {

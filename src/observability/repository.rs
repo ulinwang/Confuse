@@ -4,6 +4,22 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+fn observation_queries(by_trace: bool) -> (String, String) {
+    // A trace lookup can use the (project, trace, id) primary key. Unary +
+    // keeps SQLite from scanning the project's time index to satisfy ORDER BY.
+    let (scope, order) = if by_trace {
+        ("trace=?2", "+start_ns,id")
+    } else {
+        ("?2 IS NULL", "start_ns,id")
+    };
+    let from =
+        format!("FROM observations WHERE project=?1 AND {scope} AND (?3 IS NULL OR kind=?3)");
+    (
+        format!("SELECT COUNT(*) {from}"),
+        format!("SELECT data {from} ORDER BY {order} LIMIT ?4 OFFSET ?5"),
+    )
+}
+
 impl Store {
     pub fn trace(&self, project: &str, id: &str) -> Result<Option<Trace>> {
         self.access(|conn| {
@@ -82,12 +98,25 @@ impl Store {
         offset: usize,
     ) -> Result<(Vec<Observation>, usize)> {
         self.access(|conn| {
-            const WHERE: &str = "FROM observations WHERE project=?1 AND (?2 IS NULL OR trace=?2) AND (?3 IS NULL OR kind=?3)";
-            let count=conn.query_row(&format!("SELECT COUNT(*) {WHERE}"),params![project,trace,kind],|r|r.get::<_,i64>(0))?;
-            let mut stmt = conn.prepare(&format!("SELECT data {WHERE} ORDER BY start_ns,id LIMIT ?4 OFFSET ?5"))?;
-            let observations = stmt.query_map(params![project,trace,kind,i64::try_from(limit)?,i64::try_from(offset)?], |row|row.get::<_,String>(0))?
-                .map(|r| decode(&r?)).collect::<Result<Vec<_>>>()?;
-            Ok((observations,usize::try_from(count)?))
+            let (count_sql, page_sql) = observation_queries(trace.is_some());
+            let count = conn
+                .prepare_cached(&count_sql)?
+                .query_row(params![project, trace, kind], |row| row.get::<_, i64>(0))?;
+            let mut stmt = conn.prepare_cached(&page_sql)?;
+            let observations = stmt
+                .query_map(
+                    params![
+                        project,
+                        trace,
+                        kind,
+                        i64::try_from(limit)?,
+                        i64::try_from(offset)?
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .map(|r| decode(&r?))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((observations, usize::try_from(count)?))
         })
     }
 
@@ -166,5 +195,72 @@ impl Store {
                 |r| r.get(0),
             )?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::Record, store::DEFAULT_PROJECT};
+
+    #[test]
+    fn trace_observation_lookups_seek_by_project_and_trace() -> Result<()> {
+        let (count, page) = observation_queries(true);
+        Store::memory()?.access(|conn| {
+            for (sql, args) in [
+                (count, params![DEFAULT_PROJECT, "trace", "GENERATION"]),
+                (
+                    page,
+                    params![DEFAULT_PROJECT, "trace", "GENERATION", 512, 0],
+                ),
+            ] {
+                let plan = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map(args, |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("project=? AND trace=?")),
+                    "{plan:?}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn observation_pages_preserve_scope_counts_and_tie_order() -> Result<()> {
+        let store = Store::memory()?;
+        let records = [
+            ("first", "c", 2, "GENERATION"),
+            ("first", "b", 2, "GENERATION"),
+            ("first", "d", 1, "GENERATION"),
+            ("first", "a", 1, "TOOL"),
+            ("other", "e", 0, "GENERATION"),
+        ]
+        .map(|(trace, id, start_ns, kind)| Record {
+            trace: Trace {
+                id: trace.into(),
+                ..Default::default()
+            },
+            observation: Some(Observation {
+                trace_id: trace.into(),
+                id: id.into(),
+                start_ns,
+                kind: kind.into(),
+                ..Default::default()
+            }),
+            root: true,
+        });
+        store.ingest(DEFAULT_PROJECT, &records)?;
+        let page = |trace, kind| -> Result<_> {
+            let (rows, total) = store.observations(DEFAULT_PROJECT, trace, kind, 1, 1)?;
+            Ok((rows[0].id.clone(), total))
+        };
+        assert_eq!(page(Some("first"), Some("GENERATION"))?, ("b".into(), 3));
+        assert_eq!(page(Some("first"), None)?, ("d".into(), 4));
+        assert_eq!(page(None, Some("GENERATION"))?, ("d".into(), 4));
+        assert_eq!(page(None, None)?, ("a".into(), 5));
+        Ok(())
     }
 }
