@@ -1,3 +1,6 @@
+mod evaluation;
+pub(crate) use evaluation::{evaluation_item, record_manual_score};
+use evaluation::{finish_run, recover_evaluation};
 pub(crate) mod items;
 mod repository;
 use crate::{
@@ -217,7 +220,10 @@ fn experiment(mut job: Value) -> Value {
     job["itemCount"] = json!(
         job["completed"].as_u64().unwrap_or_default() + job["failed"].as_u64().unwrap_or_default()
     );
-    job["errorCount"] = json!(job["failed"].as_u64().unwrap_or_default());
+    job["errorCount"] = json!(
+        job["failed"].as_u64().unwrap_or_default()
+            + job["evaluationFailed"].as_u64().unwrap_or_default()
+    );
     if !job["prompts"].is_array() {
         job["prompts"] = json!([]);
     }
@@ -487,6 +493,7 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
     store.put_resource(project, "experiments", json!({"id":id,"status":"Running"}))?;
     let mut complete = 0;
     let mut failures = 0;
+    let evaluator = job["evaluator"].as_str().filter(|s| !s.is_empty());
     let version = dataset_history::requested(job, "datasetVersion")?;
     for item in dataset_history::items_at(store, project, dataset, version)?
         .into_iter()
@@ -494,7 +501,14 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
     {
         let item_id = required(&item, "id")?;
         let run_id = stable_id(&[id, item_id], 16);
-        if let Some(saved) = store.resource(project, "experiment-items", &run_id)? {
+        let saved = store.transaction(|tx| {
+            let saved = read_resource(tx, project, "experiment-items", &run_id)?;
+            if let (Some(saved), Some(reference)) = (&saved, evaluator) {
+                recover_evaluation(tx, project, saved, reference)?;
+            }
+            Ok(saved)
+        })?;
+        if let Some(saved) = saved {
             // Both outcomes are final for this run. Older completed items did
             // not carry a status and must not cause a second model request.
             if saved["status"] == "Failed" {
@@ -553,34 +567,62 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
                     entry.trace.received_ns = now_ns();
                     Store::write_records(tx, project, std::slice::from_ref(&entry))?;
                     let trace = &entry.trace.id;
-                    Store::write_resource(tx, project, "experiment-items", json!({
+                    let mut saved = json!({
                         "id":run_id,"experimentId":id,"datasetItemId":item_id,
                         "traceId":trace,"output":output,"input":item["input"],
                         "expectedOutput":item["expectedOutput"],"datasetItemMetadata":item["metadata"],
                         "datasetItemVersion":item["validFrom"],"score":null,"status":"Complete"
-                    }))?;
-                    let Some(reference) = job["evaluator"].as_str().filter(|s| !s.is_empty()) else {
-                        return Ok(None);
-                    };
-                    let Some(evaluator) = read_resource(tx, project, "evaluators", reference)? else {
-                        return Ok(None);
-                    };
-                    Claim::reserve(tx, project, trace, evaluator)
+                    });
+                    let mut claim = None;
+                    if let Some(reference) = evaluator {
+                        if let Some(judge) = read_resource(tx, project, "evaluators", reference)? {
+                            claim = Claim::reserve(tx, project, trace, judge)?;
+                            if let Some(claim) = &claim {
+                                saved["status"] = json!("Running");
+                                saved["evaluatorId"] = json!(claim.evaluator_id()?);
+                                saved["evaluationStatus"] = json!("Running");
+                            }
+                        } else {
+                            saved["status"] = json!("Partial");
+                            saved["evaluatorReference"] = json!(reference);
+                            saved["evaluationStatus"] = json!("Failed");
+                            saved["evaluationError"] = json!("Evaluator not found");
+                        }
+                    }
+                    Store::write_resource(tx, project, "experiment-items", saved)?;
+                    Ok(claim)
                 })?;
                 if let Some(claim) = claim {
                     let result = claim.run(store, project, &item["expectedOutput"]).await;
                     store.transaction(|tx| {
-                        // Do not recreate a run item deleted or replaced during evaluation.
-                        let current = read_resource(tx, project, "experiment-items", &run_id)?;
-                        if !current.is_some_and(|row| row["traceId"] == entry.trace.id) {
+                        // Do not recreate a deleted item, overwrite a replacement,
+                        // or let a late failure erase a successful manual score.
+                        let Some(current) =
+                            read_resource(tx, project, "experiment-items", &run_id)?
+                        else {
+                            return Ok(());
+                        };
+                        if current["traceId"] != entry.trace.id
+                            || current["evaluationStatus"] != "Running"
+                        {
                             return Ok(());
                         }
+                        let result = match result {
+                            Ok(_) if current["expectedOutput"] != item["expectedOutput"] => Err(
+                                anyhow::anyhow!("Experiment reference changed while evaluating"),
+                            ),
+                            Ok(score) => claim
+                                .finish(tx, project, score)?
+                                .context("Evaluation target no longer exists"),
+                            Err(error) => Err(error),
+                        };
                         let update = match result {
-                            Ok(score) => {
-                                let score = claim.finish(tx, project, score)?;
-                                json!({"id":run_id,"score":score})
+                            Ok(score) => json!({"id":run_id,"status":"Complete","score":score,
+                                "evaluationStatus":"Complete"}),
+                            Err(error) => {
+                                json!({"id":run_id,"status":"Partial","evaluationStatus":"Failed",
+                                "evaluationError":error.to_string()})
                             }
-                            Err(error) => json!({"id":run_id,"evaluationError":error.to_string()}),
                         };
                         Store::write_resource(tx, project, "experiment-items", update)?;
                         Ok(())
@@ -599,24 +641,24 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
             }
         }
     }
-    let status = if failures == 0 {
-        "Complete"
-    } else if complete == 0 {
-        "Failed"
+    let evaluation_failures = store
+        .transaction(|tx| finish_run(tx, project, job, complete, failures, json!(iso(now_ns()))))?;
+    let summary = if evaluation_failures > 0 {
+        format!(
+            "Generated {complete} · Generation errors {failures} · Evaluation errors {evaluation_failures}"
+        )
     } else {
-        "Partial"
+        format!("{complete} completed · {failures} failed")
     };
-    store.put_resource(
-        project,
-        "experiments",
-        json!({"id":id,"status":status,"finishedAt":iso(now_ns()),
-        "completed":complete,"failed":failures}),
-    )?;
     store.notify(
         project,
         "Experiment",
-        &format!("{complete} completed · {failures} failed"),
-        if failures == 0 { "success" } else { "warning" },
+        &summary,
+        if failures == 0 && evaluation_failures == 0 {
+            "success"
+        } else {
+            "warning"
+        },
         Some(id),
         true,
     )?;
