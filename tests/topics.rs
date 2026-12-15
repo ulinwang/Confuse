@@ -178,6 +178,10 @@ async fn topics_runs_local_models_keeps_snapshots_and_resolves_project_scoped_re
     labels.as_object_mut().unwrap().remove("id");
     labels["mode"] = json!("snapshot");
     labels["facetIds"] = json!(["sentiment", "outcome"]);
+    // Classification on a snapshot should be reusable by the live map even
+    // when the latter has a different embedding model and width.
+    labels["dimensions"] = json!(128);
+    labels["embeddingModel"] = json!("other-vector");
     labels["fromTimestamp"] = json!(iso(NOW - 1_000_000_000_000));
     labels["toTimestamp"] = json!(iso(NOW - 90_000_000_000));
     let labels = topics::save(&store, DEFAULT_PROJECT, labels).unwrap();
@@ -219,6 +223,8 @@ async fn topics_runs_local_models_keeps_snapshots_and_resolves_project_scoped_re
         ]
     );
     assert!(outcome["assignments"][3]["topicStableId"].is_null());
+    let remaining = topics::estimate(&store, DEFAULT_PROJECT, &live, NOW).unwrap();
+    assert_eq!(remaining["summaryCalls"], 48, "only semantic facets remain");
     let run = topics::process(&store, DEFAULT_PROJECT, live.clone(), NOW)
         .await
         .unwrap();

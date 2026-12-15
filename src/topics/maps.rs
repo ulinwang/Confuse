@@ -689,19 +689,19 @@ mod tests {
                 "format":"openai","baseUrl":"http://127.0.0.1:12345/v1"
             }),
         )?;
-        let map = topics::save(
+        let mut map = topics::save(
             &store,
             project,
             json!({
                 "name":"Labels","mode":"live","facetIds":["sentiment"],
+                "summaryModel":"override-summary",
                 "summaryProvider":provider["id"],"embeddingProvider":provider["id"],"namingProvider":provider["id"]
             }),
         )?;
-        let definition = topics::facet_versions(&store, project)?
-            .into_iter()
-            .find(|row| row["id"] == "sentiment")
-            .unwrap();
-        let key = SummaryModels::load(&store, project, &map)?.key(&definition)?;
+        let models = SummaryModels::load(&store, project, &map)?;
+        let definitions = topics::facet_versions(&store, project)?;
+        let key =
+            |facet: &str| models.key(definitions.iter().find(|row| row["id"] == facet).unwrap());
         let now = now_ns();
         store.ingest(
             project,
@@ -716,15 +716,6 @@ mod tests {
                 observation: None,
             }],
         )?;
-        store.access(|conn| {
-            conn.execute(
-                "INSERT INTO topic_summaries VALUES(?1,'trace','sentiment',?2,?3,'Neutral','[]')",
-                params![project, key, now],
-            )?;
-            Ok(())
-        })?;
-        assert!(has_summaries(&store, project, false)?);
-        assert!(!has_summaries(&store, project, true)?);
         let count = || {
             preview(
                 &store,
@@ -733,6 +724,34 @@ mod tests {
                 &json!({"facets":[{"facetId":"sentiment"}]}),
             )
         };
+        // The old free-text sentiment facet used the same signature as intent.
+        let insert = |signature: &str, text: &str, vector: &str| {
+            store.access(|conn| {
+                conn.execute(
+                    "INSERT INTO topic_summaries VALUES(?1,'trace','sentiment',?2,?3,?4,?5)",
+                    params![project, signature, now, text, vector],
+                )?;
+                Ok(())
+            })
+        };
+        insert(&key("sentiment")?, "Neutral", "[]")?;
+        assert!(has_summaries(&store, project, false)?);
+        assert!(!has_summaries(&store, project, true)?);
+        insert(&key("intent")?, "The user expressed a concern", "[1]")?;
+        assert_eq!(count()?["summarizedCount"], 1);
+        map["dimensions"] = json!(128);
+        map["embeddingModel"] = json!("override-vector");
+        let mut map = topics::save(&store, project, map)?;
+        assert_eq!(
+            setup::config(&store, project)?["embedding"]["model"],
+            "override-vector"
+        );
+        assert_eq!(count()?["summarizedCount"], 1);
+        map["summaryModel"] = json!("different-summary");
+        let mut map = topics::save(&store, project, map)?;
+        assert_eq!(count()?["summarizedCount"], 0);
+        map["summaryModel"] = json!("override-summary");
+        topics::save(&store, project, map)?;
         assert_eq!(count()?["summarizedCount"], 1);
         setup::request(&store,project,"topics.saveFacet",&json!({
             "facetId":"sentiment","name":"Sentiment","prompt":"Describe the user's reaction freely."

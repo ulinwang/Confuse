@@ -102,17 +102,21 @@ pub(super) fn stored_map_models(store: &Store, project: &str) -> Result<Value> {
     let slot = |name: &str, field: &str| {
         map.and_then(|map| {
             let connection = store.provider(project, map[name].as_str()?).ok()?;
-            let model = if field == "embeddingModel" {
-                connection.embedding_model
+            let default = if field == "embeddingModel" {
+                &connection.embedding_model
             } else {
-                connection.model
+                &connection.model
             };
+            let model = map[field]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default);
             Some(json!({ "provider": connection.name, "model": model }))
         })
     };
     Ok(json!({
-        "summary": slot("summaryProvider", "model"), "embedding": slot("embeddingProvider", "embeddingModel"),
-        "clustering": slot("namingProvider", "model"), "embeddingDimensions": map.and_then(|map| map["dimensions"].as_u64()).unwrap_or(1024),
+        "summary": slot("summaryProvider", "summaryModel"), "embedding": slot("embeddingProvider", "embeddingModel"),
+        "clustering": slot("namingProvider", "namingModel"), "embeddingDimensions": map.and_then(|map| map["dimensions"].as_u64()).unwrap_or(1024),
         "enabled": map.map(|map| map["enabled"] != false), "blockedAt": null, "blockReason": null, "blockMessage": null,
         "traceIdleMs": map.and_then(|map| map["readinessSeconds"].as_u64()).map(|seconds| seconds * 1_000),
     }))
