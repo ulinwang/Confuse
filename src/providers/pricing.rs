@@ -291,7 +291,11 @@ fn compile(pattern: &str, case_sensitive: bool) -> Result<Regex> {
         .context("Invalid model match pattern")
 }
 
-fn parsed_model(store: &Store, project: Option<&str>, model: &str) -> Result<Option<Value>> {
+pub(crate) fn parsed_model(
+    store: &Store,
+    project: Option<&str>,
+    model: &str,
+) -> Result<Option<Value>> {
     for row in local_models(store, project)? {
         let matches = row["matchPattern"]
             .as_str()
@@ -419,6 +423,11 @@ pub(crate) fn apply(store: &Store, project: &str, observation: &mut Observation)
         meta.insert("pricingTierName".to_owned(), tier["name"].clone());
     }
     Ok(())
+}
+
+pub(crate) fn estimate_cost(model: &Value, usage: &Value) -> Option<f64> {
+    let tier = select_tier(model, usage, &Value::Null, &Value::Null)?;
+    priced_usage(usage, &tier["prices"])["total"].as_f64()
 }
 
 fn priced_usage(usage: &Value, prices: &Value) -> Value {

@@ -401,7 +401,7 @@ fn cost_estimate(store: &Store, project: &str, name: &str, input: &Value) -> Res
         .collect::<Vec<_>>();
     let key = stable_id(
         &[
-            "ready-sample-7d-v1",
+            "ready-sample-7d-v2",
             &input.to_string(),
             &config.to_string(),
             &serde_json::to_string(&facets)?,
@@ -414,7 +414,14 @@ fn cost_estimate(store: &Store, project: &str, name: &str, input: &Value) -> Res
         };
         // A newly configured model price should apply to the saved sample immediately.
         let map = map_models(store, project, &config)?;
-        let mut prices = super::selection::price_usage(store, project, &map, &record["tokens"])?;
+        let requests: super::selection::RequestCounts = serde_json::from_value(
+            record
+                .as_object_mut()
+                .and_then(|row| row.remove("requestCounts"))
+                .context("Missing Topics request counts")?,
+        )?;
+        let mut prices = requests.prices(store, project, &map)?;
+        record["tokens"] = requests.tokens();
         let sampled = record["sampled"].as_u64().unwrap_or_default();
         prices["perTraceUsd"] = json!(
             prices["estimatedUsd"]
@@ -430,16 +437,15 @@ fn cost_estimate(store: &Store, project: &str, name: &str, input: &Value) -> Res
     map["filters"] = valid_filters(&input["filter"])?;
     let now = now_ns();
     let estimate = super::selection::estimate_usage(store, project, &map, now, true)?;
-    let sampled = estimate["sampled"].as_u64().unwrap_or_default();
-    let count = estimate["eligibleTraces"].as_u64().unwrap_or(0);
+    let sampled = estimate.sampled;
+    let count = estimate.eligible;
     store.put_resource(project,"topic-cost-estimates",json!({
         "id":key,"key":key,"runId":key,"status":"done",
         "startedAt":now/1_000_000,"finishedAt":now_ns()/1_000_000,"error":null,
         "inputs":{"filter":map["filters"],"summaryModel":config["summary"]["model"],"embeddingModel":config["embedding"]["model"],
             "facets":facets},
         "includesNaming":false,"sampled":sampled,"summarizable":count,"skipped":{"tooLarge":0,"noContent":sampled-count},
-        "tokens":{"inputTokens":estimate["inputTokens"],"outputTokens":estimate["outputTokens"],"embeddingTokens":estimate["embeddingTokens"],
-                  "summaryCalls":estimate["summaryCalls"],"embeddingCalls":estimate["embeddingCalls"]},
+        "requestCounts":estimate.requests,
     }))?;
     Ok(json!({"key":key}))
 }
@@ -451,6 +457,85 @@ mod tests {
         model::{Observation, Record, Trace},
         store::DEFAULT_PROJECT,
     };
+
+    #[test]
+    fn forecast_and_map_price_each_request_before_aggregating() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        store.configure_provider(project, json!({
+            "name":"local","model":"default","format":"openai","baseUrl":"http://127.0.0.1:12345/v1"
+        }))?;
+        let input = json!({
+            "facetIds":["outcome"],
+            "summary":{"provider":"local","model":"tiered"},
+            "embedding":{"provider":"local","model":"unused"},
+            "clustering":{"provider":"local","model":"default"}
+        });
+        let now = now_ns();
+        let at = now - 600 * super::super::NANOS;
+        let mut sizes = Vec::new();
+        for i in 0..10 {
+            let id = i.to_string();
+            let trace = Trace {
+                id: id.clone(),
+                start_ns: at,
+                received_ns: at,
+                ..Default::default()
+            };
+            store.ingest(
+                project,
+                &[Record {
+                    trace: trace.clone(),
+                    root: true,
+                    observation: Some(Observation {
+                        id: id.clone(),
+                        trace_id: id,
+                        kind: "GENERATION".into(),
+                        input: json!("x".repeat(if i % 2 == 0 { 278 } else { 5078 })),
+                        output: json!("reply"),
+                        ..Default::default()
+                    }),
+                }],
+            )?;
+            let content = topics::trace_content(&store, project, &trace)?.unwrap();
+            sizes.push(200 + content.len().div_ceil(4));
+        }
+        let (short, long) = (sizes[0], sizes[1]);
+        assert!(short < 1000 && long > 1000 && short + long < 2000);
+        let price = |rate: u64| {
+            store.put_resource(
+                project,
+                "models",
+                json!({
+                    "id":"tiered","modelName":"tiered","matchPattern":"^tiered$",
+                    "pricingTiers":[
+                        {"isDefault":true,"prices":{"input":1,"output":2}},
+                        {"priority":1,"conditions":[{"usageDetailPattern":"^input$","operator":"gt","value":1000}],
+                         "prices":{"input":rate,"output":3}}
+                    ]
+                }),
+            )
+        };
+        let expected = |rate: usize| (5 * (short + long * rate + 32 * (2 + 3))) as f64;
+        price(5)?;
+        cost_estimate(&store, project, "topics.startCostEstimate", &input)?;
+        let read = || cost_estimate(&store, project, "topics.costEstimate", &input);
+        let first = read()?;
+        assert_eq!(first["prices"]["estimatedUsd"], expected(5));
+        assert!(first.get("requestCounts").is_none());
+        assert_eq!(first["tokens"]["inputTokens"], 5 * (short + long));
+        assert_eq!(first["tokens"]["embeddingCalls"], 0);
+        let mut map = map_models(&store, project, &input)?;
+        map["facetIds"] = input["facetIds"].clone();
+        assert_eq!(
+            topics::estimate(&store, project, &map, now)?["estimatedUsd"],
+            expected(5)
+        );
+        // Reprice the stored sample without another sampling pass.
+        price(7)?;
+        assert_eq!(read()?["prices"]["perTraceUsd"], expected(7) / 10.);
+        Ok(())
+    }
 
     #[test]
     fn forecast_uses_current_model_prices_and_facet_versions() -> Result<()> {

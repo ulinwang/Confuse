@@ -4,7 +4,7 @@ use super::{
     processing::{MINIMUM, SummaryModels},
 };
 use crate::{
-    model::{Observation, Trace, parse_time, stable_id},
+    model::{Trace, parse_time, stable_id},
     providers::{ORGANIZATION_CONNECTIONS, pricing},
     resources::string_list,
     shared::query::includes,
@@ -12,10 +12,15 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 // Matches TOPICS_COST_ESTIMATE_SAMPLE_SIZE in the desktop workspace.
 const FORECAST_SAMPLE_SIZE: usize = 50;
+const SUMMARY_OVERHEAD: usize = 200;
+const SUMMARY_OUTPUT: usize = 32;
+const EMBEDDING_INPUT: usize = 32;
 
 pub(super) fn matches_trace(
     store: &Store,
@@ -240,12 +245,30 @@ pub(super) fn truncate(value: &str, max: usize) -> &str {
 }
 
 pub fn estimate(store: &Store, project: &str, map: &Value, now: i64) -> Result<Value> {
-    let mut usage = estimate_usage(store, project, map, now, false)?;
-    let prices = price_usage(store, project, map, &usage)?;
-    usage["estimatedUsd"] = prices["estimatedUsd"].clone();
-    usage["summaryPriced"] = prices["summaryPriced"].clone();
-    usage["embeddingPriced"] = prices["embeddingPriced"].clone();
+    let estimate = estimate_usage(store, project, map, now, false)?;
+    let mut usage = estimate.requests.tokens();
+    usage["sampled"] = json!(estimate.sampled);
+    usage["eligibleTraces"] = json!(estimate.eligible);
+    usage["includesNaming"] = json!(false);
+    let prices = estimate.requests.prices(store, project, map)?;
+    for field in ["estimatedUsd", "summaryPriced", "embeddingPriced"] {
+        usage[field] = prices[field].clone();
+    }
     Ok(usage)
+}
+
+pub(super) struct Estimate {
+    pub sampled: usize,
+    pub eligible: usize,
+    pub requests: RequestCounts,
+}
+
+// A histogram lets us reprice a saved sample when the model catalog changes.
+// Only input lengths vary. Neither prompts nor trace IDs are needed.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct RequestCounts {
+    summaries: BTreeMap<usize, usize>,
+    embeddings: usize,
 }
 
 // The desktop multiplies this per-trace price by a forecast of *new* traces.
@@ -256,7 +279,7 @@ pub(super) fn estimate_usage(
     map: &Value,
     now: i64,
     forecast: bool,
-) -> Result<Value> {
+) -> Result<Estimate> {
     let selected = select_traces(store, project, map, now, forecast)?;
     let sampled = selected.len();
     let ids = string_list(&map["facetIds"]);
@@ -285,9 +308,7 @@ pub(super) fn estimate_usage(
         }
     }
     let mut traces = 0;
-    let mut bytes = 0;
-    let mut calls = 0_usize;
-    let mut embeddings = 0;
+    let mut requests = RequestCounts::default();
     for trace in selected {
         let mut length = None;
         for (facet, signature, remaining, embed) in &mut budgets {
@@ -307,9 +328,9 @@ pub(super) fn estimate_usage(
                 break;
             }
             *remaining -= 1;
-            calls += 1;
-            embeddings += usize::from(*embed);
-            bytes += size;
+            let tokens = size.div_ceil(4) + SUMMARY_OVERHEAD;
+            *requests.summaries.entry(tokens).or_default() += 1;
+            requests.embeddings += usize::from(*embed);
         }
         let eligible = match length {
             Some(size) => size > 0,
@@ -318,96 +339,135 @@ pub(super) fn estimate_usage(
         traces += usize::from(eligible);
     }
     if !forecast && traces < MINIMUM {
-        bytes = 0;
-        calls = 0;
-        embeddings = 0;
+        requests = RequestCounts::default();
     }
-    Ok(json!({
-        "sampled":sampled,"eligibleTraces":traces,"includesNaming":false,"summaryCalls":calls,"embeddingCalls":embeddings,
-        "inputTokens":bytes.div_ceil(4) + calls * 200,"outputTokens":calls * 32,"embeddingTokens":embeddings * 32,
-    }))
+    Ok(Estimate {
+        sampled,
+        eligible: traces,
+        requests,
+    })
 }
 
-pub(super) fn price_usage(
-    store: &Store,
-    project: &str,
-    map: &Value,
-    usage: &Value,
-) -> Result<Value> {
-    // Resolve each model once. Tier thresholds apply per request, not to the whole sample.
-    let cost = |embedding: bool| -> Result<Option<f64>> {
-        let (provider, model, calls, input) = if embedding {
-            (
-                "embeddingProvider",
-                "embeddingModel",
-                "embeddingCalls",
-                "embeddingTokens",
-            )
-        } else {
-            (
-                "summaryProvider",
-                "summaryModel",
-                "summaryCalls",
-                "inputTokens",
-            )
-        };
-        let calls = usage[calls].as_f64().unwrap_or_default();
-        if embedding && calls == 0. {
-            return Ok(Some(0.));
-        }
-        let connection = match map[provider].as_str() {
-            Some(id) => match store.resource(project, "llm-connections", id)? {
-                Some(row) => row,
-                None => store
-                    .resource(DEFAULT_PROJECT, ORGANIZATION_CONNECTIONS, id)?
-                    .unwrap_or_default(),
-            },
-            None => Value::Null,
-        };
-        let model = map[model]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .or_else(|| connection[if embedding { "embeddingModel" } else { "model" }].as_str());
-        let input = usage[input].as_f64().unwrap_or_default() / calls.max(1.);
-        let output = if embedding {
-            0.
-        } else {
-            usage["outputTokens"].as_f64().unwrap_or_default() / calls.max(1.)
-        };
-        let mut observation = Observation {
-            model: model.map(str::to_owned),
-            usage: if embedding {
-                json!({"input":input,"total":input})
+impl RequestCounts {
+    pub(super) fn tokens(&self) -> Value {
+        let calls: usize = self.summaries.values().sum();
+        let input: usize = self
+            .summaries
+            .iter()
+            .map(|(size, count)| size * count)
+            .sum();
+        json!({
+            "summaryCalls":calls,"embeddingCalls":self.embeddings,
+            "inputTokens":input,"outputTokens":calls * SUMMARY_OUTPUT,
+            "embeddingTokens":self.embeddings * EMBEDDING_INPUT,
+        })
+    }
+
+    pub(super) fn prices(&self, store: &Store, project: &str, map: &Value) -> Result<Value> {
+        // Resolve each model once and select a tier for each distinct request size.
+        let cost = |embedding: bool| -> Result<Option<f64>> {
+            if (embedding && self.embeddings == 0) || (!embedding && self.summaries.is_empty()) {
+                return Ok(Some(0.));
+            }
+            let (provider, model) = if embedding {
+                ("embeddingProvider", "embeddingModel")
             } else {
-                json!({"input":input,"output":output,"total":input+output})
-            },
-            ..Default::default()
-        };
-        pricing::apply(store, project, &mut observation)?;
-        let unit = observation.cost["total"].as_f64().or_else(|| {
-            // Legacy connections specify USD per million tokens.
-            let price = input * connection["priceInput"].as_f64()?;
-            let reply = if embedding {
-                0.
-            } else {
-                output * connection["priceOutput"].as_f64()?
+                ("summaryProvider", "summaryModel")
             };
-            Some((price + reply) / 1_000_000.)
-        });
-        Ok(unit.map(|price| price * calls))
-    };
-    let summary = cost(false)?;
-    let embedding = cost(true)?;
-    Ok(json!({
-        "estimatedUsd":summary.zip(embedding).map(|(a,b)|a+b),
-        "summaryPriced":summary.is_some(),"embeddingPriced":embedding.is_some(),
-    }))
+            let connection = match map[provider].as_str() {
+                Some(id) => match store.resource(project, "llm-connections", id)? {
+                    Some(row) => row,
+                    None => store
+                        .resource(DEFAULT_PROJECT, ORGANIZATION_CONNECTIONS, id)?
+                        .unwrap_or_default(),
+                },
+                None => Value::Null,
+            };
+            let model = map[model]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    connection[if embedding { "embeddingModel" } else { "model" }].as_str()
+                });
+            let catalog = match model {
+                Some(name) => pricing::parsed_model(store, Some(project), name)?,
+                None => None,
+            };
+            let unit = |input: usize| -> Option<f64> {
+                let usage = if embedding {
+                    json!({"input":input,"total":input})
+                } else {
+                    json!({"input":input,"output":SUMMARY_OUTPUT,"total":input+SUMMARY_OUTPUT})
+                };
+                if let Some(model) = &catalog
+                    && let Some(price) = pricing::estimate_cost(model, &usage)
+                {
+                    return Some(price);
+                }
+                // Legacy connections specify USD per million tokens.
+                let price = input as f64 * connection["priceInput"].as_f64()?;
+                let reply = if embedding {
+                    0.
+                } else {
+                    SUMMARY_OUTPUT as f64 * connection["priceOutput"].as_f64()?
+                };
+                Some((price + reply) / 1_000_000.)
+            };
+            if embedding {
+                return Ok(unit(EMBEDDING_INPUT).map(|price| price * self.embeddings as f64));
+            }
+            Ok(self.summaries.iter().try_fold(0., |sum, (&size, &count)| {
+                Some(sum + unit(size)? * count as f64)
+            }))
+        };
+        let summary = cost(false)?;
+        let embedding = cost(true)?;
+        Ok(json!({
+            "estimatedUsd":summary.zip(embedding).map(|(a,b)|a+b),
+            "summaryPriced":summary.is_some(),"embeddingPriced":embedding.is_some(),
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Record;
+    use crate::model::{Observation, Record};
+
+    #[test]
+    fn one_unpriced_size_keeps_the_total_unknown_unless_legacy_rates_apply() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        store.put_resource(
+            project,
+            "models",
+            json!({
+                "modelName":"tiered", "matchPattern":"^tiered$",
+                "pricingTiers":[
+                    {"isDefault":true,"prices":{"total":0.000001}},
+                    {"priority":1,"conditions":[{"usageDetailPattern":"^input$","operator":"gt","value":1000}],
+                     "prices":{}}
+                ]
+            }),
+        )?;
+        let requests = RequestCounts {
+            summaries: BTreeMap::from([(300, 1), (1500, 1)]),
+            embeddings: 0,
+        };
+        let map = json!({"summaryModel":"tiered","summaryProvider":"local"});
+        let unknown = requests.prices(&store, project, &map)?;
+        assert!(unknown["estimatedUsd"].is_null());
+        assert_eq!(unknown["summaryPriced"], false);
+        store.put_resource(
+            project,
+            "llm-connections",
+            json!({"id":"local","priceInput":2,"priceOutput":3}),
+        )?;
+        let priced = requests.prices(&store, project, &map)?;
+        let expected = (332. + 1500. * 2. + 32. * 3.) / 1_000_000.;
+        assert!((priced["estimatedUsd"].as_f64().unwrap() - expected).abs() < 1e-12);
+        Ok(())
+    }
 
     #[test]
     fn forecast_samples_recent_matches_while_map_limits_apply_to_the_full_selection() -> Result<()>
@@ -447,7 +507,9 @@ mod tests {
             ("060", "011")
         );
         assert_eq!(
-            estimate_usage(&store, DEFAULT_PROJECT, &map, 61, true)?["summaryCalls"],
+            estimate_usage(&store, DEFAULT_PROJECT, &map, 61, true)?
+                .requests
+                .tokens()["summaryCalls"],
             50
         );
         assert_eq!(
