@@ -334,6 +334,10 @@ fn select_tier<'a>(
     matching.or_else(|| tiers.iter().find(|tier| tier["isDefault"] == true))
 }
 
+fn input_cache_detail(name: &str) -> bool {
+    matches!(name, "input_cached" | "input_cache_write")
+}
+
 fn matches_condition(
     condition: &Value,
     usage: &Value,
@@ -362,10 +366,14 @@ fn matches_condition(
     let Ok(pattern) = compile(pattern, condition["caseSensitive"] == true) else {
         return false;
     };
+    // Normalized input includes cache reads and writes. Keep the details
+    // available to rules that match just cache usage, or lack an input total.
+    let includes_input = usage["input"].is_number() && pattern.is_match("input");
     let count = usage
         .as_object()
         .into_iter()
         .flatten()
+        .filter(|(key, _)| !includes_input || !input_cache_detail(key))
         .filter(|(key, _)| pattern.is_match(key))
         .filter_map(|(_, amount)| amount.as_f64())
         .sum::<f64>();
@@ -447,7 +455,7 @@ fn priced_usage(usage: &Value, prices: &Value) -> Value {
         }
     }
     for (name, value) in usage.as_object().into_iter().flatten() {
-        if matches!(name.as_str(), "input_cached" | "input_cache_write") {
+        if input_cache_detail(name) {
             continue;
         }
         if let (Some(mut units), Some(price)) =
@@ -474,6 +482,46 @@ fn priced_usage(usage: &Value, prices: &Value) -> Value {
 mod tests {
     use super::*;
     use crate::providers::metrics;
+
+    #[test]
+    fn cache_hits_and_writes_count_once_at_the_context_boundary() -> Result<()> {
+        let store = Store::memory()?;
+        for (uncached, writes, tier, cost) in [
+            (10_000, 0, "Standard", 0.0015),
+            (10_000, 40_000, "Standard", 0.0065),
+            (10_001, 40_000, "Large Context (>100K)", 0.0325005),
+        ] {
+            let mut observation = Observation {
+                model: Some("claude-haiku-5-5".into()),
+                usage: metrics(&json!({
+                    "input_tokens":uncached, "cache_read_input_tokens":50_000,
+                    "cache_creation_input_tokens":writes
+                })),
+                ..Default::default()
+            };
+            apply(&store, DEFAULT_PROJECT, &mut observation)?;
+            assert_eq!(observation.metadata["pricingTierName"], tier);
+            assert!((observation.cost["total"].as_f64().unwrap() - cost).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_counters_still_match_independent_tier_conditions() {
+        let matches = |usage: &Value, pattern: &str, count: i64| {
+            matches_condition(
+                &json!({"usageDetailPattern":pattern, "operator":"eq", "value":count}),
+                usage,
+                &Value::Null,
+                &Value::Null,
+            )
+        };
+        let usage = metrics(&json!({"prompt_tokens":60_000,"prompt_cache_hit_tokens":50_000}));
+        assert!(matches(&usage, "input", 60_000));
+        assert!(matches(&usage, "cached", 50_000));
+        let usage = json!({"input_cached":30,"input_cache_write":20});
+        assert!(matches(&usage, "input", 50));
+    }
 
     #[test]
     fn cache_prices_do_not_double_count_inclusive_input() {

@@ -1,6 +1,7 @@
 use super::projections::{
-    compact_io, event_wire, graph_nodes, hide_tool_fields, observation, observation_metrics,
-    observation_wire, options, trace_filter_options, trace_observation, trace_rows,
+    compact_io, component_cost, event_wire, graph_nodes, hide_tool_fields, observation,
+    observation_metrics, observation_wire, options, trace_filter_options, trace_observation,
+    trace_rows,
 };
 use crate::shared::fail;
 use crate::shared::query::{includes, paginate, table_page};
@@ -431,14 +432,10 @@ fn session_metrics(store: &Store, project: &str, id: &str, traces: &[Trace]) -> 
     );
     let duration = times.map(|(start, end)| crate::model::seconds(start, end));
     let mut data = observation_metrics(&all);
-    // Langfuse matches input and output cost keys by case-insensitive substring.
     for (field, kind) in [("inputCost", "input"), ("outputCost", "output")] {
         let cost = all
             .iter()
-            .filter_map(|obs| obs.cost.as_object())
-            .flatten()
-            .filter(|(key, _)| key.to_ascii_lowercase().contains(kind))
-            .filter_map(|(_, value)| value.as_f64())
+            .filter_map(|obs| component_cost(&obs.cost, kind))
             .sum::<f64>();
         data[field] = json!(cost);
     }

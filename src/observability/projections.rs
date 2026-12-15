@@ -68,6 +68,16 @@ pub(super) fn project_tool_calls(data: &mut Value, metadata: &Value) {
     data["toolCallNames"] = Value::Array(names);
 }
 
+// Cost components are disjoint even when their token counters overlap.
+// Keep a missing component distinct from an explicitly free one.
+pub(super) fn component_cost(cost: &Value, kind: &str) -> Option<f64> {
+    cost.as_object()?
+        .iter()
+        .filter(|(key, _)| key.to_ascii_lowercase().contains(kind))
+        .filter_map(|(_, value)| value.as_f64())
+        .reduce(|a, b| a + b)
+}
+
 pub(crate) fn observation_wire(item: &Observation, project: &str, with_io: bool) -> Value {
     let mut data = item.public(project);
     data["internalModel"] = json!(item.model);
@@ -77,8 +87,8 @@ pub(crate) fn observation_wire(item: &Observation, project: &str, with_io: bool)
     data["inputUsage"] = json!(item.usage["input"].as_i64().unwrap_or(0));
     data["outputUsage"] = json!(item.usage["output"].as_i64().unwrap_or(0));
     data["totalUsage"] = json!(usage_total(&item.usage).unwrap_or(0));
-    data["inputCost"] = item.cost["input"].clone();
-    data["outputCost"] = item.cost["output"].clone();
+    data["inputCost"] = json!(component_cost(&item.cost, "input"));
+    data["outputCost"] = json!(component_cost(&item.cost, "output"));
     data["createdAt"] = json!(iso(item.start_ns));
     data["updatedAt"] = json!(iso(item.end_ns.max(item.start_ns)));
     data["providedUsageDetails"] = json!({});
@@ -384,4 +394,38 @@ pub(crate) fn observation_metrics(rows: &[Observation]) -> Value {
         "totalUsage": rows.iter().filter_map(|item| usage_total(&item.usage)).sum::<i64>(),
         "totalCost": rows.iter().filter_map(|item| cost_total(&item.cost)).sum::<f64>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_input_cost_is_part_of_the_displayed_cost_but_tokens_are_already_inclusive() {
+        let item = Observation {
+            usage: json!({"input":60_000,"input_cached":50_000}),
+            cost: json!({"input":0.001,"input_cached":0.0005,"total":0.0015}),
+            ..Default::default()
+        };
+        let row = event_wire(&item, &Trace::default(), "local", false);
+        assert_eq!(row["inputCost"], 0.0015);
+        assert_eq!(row["totalCost"], 0.0015);
+        assert_eq!(row["costDetails"], item.cost);
+        assert_eq!(row["inputUsage"], 60_000);
+        assert_eq!(row["totalUsage"], 60_000);
+    }
+
+    #[test]
+    fn observation_costs_distinguish_absent_from_zero_and_include_provider_components() {
+        let mut item = Observation {
+            cost: json!({"total":0.0}),
+            ..Default::default()
+        };
+        let missing = observation_wire(&item, "local", true);
+        assert!(missing["inputCost"].is_null() && missing["outputCost"].is_null());
+        item.cost = json!({"input_cache_write":0.0,"output":0.125,"provider_OUTPUT_audio":0.125});
+        let priced = observation_wire(&item, "local", true);
+        assert_eq!(priced["inputCost"], 0.0);
+        assert_eq!(priced["outputCost"], 0.25);
+    }
 }
