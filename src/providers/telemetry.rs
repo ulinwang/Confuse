@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Transaction, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn completion_span(trace: &str) -> String {
@@ -114,4 +114,34 @@ pub struct Completion {
     pub start: i64,
     pub prompt_name: Option<String>,
     pub prompt_version: Option<i64>,
+}
+
+// Only call for requests whose content may be recorded. Keep named arguments
+// for evaluators independently of the provider's serialized message format.
+pub(crate) fn capture_chat_tools(metadata: &mut Value, tools: &Value, calls: &Value) {
+    if let Some(tools) = tools.as_array() {
+        metadata["tools"] = json!(tools);
+    }
+    let Some(calls) = calls.as_array() else {
+        return;
+    };
+    metadata["toolCalls"] = Value::Array(
+        calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, call)| {
+                let function = &call["function"];
+                let name = function["name"].as_str()?;
+                let raw = &function["arguments"];
+                let arguments = raw
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or_else(|| raw.clone());
+                Some(json!({
+                    "id":call["id"], "type":"function", "name":name, "arguments":arguments,
+                    "index":call["index"].as_u64().unwrap_or(index as u64),
+                }))
+            })
+            .collect(),
+    );
 }

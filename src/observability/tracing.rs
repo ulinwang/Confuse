@@ -1,7 +1,7 @@
 use super::projections::{
     compact_io, event_filter_options, event_rows, event_wire, graph_nodes, observation,
-    observation_metrics, observation_wire, trace_filter_options, trace_observation, trace_rows,
-    trace_scores,
+    observation_metrics, observation_wire, project_tool_calls, trace_filter_options,
+    trace_observation, trace_rows, trace_scores,
 };
 use crate::{
     model::{Observation, TraceFilter, iso, now_ns, parse_time},
@@ -64,13 +64,20 @@ pub(crate) fn request(store: &Store, project: &str, name: &str, input: &Value) -
             let mut wire = trace.public();
             wire["projectId"] = json!(project);
             wire["createdAt"] = json!(iso(trace.start_ns));
-            compact_io(&mut wire, input["verbosity"].as_str());
+            let verbosity = input["verbosity"].as_str();
+            compact_io(&mut wire, verbosity);
             if name == "traces.byIdWithObservationsAndScores" {
                 let observations = store.observations(project, Some(id), None, 10_000, 0)?.0;
                 wire["observations"] = json!(
                     observations
                         .iter()
-                        .map(|item| observation_wire(item, project, false))
+                        .map(|item| {
+                            let mut data = observation_wire(item, project, false);
+                            if verbosity.is_some() {
+                                compact_io(&mut data, verbosity);
+                            }
+                            data
+                        })
                         .collect::<Vec<_>>()
                 );
                 let (corrections, scores): (Vec<_>, Vec<_>) = trace_scores(store, project, id)?
@@ -211,7 +218,7 @@ pub(crate) fn request(store: &Store, project: &str, name: &str, input: &Value) -
                 if let Some(observation) = item {
                     let mut value = json!({"id": observation.id, "input": observation.input, "output": observation.output, "metadata": observation.metadata});
                     if input["includeToolCalls"] == true {
-                        value["toolCalls"] = observation.metadata["toolCalls"].clone();
+                        project_tool_calls(&mut value, &observation.metadata);
                     }
                     if name == "events.experimentBatchIO" {
                         let context = store.experiment_context(project, &observation)?;
@@ -336,6 +343,126 @@ fn transcript_observation(row: &Observation, with_io: bool) -> Value {
 mod tests {
     use super::*;
     use crate::model::{Record, Trace};
+
+    #[test]
+    fn tool_fields_preserve_order_and_follow_io_options() -> Result<()> {
+        let store = Store::memory()?;
+        let metadata = json!({
+            "tools":[{"type":"function","function":{"name":"lookup","description":"Find","parameters":{"type":"object"}}}],
+            "toolCalls":[
+                {"id":"first","name":"lookup","arguments":{"n":1},"type":"function","index":0},
+                {"name":"lookup","args":{"n":2}}
+            ]
+        });
+        store.ingest(
+            "local",
+            &[Record {
+                trace: Trace {
+                    id: "source".into(),
+                    ..Default::default()
+                },
+                observation: Some(Observation {
+                    id: "span".into(),
+                    trace_id: "source".into(),
+                    metadata,
+                    ..Default::default()
+                }),
+                root: true,
+            }],
+        )?;
+        let id = json!({"traceId":"source","observationId":"span"});
+        let mut detail = request(&store, "local", "observations.byId", &id)?;
+        let parse = |entry: &Value| serde_json::from_str::<Value>(entry.as_str().unwrap()).unwrap();
+        let definition = parse(&detail["toolDefinitions"]["lookup"]);
+        assert_eq!(definition["description"], "Find");
+        assert_eq!(parse(&definition["parameters"]), json!({"type":"object"}));
+        assert_eq!(detail["toolCallNames"], json!(["lookup", "lookup"]));
+        let first = parse(&detail["toolCalls"][0]);
+        assert_eq!(
+            first,
+            json!({"id":"first","arguments":"{\"n\":1}","type":"function","index":0})
+        );
+        let second = parse(&detail["toolCalls"][1]);
+        assert_eq!(second["index"], 1);
+        assert_eq!(parse(&second["arguments"]), json!({"n":2}));
+        let mut batch = json!({"observations":[{"id":"span","traceId":"source"}]});
+        let plain = request(&store, "local", "events.batchIO", &batch)?;
+        assert!(plain[0].get("toolCalls").is_none() && plain[0].get("toolCallNames").is_none());
+        batch["includeToolCalls"] = json!(true);
+        for method in ["events.batchIO", "events.experimentBatchIO"] {
+            let rows = request(&store, "local", method, &batch)?;
+            assert_eq!(rows[0]["toolCalls"], detail["toolCalls"]);
+            assert_eq!(rows[0]["toolCallNames"], detail["toolCallNames"]);
+        }
+        detail["metadata"] = json!("x".repeat(10_001));
+        for mode in ["compact", "truncated"] {
+            let mut preview = detail.clone();
+            compact_io(&mut preview, Some(mode));
+            for field in ["toolDefinitions", "toolCalls", "toolCallNames"] {
+                assert!(preview[field].is_null());
+            }
+        }
+        let compact = request(
+            &store,
+            "local",
+            "traces.byIdWithObservationsAndScores",
+            &json!({"traceId":"source","verbosity":"compact"}),
+        )?;
+        let nested = &compact["observations"][0];
+        assert_eq!(nested["id"], "span");
+        for field in ["metadata", "toolDefinitions", "toolCalls", "toolCallNames"] {
+            assert!(nested[field].is_null());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_trace_and_session_previews_hide_projected_tool_arguments() -> Result<()> {
+        let store = Store::memory()?;
+        store.ingest(
+            "local",
+            &[Record {
+                trace: Trace {
+                    id: "source".into(),
+                    session_id: Some("session".into()),
+                    ..Default::default()
+                },
+                observation: Some(Observation {
+                    id: "span".into(),
+                    trace_id: "source".into(),
+                    metadata: json!({
+                        "prefix": "x".repeat(10_001),
+                        "toolCalls":[{"name":"lookup","arguments":{"value":"private"}}],
+                        "tools":[{"name":"lookup"}]
+                    }),
+                    ..Default::default()
+                }),
+                root: true,
+            }],
+        )?;
+        let input = json!({"traceId":"source","sessionId":"session","verbosity":"truncated"});
+        let trace = request(
+            &store,
+            "local",
+            "traces.byIdWithObservationsAndScores",
+            &input,
+        )?;
+        let session = super::super::sessions::request(
+            &store,
+            "local",
+            "sessions.observationsForTraceFromEvents",
+            &input,
+        )?;
+        assert_eq!(session[0]["metadataTruncated"], true);
+        for row in [&trace["observations"][0], &session[0]] {
+            assert_eq!(row["id"], "span");
+            assert!(!row.to_string().contains("private"));
+            for field in ["toolDefinitions", "toolCalls", "toolCallNames"] {
+                assert!(row[field].is_null());
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn session_detail_keeps_legacy_traces_graph_parents_and_project_scope() {

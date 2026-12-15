@@ -491,6 +491,17 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
         .filter(|value| !value.is_empty())
         .unwrap_or(&provider.model);
     store.put_resource(project, "experiments", json!({"id":id,"status":"Running"}))?;
+    let parameters = job
+        .get("modelParams")
+        .unwrap_or(&job["metadata"]["model_params"]);
+    // Persist only parameters used by the completion adapter, not arbitrary
+    // provider options or the rest of the experiment metadata.
+    let mut recorded = json!({});
+    for key in ["temperature", "top_p", "max_tokens"] {
+        if parameters[key].is_number() {
+            recorded[key] = parameters[key].clone();
+        }
+    }
     let mut complete = 0;
     let mut failures = 0;
     let evaluator = job["evaluator"].as_str().filter(|s| !s.is_empty());
@@ -518,28 +529,24 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
             }
             continue;
         }
-        let mut input = prompt
-            .as_ref()
-            .map(|prompt| &prompt["prompt"])
-            .unwrap_or(&item["input"]);
-        if input.is_null() {
-            input = &item["input"];
-        }
-        let mut input = input
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| input.to_string());
-        if prompt.is_some() {
-            for (name, value) in item["input"].as_object().into_iter().flatten() {
-                let value = value
+        let start = now_ns();
+        let result = async {
+            let messages = if let Some(prompt) = &prompt {
+                crate::prompts::render_messages(&prompt["prompt"], &item["input"])?
+            } else {
+                // Raw dataset rows are data, never chat roles.
+                let input = item["input"]
                     .as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string());
-                input = input.replace(&format!("{{{{{name}}}}}"), &value);
-            }
+                    .unwrap_or_else(|| item["input"].to_string());
+                vec![json!({"role":"user","content":input})]
+            };
+            provider
+                .complete_messages(project, Some(model), &messages, parameters)
+                .await
         }
-        let start = now_ns();
-        match provider.complete(project, Some(model), &input).await {
+        .await;
+        match result {
             Ok((output, usage)) => {
                 let mut entry = prepare_completion(
                     store,
@@ -548,6 +555,7 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
                         source: "Experiment",
                         name: job["name"].as_str().unwrap_or("Experiment").to_owned(),
                         model: Some(model.to_owned()),
+                        model_parameters: recorded.clone(),
                         input: item["input"].clone(),
                         output: json!(output),
                         usage,
@@ -663,4 +671,79 @@ pub(crate) async fn run_experiment(store: &Store, project: &str, job: &Value) ->
         true,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+
+    #[tokio::test]
+    async fn dataset_run_preserves_chat_roles_parameters_and_literal_braces() -> Result<()> {
+        let store = Store::memory()?;
+        let project = crate::store::DEFAULT_PROJECT;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        store.configure_provider(
+            project,
+            json!({
+                "name":"relay","model":"default","format":"openai",
+                "baseUrl":format!("http://{}/v1", listener.local_addr()?)
+            }),
+        )?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                tx.send(body).unwrap();
+                async { Json(json!({"choices":[{"message":{"content":"answer"}}]})) }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dataset = store.put_resource(project, "datasets", json!({"name":"items"}))?;
+        store.put_resource(
+            project,
+            "dataset-items",
+            json!({
+                "datasetId":dataset["id"],"input":{"q":"literal {{z}}","z":"ignored"}
+            }),
+        )?;
+        let prompt = store.put_resource(
+            project,
+            "prompts",
+            json!({
+                "name":"chat","type":"chat","prompt":[
+                    {"role":"system","content":"Classify the text."},
+                    {"role":"user","content":"Text: {{ q }}"}
+                ]
+            }),
+        )?;
+        let params = json!({"max_tokens":6,"temperature":0,"top_p":0.8});
+        let run = request(
+            &store,
+            project,
+            "experiments.createExperiment",
+            &json!({
+                "datasetId":dataset["id"],"promptId":prompt["id"],"runName":"first","name":"example",
+                "modelConfig":{"provider":"relay","model":"deepseek-flash","modelParams":params}
+            }),
+        )?;
+        let job = store
+            .resource(project, "experiments", required(&run, "runId")?)?
+            .unwrap();
+        run_experiment(&store, project, &job).await?;
+        server.abort();
+        assert_eq!(
+            rx.try_recv()?,
+            json!({
+                "model":"deepseek-flash","max_tokens":6,"temperature":0,"top_p":0.8,
+                "messages":[{"role":"system","content":"Classify the text."},
+                    {"role":"user","content":"Text: literal {{z}}"}]
+            })
+        );
+        let (obs, n) = store.observations(project, None, Some("GENERATION"), 5, 0)?;
+        assert_eq!(n, 1);
+        assert_eq!(obs[0].model_parameters, params);
+        assert_eq!(obs[0].input["q"], "literal {{z}}");
+        Ok(())
+    }
 }

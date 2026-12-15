@@ -35,6 +35,49 @@ pub(crate) fn observation(
     })
 }
 
+fn tool_json(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+    }
+}
+
+// The desktop joins these arrays by position. Evaluators in Rust still read
+// the original named objects from metadata, including older agents' `args`.
+pub(super) fn project_tool_calls(data: &mut Value, metadata: &Value) {
+    let Some(calls) = metadata["toolCalls"].as_array() else {
+        return;
+    };
+    let mut names = Vec::with_capacity(calls.len());
+    let mut entries = Vec::with_capacity(calls.len());
+    for (index, call) in calls.iter().enumerate() {
+        let Some(name) = call["name"].as_str() else {
+            continue;
+        };
+        names.push(Value::String(name.to_owned()));
+        let entry = json!({
+            "id": call["id"].as_str().unwrap_or_default(),
+            "arguments": tool_json(call.get("arguments").or_else(|| call.get("args"))),
+            "type": call["type"].as_str().unwrap_or("function"),
+            "index": call["index"].as_u64().unwrap_or(index as u64),
+        });
+        entries.push(Value::String(entry.to_string()));
+    }
+    data["toolCalls"] = Value::Array(entries);
+    data["toolCallNames"] = Value::Array(names);
+}
+
+// Cost components are disjoint even when their token counters overlap.
+// Keep a missing component distinct from an explicitly free one.
+pub(super) fn component_cost(cost: &Value, kind: &str) -> Option<f64> {
+    cost.as_object()?
+        .iter()
+        .filter(|(key, _)| key.to_ascii_lowercase().contains(kind))
+        .filter_map(|(_, value)| value.as_f64())
+        .reduce(|a, b| a + b)
+}
+
 pub(crate) fn observation_wire(item: &Observation, project: &str, with_io: bool) -> Value {
     let mut data = item.public(project);
     data["internalModel"] = json!(item.model);
@@ -44,21 +87,29 @@ pub(crate) fn observation_wire(item: &Observation, project: &str, with_io: bool)
     data["inputUsage"] = json!(item.usage["input"].as_i64().unwrap_or(0));
     data["outputUsage"] = json!(item.usage["output"].as_i64().unwrap_or(0));
     data["totalUsage"] = json!(usage_total(&item.usage).unwrap_or(0));
-    data["inputCost"] = item.cost["input"].clone();
-    data["outputCost"] = item.cost["output"].clone();
+    data["inputCost"] = json!(component_cost(&item.cost, "input"));
+    data["outputCost"] = json!(component_cost(&item.cost, "output"));
     data["createdAt"] = json!(iso(item.start_ns));
     data["updatedAt"] = json!(iso(item.end_ns.max(item.start_ns)));
     data["providedUsageDetails"] = json!({});
     data["providedCostDetails"] = json!({});
-    for field in [
-        "promptId",
-        "toolDefinitions",
-        "toolCalls",
-        "toolCallNames",
-        "usagePricingTierId",
-        "usagePricingTierName",
-    ] {
+    for field in ["promptId", "toolDefinitions", "toolCalls", "toolCallNames"] {
         data[field] = Value::Null;
+    }
+    project_tool_calls(&mut data, &item.metadata);
+    if let Some(tools) = item.metadata["tools"].as_array() {
+        let mut definitions = Map::new();
+        for tool in tools {
+            let function = tool.get("function").unwrap_or(tool);
+            if let Some(name) = function["name"].as_str() {
+                let definition = json!({
+                    "description": function["description"].as_str().unwrap_or_default(),
+                    "parameters": tool_json(function.get("parameters")),
+                });
+                definitions.insert(name.to_owned(), Value::String(definition.to_string()));
+            }
+        }
+        data["toolDefinitions"] = Value::Object(definitions);
     }
     data["usagePricingTierId"] = item.metadata["pricingTierId"].clone();
     data["usagePricingTierName"] = item.metadata["pricingTierName"].clone();
@@ -111,6 +162,7 @@ pub(super) fn trace_observation(trace: &Trace) -> Observation {
 }
 
 pub(crate) fn compact_io(data: &mut Value, verbosity: Option<&str>) {
+    let mut hide_tools = verbosity == Some("compact");
     for key in ["input", "output", "metadata"] {
         if let Some(value) = data.get_mut(key) {
             if value.is_null() {
@@ -122,9 +174,26 @@ pub(crate) fn compact_io(data: &mut Value, verbosity: Option<&str>) {
                 .unwrap_or_else(|| value.to_string());
             *value = match verbosity {
                 Some("compact") => Value::Null,
-                Some("truncated") => json!(source.chars().take(10_000).collect::<String>()),
+                Some("truncated") => {
+                    let preview = source.chars().take(10_000).collect::<String>();
+                    hide_tools |= key == "metadata" && preview.len() < source.len();
+                    Value::String(preview)
+                }
                 _ => json!(source),
             };
+        }
+    }
+    if hide_tools {
+        hide_tool_fields(data);
+    }
+}
+
+// Omit projected copies when the source metadata was withheld or cut.
+// Cutting the serialized arguments themselves would leave invalid JSON.
+pub(super) fn hide_tool_fields(data: &mut Value) {
+    for field in ["toolDefinitions", "toolCalls", "toolCallNames"] {
+        if let Some(value) = data.get_mut(field) {
+            *value = Value::Null;
         }
     }
 }
@@ -325,4 +394,38 @@ pub(crate) fn observation_metrics(rows: &[Observation]) -> Value {
         "totalUsage": rows.iter().filter_map(|item| usage_total(&item.usage)).sum::<i64>(),
         "totalCost": rows.iter().filter_map(|item| cost_total(&item.cost)).sum::<f64>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_input_cost_is_part_of_the_displayed_cost_but_tokens_are_already_inclusive() {
+        let item = Observation {
+            usage: json!({"input":60_000,"input_cached":50_000}),
+            cost: json!({"input":0.001,"input_cached":0.0005,"total":0.0015}),
+            ..Default::default()
+        };
+        let row = event_wire(&item, &Trace::default(), "local", false);
+        assert_eq!(row["inputCost"], 0.0015);
+        assert_eq!(row["totalCost"], 0.0015);
+        assert_eq!(row["costDetails"], item.cost);
+        assert_eq!(row["inputUsage"], 60_000);
+        assert_eq!(row["totalUsage"], 60_000);
+    }
+
+    #[test]
+    fn observation_costs_distinguish_absent_from_zero_and_include_provider_components() {
+        let mut item = Observation {
+            cost: json!({"total":0.0}),
+            ..Default::default()
+        };
+        let missing = observation_wire(&item, "local", true);
+        assert!(missing["inputCost"].is_null() && missing["outputCost"].is_null());
+        item.cost = json!({"input_cache_write":0.0,"output":0.125,"provider_OUTPUT_audio":0.125});
+        let priced = observation_wire(&item, "local", true);
+        assert_eq!(priced["inputCost"], 0.0);
+        assert_eq!(priced["outputCost"], 0.25);
+    }
 }

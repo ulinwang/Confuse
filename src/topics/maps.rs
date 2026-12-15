@@ -1,5 +1,6 @@
 use super::{
-    DAY, MAPS,
+    DAY, MAPS, grouped_by_label,
+    processing::SummaryModels,
     queries::{get_map, map_filters, rule},
     selection::matches_trace,
     setup,
@@ -56,7 +57,7 @@ pub(crate) async fn request(
                 .map(|map| facet_results(store, project, map))
                 .transpose()?
                 .unwrap_or_default();
-            json!({ "hasStoredSummaries": has_summaries(store, project)?, "facets": facets })
+            json!({ "hasStoredSummaries": has_summaries(store, project, false)?, "facets": facets })
         }
         "topics.analysisResults" => {
             let map = get_map(store, project, required(input, "executionId")?)?;
@@ -166,7 +167,7 @@ pub(crate) async fn request(
         "topics.tracingReadinessSettings" => {
             json!({ "traceIdleMs": setup::config(store, project)?["traceIdleMs"].as_u64().unwrap_or(300_000) })
         }
-        "topics.hasCurrentEmbeddings" => json!(has_summaries(store, project)?),
+        "topics.hasCurrentEmbeddings" => json!(has_summaries(store, project, true)?),
         "topics.executions" => {
             let maps = store.resources(project, MAPS)?;
             let mut executions = Vec::new();
@@ -306,11 +307,13 @@ fn map_window(map: &Value) -> Value {
     json!({ "from": iso(from), "to": iso(to) })
 }
 
-fn has_summaries(store: &Store, project: &str) -> Result<bool> {
+fn has_summaries(store: &Store, project: &str, require_vector: bool) -> Result<bool> {
     store.access(|conn| {
         Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM topic_summaries WHERE project=?1 AND embedding<>'[]')",
-            [project],
+            "SELECT EXISTS(SELECT 1 FROM topic_summaries WHERE project=?1 AND
+             (embedding<>'[]' OR (NOT ?2 AND facet IN ('sentiment','outcome')
+             AND lower(summary) NOT IN ('not_applicable','insufficient_input'))))",
+            params![project, require_vector],
             |row| row.get(0),
         )?)
     })
@@ -624,12 +627,33 @@ fn preview(store: &Store, project: &str, name: &str, input: &Value) -> Result<Va
                 .iter()
                 .map(|trace| trace.id.as_str())
                 .collect::<BTreeSet<_>>();
+            let definitions = topics::facet_versions(store, project)?;
+            let settings = setup::config(store, project)?;
+            let models = if ["summary", "embedding", "clustering"]
+                .iter()
+                .all(|slot| !settings[*slot].is_null())
+            {
+                let map = setup::map_models(store, project, &settings)?;
+                Some(SummaryModels::load(store, project, &map)?)
+            } else {
+                None
+            };
             let mut counts = Vec::new();
-            for facet in input["facets"].as_array().into_iter().flatten() {
-                let facet = required(facet, "facetId")?;
+            for choice in input["facets"].as_array().into_iter().flatten() {
+                let facet = required(choice, "facetId")?;
+                let definition = definitions
+                    .iter()
+                    .find(|row| row["id"] == facet)
+                    .context("Unknown facet")?;
+                let signature = models.as_ref().map(|m| m.key(definition)).transpose()?;
                 let present = store.access(|conn| {
-                    let mut q = conn.prepare("SELECT DISTINCT trace FROM topic_summaries WHERE project=?1 AND facet=?2 AND embedding<>'[]'")?;
-                    let rows = q.query_map(params![project, facet], |row| row.get::<_, String>(0))?
+                    let mut q = conn.prepare(
+                        "SELECT s.trace FROM topic_summaries s JOIN traces t
+                         ON t.project=s.project AND t.id=s.trace AND t.received_ns=s.updated_ns
+                         WHERE s.project=?1 AND s.facet=?2 AND s.signature=?3 AND
+                         (s.embedding<>'[]' OR (?4 AND lower(s.summary) NOT IN ('not_applicable','insufficient_input')))"
+                    )?;
+                    let rows = q.query_map(params![project, facet, signature, grouped_by_label(definition)], |row| row.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     Ok(rows.iter().filter(|trace| ids.contains(trace.as_str())).count())
                 })?;
@@ -647,4 +671,92 @@ fn preview(store: &Store, project: &str, name: &str, input: &Value) -> Result<Va
             "traces": candidates.iter().take(10).map(Trace::public).collect::<Vec<_>>(),
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::Record, store::DEFAULT_PROJECT};
+
+    #[tokio::test]
+    async fn label_only_cache_counts_for_snapshots_without_locking_embeddings() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        let provider = store.configure_provider(
+            project,
+            json!({
+                "name":"fixture","model":"summary","embeddingModel":"vector",
+                "format":"openai","baseUrl":"http://127.0.0.1:12345/v1"
+            }),
+        )?;
+        let mut map = topics::save(
+            &store,
+            project,
+            json!({
+                "name":"Labels","mode":"live","facetIds":["sentiment"],
+                "summaryModel":"override-summary",
+                "summaryProvider":provider["id"],"embeddingProvider":provider["id"],"namingProvider":provider["id"]
+            }),
+        )?;
+        let models = SummaryModels::load(&store, project, &map)?;
+        let definitions = topics::facet_versions(&store, project)?;
+        let key =
+            |facet: &str| models.key(definitions.iter().find(|row| row["id"] == facet).unwrap());
+        let now = now_ns();
+        store.ingest(
+            project,
+            &[Record {
+                trace: Trace {
+                    id: "trace".into(),
+                    start_ns: now - DAY,
+                    received_ns: now,
+                    ..Default::default()
+                },
+                root: true,
+                observation: None,
+            }],
+        )?;
+        let count = || {
+            preview(
+                &store,
+                project,
+                "topics.previewAnalysis",
+                &json!({"facets":[{"facetId":"sentiment"}]}),
+            )
+        };
+        // The old free-text sentiment facet used the same signature as intent.
+        let insert = |signature: &str, text: &str, vector: &str| {
+            store.access(|conn| {
+                conn.execute(
+                    "INSERT INTO topic_summaries VALUES(?1,'trace','sentiment',?2,?3,?4,?5)",
+                    params![project, signature, now, text, vector],
+                )?;
+                Ok(())
+            })
+        };
+        insert(&key("sentiment")?, "Neutral", "[]")?;
+        assert!(has_summaries(&store, project, false)?);
+        assert!(!has_summaries(&store, project, true)?);
+        insert(&key("intent")?, "The user expressed a concern", "[1]")?;
+        assert_eq!(count()?["summarizedCount"], 1);
+        map["dimensions"] = json!(128);
+        map["embeddingModel"] = json!("override-vector");
+        let mut map = topics::save(&store, project, map)?;
+        assert_eq!(
+            setup::config(&store, project)?["embedding"]["model"],
+            "override-vector"
+        );
+        assert_eq!(count()?["summarizedCount"], 1);
+        map["summaryModel"] = json!("different-summary");
+        let mut map = topics::save(&store, project, map)?;
+        assert_eq!(count()?["summarizedCount"], 0);
+        map["summaryModel"] = json!("override-summary");
+        topics::save(&store, project, map)?;
+        assert_eq!(count()?["summarizedCount"], 1);
+        setup::request(&store,project,"topics.saveFacet",&json!({
+            "facetId":"sentiment","name":"Sentiment","prompt":"Describe the user's reaction freely."
+        })).await?;
+        assert_eq!(count()?["summarizedCount"], 0);
+        Ok(())
+    }
 }

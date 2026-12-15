@@ -91,7 +91,7 @@ fn model_slot(store: &Store, project: &str, value: &Value) -> Result<Provider> {
     store.provider(project, name)
 }
 
-fn map_models(store: &Store, project: &str, settings: &Value) -> Result<Value> {
+pub(super) fn map_models(store: &Store, project: &str, settings: &Value) -> Result<Value> {
     let dimensions = settings["embeddingDimensions"].as_u64().unwrap_or(1024);
     if !(64..=2048).contains(&dimensions) {
         bail!("Choose 64 to 2048 embedding dimensions");
@@ -393,30 +393,226 @@ fn cost_estimate(store: &Store, project: &str, name: &str, input: &Value) -> Res
     if config["summary"].is_null() {
         return Ok(Value::Null);
     }
-    let key = stable_id(&[&input.to_string(), &config.to_string()], 16);
+    let ids = string_list(&input["facetIds"]);
+    let facets = topics::facet_versions(store, project)?
+        .into_iter()
+        .filter(|row| ids.iter().any(|id| row["id"] == id.as_str()))
+        .map(|row| json!({"facetId":row["id"],"version":row["versions"][0]["version"]}))
+        .collect::<Vec<_>>();
+    let key = stable_id(
+        &[
+            "ready-sample-7d-v2",
+            &input.to_string(),
+            &config.to_string(),
+            &serde_json::to_string(&facets)?,
+        ],
+        16,
+    );
     if name == "topics.costEstimate" {
-        return Ok(store
-            .resource(project, "topic-cost-estimates", &key)?
-            .unwrap_or(Value::Null));
+        let Some(mut record) = store.resource(project, "topic-cost-estimates", &key)? else {
+            return Ok(Value::Null);
+        };
+        // A newly configured model price should apply to the saved sample immediately.
+        let map = map_models(store, project, &config)?;
+        let requests: super::selection::RequestCounts = serde_json::from_value(
+            record
+                .as_object_mut()
+                .and_then(|row| row.remove("requestCounts"))
+                .context("Missing Topics request counts")?,
+        )?;
+        let mut prices = requests.prices(store, project, &map)?;
+        record["tokens"] = requests.tokens();
+        let sampled = record["sampled"].as_u64().unwrap_or_default();
+        prices["perTraceUsd"] = json!(
+            prices["estimatedUsd"]
+                .as_f64()
+                .filter(|_| sampled > 0)
+                .map(|cost| cost / sampled as f64)
+        );
+        record["prices"] = prices;
+        return Ok(record);
     }
     let mut map = map_models(store, project, &config)?;
     map["facetIds"] = input["facetIds"].clone();
     map["filters"] = valid_filters(&input["filter"])?;
     let now = now_ns();
-    let estimate = topics::estimate(store, project, &map, now)?;
-    let count = estimate["eligibleTraces"].as_u64().unwrap_or(0);
-    let per_trace = estimate["estimatedUsd"]
-        .as_f64()
-        .filter(|_| count > 0)
-        .map(|cost| cost / count as f64);
+    let estimate = super::selection::estimate_usage(store, project, &map, now, true)?;
+    let sampled = estimate.sampled;
+    let count = estimate.eligible;
     store.put_resource(project,"topic-cost-estimates",json!({
         "id":key,"key":key,"runId":key,"status":"done",
         "startedAt":now/1_000_000,"finishedAt":now_ns()/1_000_000,"error":null,
         "inputs":{"filter":map["filters"],"summaryModel":config["summary"]["model"],"embeddingModel":config["embedding"]["model"],
-            "facets":string_list(&map["facetIds"]).iter().map(|id|json!({"facetId":id,"version":1})).collect::<Vec<_>>()},
-        "sampled":count,"summarizable":count,"skipped":{"tooLarge":0,"noContent":0},
-        "tokens":{"inputTokens":estimate["inputTokens"],"outputTokens":estimate["outputTokens"],"embeddingTokens":estimate["embeddingTokens"]},
-        "prices":{"perTraceUsd":per_trace,"summaryPriced":estimate["summaryPriced"],"embeddingPriced":estimate["embeddingPriced"]},
+            "facets":facets},
+        "includesNaming":false,"sampled":sampled,"summarizable":count,"skipped":{"tooLarge":0,"noContent":sampled-count},
+        "requestCounts":estimate.requests,
     }))?;
     Ok(json!({"key":key}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::{Observation, Record, Trace},
+        store::DEFAULT_PROJECT,
+    };
+
+    #[test]
+    fn forecast_and_map_price_each_request_before_aggregating() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        store.configure_provider(project, json!({
+            "name":"local","model":"default","format":"openai","baseUrl":"http://127.0.0.1:12345/v1"
+        }))?;
+        let input = json!({
+            "facetIds":["outcome"],
+            "summary":{"provider":"local","model":"tiered"},
+            "embedding":{"provider":"local","model":"unused"},
+            "clustering":{"provider":"local","model":"default"}
+        });
+        let now = now_ns();
+        let at = now - 600 * super::super::NANOS;
+        let mut sizes = Vec::new();
+        for i in 0..10 {
+            let id = i.to_string();
+            let trace = Trace {
+                id: id.clone(),
+                start_ns: at,
+                received_ns: at,
+                ..Default::default()
+            };
+            store.ingest(
+                project,
+                &[Record {
+                    trace: trace.clone(),
+                    root: true,
+                    observation: Some(Observation {
+                        id: id.clone(),
+                        trace_id: id,
+                        kind: "GENERATION".into(),
+                        input: json!("x".repeat(if i % 2 == 0 { 278 } else { 5078 })),
+                        output: json!("reply"),
+                        ..Default::default()
+                    }),
+                }],
+            )?;
+            let content = topics::trace_content(&store, project, &trace)?.unwrap();
+            sizes.push(200 + content.len().div_ceil(4));
+        }
+        let (short, long) = (sizes[0], sizes[1]);
+        assert!(short < 1000 && long > 1000 && short + long < 2000);
+        let price = |rate: u64| {
+            store.put_resource(
+                project,
+                "models",
+                json!({
+                    "id":"tiered","modelName":"tiered","matchPattern":"^tiered$",
+                    "pricingTiers":[
+                        {"isDefault":true,"prices":{"input":1,"output":2}},
+                        {"priority":1,"conditions":[{"usageDetailPattern":"^input$","operator":"gt","value":1000}],
+                         "prices":{"input":rate,"output":3}}
+                    ]
+                }),
+            )
+        };
+        let expected = |rate: usize| (5 * (short + long * rate + 32 * (2 + 3))) as f64;
+        price(5)?;
+        cost_estimate(&store, project, "topics.startCostEstimate", &input)?;
+        let read = || cost_estimate(&store, project, "topics.costEstimate", &input);
+        let first = read()?;
+        assert_eq!(first["prices"]["estimatedUsd"], expected(5));
+        assert!(first.get("requestCounts").is_none());
+        assert_eq!(first["tokens"]["inputTokens"], 5 * (short + long));
+        assert_eq!(first["tokens"]["embeddingCalls"], 0);
+        let mut map = map_models(&store, project, &input)?;
+        map["facetIds"] = input["facetIds"].clone();
+        assert_eq!(
+            topics::estimate(&store, project, &map, now)?["estimatedUsd"],
+            expected(5)
+        );
+        // Reprice the stored sample without another sampling pass.
+        price(7)?;
+        assert_eq!(read()?["prices"]["perTraceUsd"], expected(7) / 10.);
+        Ok(())
+    }
+
+    #[test]
+    fn forecast_uses_current_model_prices_and_facet_versions() -> Result<()> {
+        let store = Store::memory()?;
+        let project = DEFAULT_PROJECT;
+        store.configure_provider(project, json!({
+            "name":"local","model":"default","format":"openai","baseUrl":"http://127.0.0.1:12345/v1"
+        }))?;
+        let input = json!({
+            "facetIds":["sentiment"],
+            "summary":{"provider":"local","model":"fixture-summary"},
+            "embedding":{"provider":"local","model":"fixture-vector"},
+            "clustering":{"provider":"local","model":"default"}
+        });
+        let now = now_ns();
+        for id in ["has-content", "empty", "fresh", "old"] {
+            let at = now
+                - match id {
+                    "fresh" => 1,
+                    "old" => 8 * super::super::DAY,
+                    _ => 600 * super::super::NANOS,
+                };
+            store.ingest(
+                project,
+                &[Record {
+                    trace: Trace {
+                        id: id.into(),
+                        start_ns: at,
+                        received_ns: at,
+                        ..Default::default()
+                    },
+                    root: true,
+                    observation: (id == "has-content").then(|| Observation {
+                        id: id.into(),
+                        trace_id: id.into(),
+                        kind: "GENERATION".into(),
+                        input: json!("request"),
+                        output: json!("reply"),
+                        ..Default::default()
+                    }),
+                }],
+            )?;
+        }
+        let start = || cost_estimate(&store, project, "topics.startCostEstimate", &input);
+        let read = || cost_estimate(&store, project, "topics.costEstimate", &input);
+        start()?;
+        assert!(read()?["prices"]["perTraceUsd"].is_null());
+        let price = |name: &str, costs: Value| {
+            store.put_resource(
+                project,
+                "models",
+                json!({
+                    "modelName":name, "matchPattern":format!("^{name}$"),
+                    "pricingTiers":[{"isDefault":true,"prices":costs}]
+                }),
+            )
+        };
+        price("fixture-summary", json!({"input":0.0,"output":0.01}))?;
+        let labels = read()?;
+        assert_eq!(labels["sampled"], 2);
+        assert_eq!(labels["skipped"]["noContent"], 1);
+        assert_eq!(labels["prices"]["perTraceUsd"], 0.16);
+        save_facet(
+            &store,
+            project,
+            &json!({
+                "facetId":"sentiment","name":"Sentiment","prompt":"Describe the user's reaction freely."
+            }),
+        )?;
+        assert!(read()?.is_null());
+        start()?;
+        let edited = read()?;
+        assert_eq!(edited["inputs"]["facets"][0]["version"], 2);
+        assert_eq!(edited["prices"]["embeddingPriced"], false);
+        assert!(edited["prices"]["perTraceUsd"].is_null());
+        price("fixture-vector", json!({"total":0.005}))?;
+        assert_eq!(read()?["prices"]["perTraceUsd"], 0.24);
+        Ok(())
+    }
 }

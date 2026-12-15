@@ -370,7 +370,7 @@ fn wire_catalog(row: &Value) -> Value {
     for model in &ids {
         let formats = if row["format"] == "anthropic" {
             vec!["anthropic.messages"]
-        } else if model.starts_with("text-embedding-") || model.contains("embedding") {
+        } else if Provider::is_embedding_model(model) {
             vec!["openai.embeddings"]
         } else {
             vec!["openai.chat-completions"]
@@ -425,15 +425,9 @@ async fn test_model(store: &Store, input: &Value) -> Result<Value> {
     let model = clean_model(required(input, "model")?)?;
     let start = Instant::now();
     let call = async {
-        if provider.format == "openai"
-            && (model.starts_with("text-embedding-") || model.contains("embedding"))
-        {
+        if provider.format == "openai" && Provider::is_embedding_model(model) {
             provider
-                .send_request(
-                    DEFAULT_PROJECT,
-                    "embeddings",
-                    &json!({"model":model,"input":"test"}),
-                )
+                .test_embedding(DEFAULT_PROJECT, model, None)
                 .await?;
         } else {
             provider
@@ -449,4 +443,71 @@ async fn test_model(store: &Store, input: &Value) -> Result<Value> {
             Err(_) => json!({"success":false,"error":"The model test timed out"}),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+
+    const MODEL: &str = "Qwen/Qwen3-VL-Embedding-8B";
+
+    #[test]
+    fn catalog_recognizes_embedding_models_regardless_of_case() {
+        let mut row = json!({"format":"openai","discoveredModels":[MODEL,"chat"],
+            "customModels":["text-embedding-3-small","CUSTOM-EMBEDDING"]});
+        let catalog = wire_catalog(&row);
+        let formats = &catalog["modelApiFormats"];
+        for id in [MODEL, "text-embedding-3-small", "CUSTOM-EMBEDDING"] {
+            assert_eq!(formats[id], json!(["openai.embeddings"]));
+        }
+        assert_eq!(formats["chat"], json!(["openai.chat-completions"]));
+        row["format"] = json!("anthropic");
+        assert_eq!(
+            wire_catalog(&row)["modelApiFormats"][MODEL],
+            json!(["anthropic.messages"])
+        );
+    }
+
+    #[tokio::test]
+    async fn model_test_requires_an_embedding_from_the_embeddings_endpoint() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let store = Store::memory()?;
+        let row = store.configure_provider_for(
+            DEFAULT_PROJECT,
+            GATEWAY_CONNECTIONS,
+            json!({
+                "name":"fixture","format":"openai","model":"chat",
+                "baseUrl":format!("http://{}/v1",listener.local_addr()?),
+            }),
+        )?;
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["input"], "test");
+                assert!(body.get("dimensions").is_none());
+                let vector = match body["model"].as_str().unwrap() {
+                    MODEL => json!([0, -0.5, 0.25]),
+                    "empty-embedding" => json!([]),
+                    "zero-embedding" => json!([0, 0]),
+                    "invalid-embedding" => json!([1, "bad"]),
+                    _ => return Json(json!({"error":"no vector"})),
+                };
+                Json(json!({"data":[{"embedding":vector}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for model in [
+            MODEL,
+            "empty-embedding",
+            "zero-embedding",
+            "invalid-embedding",
+            "missing-embedding",
+        ] {
+            let result = test_model(&store, &json!({"id":row["id"],"model":model})).await?;
+            assert_eq!(result["success"], model == MODEL, "{model}: {result}");
+        }
+        server.abort();
+        Ok(())
+    }
 }

@@ -32,6 +32,7 @@ struct Calls {
     naming: AtomicUsize,
     block_next_embedding: AtomicBool,
     bad_embedding: AtomicBool,
+    tiny_embedding: AtomicBool,
     embedding_started: Notify,
     release_embedding: Notify,
 }
@@ -43,13 +44,31 @@ async fn complete(State(calls): State<Arc<Calls>>, Json(body): Json<Value>) -> J
         "Workflow\nA repeated workflow".to_owned()
     } else {
         calls.summary.fetch_add(1, Ordering::Relaxed);
-        let marker = if prompt.contains("Publish") {
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["role"], "user");
+        let transcript = body["messages"][1]["content"].as_str().unwrap();
+        let marker = if transcript.contains("Publish") {
             "Publish"
         } else {
             "Import"
         };
-        let suffix = prompt.bytes().map(usize::from).sum::<usize>() % 17;
-        format!("{marker} files {suffix}")
+        let suffix = transcript.bytes().map(usize::from).sum::<usize>() % 17;
+        if prompt.contains("expressed reaction") {
+            "Neutral".into()
+        } else if prompt.contains("unconfirmed or blocked") {
+            match serde_json::from_str::<Value>(transcript).unwrap()["traceInput"]
+                .as_str()
+                .unwrap()
+            {
+                "Import files 1" => "部分完成：已导入".into(),
+                "Publish files 2" => "**Unconfirmed**: no proof".into(),
+                "Import files 3" => "BLOCKED — error".into(),
+                "Publish files 4" => "Possibly completed".into(),
+                _ => "Completed".into(),
+            }
+        } else {
+            format!("{marker} files {suffix}")
+        }
     };
     Json(
         json!({"choices":[{"message":{"content":text}}],"usage":{"prompt_tokens":1,"completion_tokens":2}}),
@@ -67,6 +86,9 @@ async fn embeddings(State(calls): State<Arc<Calls>>, Json(body): Json<Value>) ->
     }
     let summary = body["input"].as_str().unwrap_or_default();
     let dimension = body["dimensions"].as_u64().unwrap_or(64) as usize;
+    if calls.tiny_embedding.swap(false, Ordering::Relaxed) {
+        return Json(json!({"data":[{"embedding":vec![1e-20; dimension]}]}));
+    }
     let mut vector = vec![0.01; dimension];
     let cluster = if summary.contains("Publish") { 31 } else { 3 };
     let noise = (summary.bytes().map(usize::from).sum::<usize>() % 19) as f64;
@@ -136,12 +158,92 @@ async fn topics_runs_local_models_keeps_snapshots_and_resolves_project_scoped_re
         "embeddingProvider":provider["id"],"namingProvider":provider["id"],"dimensions":64,"sample":100
     })).unwrap();
     let id = live["id"].as_str().unwrap();
+    let cold = topics::estimate(&store, DEFAULT_PROJECT, &live, NOW).unwrap();
+    assert_eq!(cold["eligibleTraces"], 24);
+    assert_eq!(cold["summaryCalls"], 96);
+    assert_eq!(cold["embeddingCalls"], 48);
+    assert_eq!(cold["includesNaming"], false);
+    let mut limited = live.clone();
+    limited["summaryLimit"] = json!(3);
+    let capped = topics::estimate(&store, DEFAULT_PROJECT, &limited, NOW).unwrap();
+    assert_eq!(capped["summaryCalls"], 12, "budget applies to each facet");
+    assert_eq!(capped["embeddingCalls"], 6);
+    assert!(capped["inputTokens"].as_u64() < cold["inputTokens"].as_u64());
+    limited["reuseSummariesOnly"] = json!(true);
+    let reuse = topics::estimate(&store, DEFAULT_PROJECT, &limited, NOW).unwrap();
+    assert_eq!(reuse["summaryCalls"], 0);
+    assert_eq!(reuse["eligibleTraces"], 24);
+    assert_eq!(calls.summary.load(Ordering::Relaxed), 0);
+    let mut labels = live.clone();
+    labels.as_object_mut().unwrap().remove("id");
+    labels["mode"] = json!("snapshot");
+    labels["facetIds"] = json!(["sentiment", "outcome"]);
+    // Classification on a snapshot should be reusable by the live map even
+    // when the latter has a different embedding model and width.
+    labels["dimensions"] = json!(128);
+    labels["embeddingModel"] = json!("other-vector");
+    labels["fromTimestamp"] = json!(iso(NOW - 1_000_000_000_000));
+    labels["toTimestamp"] = json!(iso(NOW - 90_000_000_000));
+    let labels = topics::save(&store, DEFAULT_PROJECT, labels).unwrap();
+    let label_id = labels["id"].as_str().unwrap();
+    assert_eq!(
+        topics::estimate(&store, DEFAULT_PROJECT, &labels, NOW).unwrap()["embeddingTokens"],
+        0
+    );
+    topics::process(&store, DEFAULT_PROJECT, labels.clone(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(calls.summary.load(Ordering::Relaxed), 48);
+    assert_eq!(calls.embed.load(Ordering::Relaxed), 0);
+    assert_eq!(calls.naming.load(Ordering::Relaxed), 0);
+    let sentiment = topics::result(&store, DEFAULT_PROJECT, label_id, Some("sentiment")).unwrap();
+    assert_eq!(sentiment["topics"][0]["name"], "Neutral");
+    assert_eq!(sentiment["topics"][0]["traceCount"], 24);
+    let points = sentiment["assignments"].as_array().unwrap();
+    assert_ne!(points[0]["x"], points[1]["x"]);
+    let outcome = topics::result(&store, DEFAULT_PROJECT, label_id, Some("outcome")).unwrap();
+    let counts = outcome["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().unwrap(),
+                row["traceCount"].as_u64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        counts,
+        [
+            ("Completed", 20),
+            ("Partial", 1),
+            ("Unconfirmed", 1),
+            ("Blocked", 1)
+        ]
+    );
+    assert!(outcome["assignments"][3]["topicStableId"].is_null());
+    let remaining = topics::estimate(&store, DEFAULT_PROJECT, &live, NOW).unwrap();
+    assert_eq!(remaining["summaryCalls"], 48, "only semantic facets remain");
     let run = topics::process(&store, DEFAULT_PROJECT, live.clone(), NOW)
         .await
         .unwrap();
     assert_eq!(run["status"], "Complete");
     assert_eq!(calls.summary.load(Ordering::Relaxed), 96);
-    assert_eq!(calls.embed.load(Ordering::Relaxed), 96);
+    let embedding_calls = calls.embed.load(Ordering::Relaxed);
+    assert!(
+        (1..48).contains(&embedding_calls),
+        "duplicate summaries should share embeddings"
+    );
+    let warm = topics::estimate(&store, DEFAULT_PROJECT, &live, NOW).unwrap();
+    assert_eq!(warm["summaryCalls"], 0);
+    assert_eq!(warm["inputTokens"], 0);
+    let mut changed = live.clone();
+    changed["summaryModel"] = json!("a-different-model");
+    assert_eq!(
+        topics::estimate(&store, DEFAULT_PROJECT, &changed, NOW).unwrap()["summaryCalls"],
+        96
+    );
     assert_eq!(
         topics::result(&store, DEFAULT_PROJECT, id, Some("intent")).unwrap()["assignments"]
             .as_array()
@@ -166,6 +268,7 @@ async fn topics_runs_local_models_keeps_snapshots_and_resolves_project_scoped_re
         96,
         "snapshot reuses compatible summaries"
     );
+    assert_eq!(calls.embed.load(Ordering::Relaxed), embedding_calls);
     assert!(topics::change(&store, DEFAULT_PROJECT, snapshot_id, "refresh").is_err());
 
     let key = store.create_key(DEFAULT_PROJECT, "sdk").unwrap();
@@ -343,6 +446,15 @@ async fn topics_records_one_failure_retries_and_respects_pause_and_removal() {
             .is_null()
     );
     let queued = topics::change(&store, project, id, "refresh").unwrap();
+    calls.tiny_embedding.store(true, Ordering::Relaxed);
+    let before = calls.embed.load(Ordering::Relaxed);
+    let error = topics::process(&store, project, queued, start)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("nonzero embedding"));
+    assert_eq!(calls.embed.load(Ordering::Relaxed), before + 1);
+    // Invalid vectors must not poison the cache and prevent a successful retry.
+    let queued = topics::change(&store, project, id, "refresh").unwrap();
     let completed = topics::process(&store, project, queued, start)
         .await
         .unwrap();
@@ -361,7 +473,22 @@ async fn topics_records_one_failure_retries_and_respects_pause_and_removal() {
     );
     assert_eq!(calls.summary.load(Ordering::Relaxed), summary_calls);
 
+    // Edited prompts keep the built-in ID but must still use embeddings.
+    store
+        .put_resource(
+            project,
+            "topic-facets",
+            json!({
+                "id":"sentiment", "name":"Sentiment", "isBuiltIn":true,
+                "versions":[{"version":2, "prompt":"Summarize the type of file operation."}]
+            }),
+        )
+        .unwrap();
     let removed = new_map("Removed", "sentiment");
+    assert_eq!(
+        topics::estimate(&store, project, &removed, start).unwrap()["embeddingCalls"],
+        24
+    );
     let removed_id = removed["id"].as_str().unwrap().to_owned();
     let pending = start_blocked(removed);
     timeout(Duration::from_secs(5), calls.embedding_started.notified())

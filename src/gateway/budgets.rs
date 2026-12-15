@@ -439,3 +439,38 @@ pub(crate) fn notify(store: &Store, project: &str, key: &str, service_account: b
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{Completion, metrics, record_completion};
+
+    #[test]
+    fn cached_input_does_not_exhaust_a_gateway_budget_early() -> Result<()> {
+        let store = Store::memory()?;
+        let key = "fixture";
+        let limit = json!({"interval":"TOTAL","limitUsd":0.002});
+        store.transaction(|tx| set_key(tx, key, &limit))?;
+        for count in 1..=2 {
+            record_completion(
+                &store,
+                DEFAULT_PROJECT,
+                Completion {
+                    source: "Gateway",
+                    name: "messages".into(),
+                    start: now_ns(),
+                    model: Some("claude-haiku-5-5".into()),
+                    usage: metrics(
+                        &json!({"input_tokens":10_000,"cache_read_input_tokens":50_000}),
+                    ),
+                    metadata: json!({"gatewayWorkspaceKey":true,"aiGatewayKeyId":key}),
+                    ..Default::default()
+                },
+            )?;
+            let actual = spent(&store, &limit, API_KEY, key)?;
+            assert!((actual - f64::from(count) * 0.0015).abs() < 1e-12);
+            assert_eq!(exceeded(&store, key, false)?, count == 2);
+        }
+        Ok(())
+    }
+}

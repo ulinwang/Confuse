@@ -292,24 +292,27 @@ pub(super) async fn prepare(store: &Store, run: &Run, provider: &Provider) -> Re
             break;
         }
         let input = batch.iter().map(|(_, input, _)| input).collect::<Vec<_>>();
-        let output = model_items::<Draft>(
+        let output = model_items(
             store,
             run,
             provider,
             COMPOSE,
             json!({"operation":"compose","groups":input}),
             "groups",
-            |batch, draft| {
-                batch
-                    .iter()
-                    .any(|group| group["groupId"] == draft.group_id.as_str())
-            },
+            "groupId",
         )
         .await?;
-        let mut drafts = output
-            .into_iter()
-            .map(|draft| (draft.group_id.clone(), draft))
-            .collect::<HashMap<_, _>>();
+        if let Some(error) = output.failure {
+            return Err(error.into());
+        }
+        let mut drafts = HashMap::new();
+        for item in output.items {
+            let draft: Draft =
+                serde_json::from_value(item).map_err(|_| RunError("invalid-response"))?;
+            if drafts.insert(draft.group_id.clone(), draft).is_some() {
+                return Err(RunError("invalid-response").into());
+            }
+        }
         for (group, _, evidence) in batch {
             let draft = drafts
                 .remove(&group.id)

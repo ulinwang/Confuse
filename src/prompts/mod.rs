@@ -299,6 +299,64 @@ fn prompt_list(rows: Vec<Value>, input: &Value) -> Result<Vec<Value>> {
     Ok(records.into_values().collect())
 }
 
+// Scan the template once. Text inserted from a dataset must never be
+// interpreted as a second template, even when it contains {{braces}}.
+pub(crate) fn substitute<'a>(template: &str, get: impl Fn(&str) -> Option<&'a Value>) -> String {
+    let mut remaining = template;
+    let mut text = String::new();
+    while let Some((literal, rest)) = remaining.split_once("{{") {
+        text.push_str(literal);
+        let Some((key, tail)) = rest.split_once("}}") else {
+            text.push_str("{{");
+            remaining = rest;
+            break;
+        };
+        if let Some(field) = get(key.trim()) {
+            if let Some(string) = field.as_str() {
+                text.push_str(string);
+            } else {
+                text.push_str(&field.to_string());
+            }
+        } else {
+            text.push_str("{{");
+            text.push_str(key);
+            text.push_str("}}");
+        }
+        remaining = tail;
+    }
+    text.push_str(remaining);
+    text
+}
+
+pub(crate) fn render_messages(prompt: &Value, variables: &Value) -> Result<Vec<Value>> {
+    let render = |text: &str| substitute(text, |key| variables.get(key));
+    if let Some(text) = prompt.as_str() {
+        let content = render(text);
+        if content.trim().is_empty() {
+            bail!("Enter a prompt");
+        }
+        return Ok(vec![json!({"role":"user","content":content})]);
+    }
+    let chat = prompt
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .context("Provide a text or chat prompt")?;
+    chat.iter()
+        .map(|message| {
+            let role = match message["role"].as_str() {
+                Some("developer" | "system") => "system",
+                Some("user") => "user",
+                Some("model" | "assistant") => "assistant",
+                _ => bail!("This prompt requires an unsupported message type"),
+            };
+            let content = message["content"]
+                .as_str()
+                .context("Prompt messages must contain text")?;
+            Ok(json!({"role":role,"content":render(content)}))
+        })
+        .collect()
+}
+
 fn validate_prompt_name(name: &str) -> Result<()> {
     if name.len() > 512
         || name.contains(['<', '>', '\0'])
